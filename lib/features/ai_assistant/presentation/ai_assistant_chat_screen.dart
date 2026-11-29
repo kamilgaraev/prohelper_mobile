@@ -257,10 +257,13 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
   _PendingChat? _failedRequest;
   final ImagePicker _imagePicker = ImagePicker();
   List<_DraftImage> _draftImages = const [];
+  ({List<_DraftImage> images, int imageRevision, int textRevision})?
+  _submittedDraft;
   bool _isUploadingImage = false;
   double? _imageUploadProgress;
   String? _imageError;
   int _draftRevision = 0;
+  int _draftTextRevision = 0;
   int _uploadRevision = 0;
   bool _isOpeningSource = false;
 
@@ -534,7 +537,11 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
               revision == _requestRevision &&
               requestId == _activeRequestId &&
               conversationId == _conversationId) {
-            _failRequest(_resolveError(error));
+            _failRequest(
+              _resolveError(error),
+              restoreQuotedDraft:
+                  error is AiAssistantQuoteExecutionChangedException,
+            );
           }
           return;
         }
@@ -699,6 +706,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       _conversationId = result.conversationId;
       if (conversationAtSend == null) _canManageParticipants = true;
       _failedRequest = null;
+      _submittedDraft = null;
       if (result.message != null &&
           !_messages.any((item) => item.id == result.message!.id)) {
         _messages = [..._messages, result.message!];
@@ -767,10 +775,22 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     }
   }
 
-  void _failRequest(String message) {
-    _cancelRequested = false;
+  void _failRequest(String message, {bool restoreQuotedDraft = false}) {
     final pending = _failedRequest;
     final requestId = _activeRequestId;
+    final submitted = _submittedDraft;
+    final quotedDraft =
+        restoreQuotedDraft &&
+                !_cancelRequested &&
+                pending != null &&
+                pending.requestId == requestId &&
+                pending.conversationId == _conversationId &&
+                submitted?.imageRevision == _draftRevision &&
+                submitted?.textRevision == _draftTextRevision
+            ? submitted
+            : null;
+    _cancelRequested = false;
+    _submittedDraft = null;
     if (requestId != null) _forgetDraftRequest(requestId);
     _progressTimer?.cancel();
     _resetTurnProgress();
@@ -785,7 +805,14 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       if (pending != null) {
         _messages =
             _messages.where((item) => item.id != pending.optimisticId).toList();
-        if (_controller.text.isEmpty) _controller.text = pending.message;
+        if ((!restoreQuotedDraft || quotedDraft != null) &&
+            _controller.text.isEmpty) {
+          _controller.text = pending.message;
+        }
+        if (quotedDraft != null && quotedDraft.images.isNotEmpty) {
+          _draftImages = quotedDraft.images;
+          _draftRevision++;
+        }
       }
       _failedRequest = null;
     });
@@ -799,6 +826,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     _activeRequestId = null;
     _activeRequestRepository = null;
     _cancelRequested = false;
+    _submittedDraft = null;
     _requestRevision++;
     _conversationScopeRevision++;
     if (mounted && updateUi) {
@@ -844,6 +872,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     final requestId = _newRequestId();
     final requestRevision = ++_requestRevision;
     final attachmentRevision = _draftRevision;
+    final textRevision = _draftTextRevision;
     final attachmentIds = attachments.map((item) => item.metadata.id).toList();
     final conversationAtSend = _conversationId;
     final assistantContext = _assistantContext();
@@ -862,7 +891,8 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     if (quote == null ||
         requestRevision != _requestRevision ||
         conversationAtSend != _conversationId ||
-        attachmentRevision != _draftRevision) {
+        attachmentRevision != _draftRevision ||
+        textRevision != _draftTextRevision) {
       return;
     }
     _resetTurnProgress();
@@ -894,6 +924,11 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       _activePreview = null;
       _draftImages = const [];
       _draftRevision++;
+      _submittedDraft = (
+        images: attachments,
+        imageRevision: _draftRevision,
+        textRevision: textRevision,
+      );
       _imageError = null;
       if (forcedValue == null) {
         _controller.clear();
@@ -933,12 +968,17 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     } catch (error) {
       if (!mounted ||
           requestRevision != _requestRevision ||
-          requestId != _activeRequestId) {
+          requestId != _activeRequestId ||
+          conversationAtSend != _conversationId) {
         return;
       }
       if (error is ApiException &&
           {400, 401, 403, 404, 409, 422, 429}.contains(error.statusCode)) {
-        _failRequest(_resolveError(error));
+        _failRequest(
+          _resolveError(error),
+          restoreQuotedDraft:
+              error is AiAssistantQuoteExecutionChangedException,
+        );
         return;
       }
       setState(() {
@@ -2167,6 +2207,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
                         Expanded(
                           child: TextField(
                             controller: _controller,
+                            onChanged: (_) => _draftTextRevision++,
                             minLines: 1,
                             maxLines: 5,
                             textInputAction: TextInputAction.newline,

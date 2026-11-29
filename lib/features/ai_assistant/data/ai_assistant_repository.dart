@@ -16,6 +16,11 @@ final aiAssistantRepositoryProvider = Provider<AiAssistantRepository>((ref) {
   return AiAssistantRepository(ref.read(dioProvider));
 });
 
+class AiAssistantQuoteExecutionChangedException extends ApiException {
+  const AiAssistantQuoteExecutionChangedException(super.message)
+    : super(statusCode: 409);
+}
+
 class AiAssistantRepository {
   static const _turnContractVersion = 1;
   static const _rendererCapabilities = {
@@ -246,10 +251,15 @@ class AiAssistantRepository {
       _assertChatRequestIdentity(request, requestId, conversationId);
       return request;
     } on DioException catch (error) {
-      throw ApiException.fromDio(
+      final failure = ApiException.fromDio(
         error,
         fallbackMessage: 'Не удалось отправить сообщение ассистенту.',
       );
+      if (failure.statusCode == 409 &&
+          _asMap(error.response?.data)['code'] == 'quote_execution_changed') {
+        throw AiAssistantQuoteExecutionChangedException(failure.message);
+      }
+      throw failure;
     }
   }
 

@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -815,6 +818,182 @@ void main() {
     await tester.tap(find.text('Отмена'));
     await tester.pumpAndSettle();
   });
+
+  Future<void> checkImageDraftAfterQuoteChange(
+    WidgetTester tester, {
+    required bool editDraft,
+  }) async {
+    const attachmentId = '9727bd82-32cc-414d-ba3a-04be660d08d1';
+    const question = 'Проверь изображение';
+    final png = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==',
+    );
+    final directory = Directory.systemTemp.createTempSync('most-draft-image-');
+    final photo = File.fromUri(directory.uri.resolve('draft.png'))
+      ..writeAsBytesSync(png);
+    addTearDown(() {
+      photo.deleteSync();
+      directory.deleteSync();
+    });
+    const picker = MethodChannel('plugins.flutter.io/image_picker');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(picker, (call) async {
+      expect(call.method, 'pickImage');
+      return photo.path;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(picker, null));
+
+    final uploads = <FormData>[];
+    final quotes = <Map<String, dynamic>>[];
+    final posts = <Map<String, dynamic>>[];
+    final allowFirstResponse = Completer<void>();
+    final dio = Dio(BaseOptions(baseUrl: 'https://mobile.example.test'));
+    addTearDown(dio.close);
+    dio.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (request, handler) async {
+          void success(Object data) => handler.resolve(
+            Response(requestOptions: request, statusCode: 200, data: data),
+          );
+          switch (request.path) {
+            case '/ai-assistant/conversations/1/history':
+              success({'success': true, 'data': []});
+            case '/ai-assistant/attachments':
+              uploads.add(request.data as FormData);
+              success({
+                'id': attachmentId,
+                'name': 'draft.png',
+                'mime': 'image/png',
+                'size': png.length,
+              });
+            case '/ai-assistant/credits/quote':
+              quotes.add(request.data as Map<String, dynamic>);
+              success({
+                'quote_id': 'quote-${quotes.length}',
+                'max_units_minor': 150,
+              });
+            case '/ai-assistant/chat':
+              final post = request.data as Map<String, dynamic>;
+              posts.add(post);
+              if (posts.length == 1) {
+                if (editDraft) await allowFirstResponse.future;
+                handler.reject(
+                  DioException.badResponse(
+                    statusCode: 409,
+                    requestOptions: request,
+                    response: Response(
+                      requestOptions: request,
+                      statusCode: 409,
+                      data: {
+                        'success': false,
+                        'code': 'quote_execution_changed',
+                        'message':
+                            'Способ обработки изменился. Обновите оценку и отправьте запрос снова.',
+                      },
+                    ),
+                  ),
+                );
+              } else {
+                success({
+                  'request_id': post['request_id'],
+                  'conversation_id': 1,
+                  'message': {
+                    'id': 9,
+                    'role': 'assistant',
+                    'content': 'Готово.',
+                  },
+                });
+              }
+            case '/ai-assistant/attachments/$attachmentId/content':
+              success(png);
+            default:
+              fail('Unexpected request: ${request.method} ${request.path}');
+          }
+        },
+      ),
+    );
+    await tester.pumpWidget(
+      buildScreen(_AiAssistantRepository(dio: dio, messages: const [])),
+    );
+    await tester.pumpAndSettle();
+    final composer = find.byType(TextField);
+    final draftPhoto = find.byWidgetPredicate(
+      (widget) => widget is Image && widget.width == 64 && widget.height == 64,
+    );
+    await tester.enterText(composer, question);
+    await tester.runAsync(
+      () => tester.tap(find.byTooltip('Прикрепить изображение')),
+    );
+    final deadline = Stopwatch()..start();
+    while (draftPhoto.evaluate().isEmpty &&
+        deadline.elapsed < const Duration(seconds: 2)) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+    expect(draftPhoto, findsOneWidget);
+    expect(Map.fromEntries(uploads.single.fields), {'conversation_id': '1'});
+
+    for (var attempt = 1; attempt <= 2; attempt++) {
+      await tester.tap(find.byIcon(Icons.send_rounded));
+      await tester.pumpAndSettle();
+      final quote = quotes.last;
+      expect(quotes, hasLength(attempt));
+      expect(quote['attachment_ids'], [attachmentId]);
+      expect(quote['conversation_id'], 1);
+      expect(quote['message'], question);
+      expect(posts, hasLength(attempt - 1));
+      if (attempt == 2) {
+        expect(quote['request_id'], isNot(quotes.first['request_id']));
+      }
+
+      await tester.tap(find.text('Продолжить'));
+      if (editDraft) {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(posts, hasLength(1));
+        const newQuestion = 'Новый вопрос';
+        await tester.enterText(composer, newQuestion);
+        allowFirstResponse.complete();
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<TextField>(composer).controller?.text,
+          newQuestion,
+        );
+        expect(draftPhoto, findsNothing);
+        expect(uploads, hasLength(1));
+        expect(quotes, hasLength(1));
+        expect(posts, hasLength(1));
+        return;
+      }
+      await tester.pumpAndSettle();
+      expect(posts, hasLength(attempt));
+      expect(posts.last['attachment_ids'], [attachmentId]);
+      expect(posts.last['request_id'], quote['request_id']);
+      expect(posts.last['quote_id'], 'quote-$attempt');
+      expect(posts.last['conversation_id'], 1);
+      expect(posts.last['message'], question);
+      if (attempt == 1) {
+        expect(tester.widget<TextField>(composer).controller?.text, question);
+        expect(draftPhoto, findsOneWidget, reason: 'Photo restored after 409');
+      }
+    }
+
+    expect(uploads, hasLength(1));
+    expect(find.text('Готово.'), findsOneWidget);
+  }
+
+  testWidgets(
+    'retains the uploaded image when quote execution changes',
+    (tester) => checkImageDraftAfterQuoteChange(tester, editDraft: false),
+  );
+
+  testWidgets(
+    'preserves a newer draft when quote execution changes',
+    (tester) => checkImageDraftAfterQuoteChange(tester, editDraft: true),
+  );
 
   testWidgets(
     'shows accepted progress and keeps completed sources after a fast response',
