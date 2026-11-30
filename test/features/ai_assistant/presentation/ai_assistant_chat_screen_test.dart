@@ -399,6 +399,154 @@ void main() {
     expect(find.text('Подтверждённый фрагмент.'), findsNothing);
   });
 
+  testWidgets('shows only the verified XLSX cell at its published index', (
+    tester,
+  ) async {
+    const kind = 'source_document_cell_preview';
+    const locator = {
+      'entity_type': 'assistant_document',
+      'entity_id': 17,
+      'project_id': 23,
+      'document_id': 17,
+      'unit_id': 32,
+      'chunk_id': 58,
+      'chunk_index': 0,
+      'preview_kind': kind,
+      'display_label': 'Монтаж!C2',
+    };
+    final message = <String, dynamic>{
+      'id': 41,
+      'role': 'assistant',
+      'content': 'Объём найден.',
+      'metadata': {
+        'decision_contract': 3,
+        'source_refs': [
+          null,
+          locator,
+          {...locator, 'display_label': 'Монтаж!D2'},
+          {...locator, 'display_label': 'Монтаж!E2', 'unit_id': null},
+        ],
+        'presentation': {
+          'version': 1,
+          'blocks': [
+            {
+              'id': 'sources',
+              'type': 'sources',
+              'source_refs': [1, 2, 3],
+              'data': <String, dynamic>{},
+            },
+          ],
+        },
+      },
+    };
+    final dio = Dio(BaseOptions(baseUrl: 'https://mobile.example.test'));
+    var reads = 0;
+    dio.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (request, handler) {
+          expect(request.method, 'GET');
+          if (request.path == '/ai-assistant/conversations/1/history') {
+            handler.resolve(
+              Response(
+                requestOptions: request,
+                statusCode: 200,
+                data: {
+                  'success': true,
+                  'data': [message],
+                },
+              ),
+            );
+            return;
+          }
+          expect(
+            request.path,
+            '/ai-assistant/conversations/1/messages/41/sources/1',
+          );
+          reads += 1;
+          final response = Response(
+            requestOptions: request,
+            statusCode: reads == 4 ? 403 : 200,
+            data: {
+              'success': reads != 4,
+              'data': {
+                'message_id': '41',
+                'source_index': 1,
+                'kind': kind,
+                'title': 'Объём',
+                'source': reads == 2 ? {...locator, 'unit_id': 33} : locator,
+                'cell': {
+                  'address': {'sheet': 'Монтаж', 'cell': 'C2'},
+                  'value': {
+                    'kind': 'text',
+                    'value': reads == 2 ? 'Чужое значение' : '0,00',
+                  },
+                  'label': 'Объём',
+                  if (reads != 3) 'unit': 'м²',
+                },
+              },
+            },
+          );
+          if (reads == 4) {
+            handler.reject(
+              DioException.badResponse(
+                statusCode: 403,
+                requestOptions: request,
+                response: response,
+              ),
+            );
+          } else {
+            handler.resolve(response);
+          }
+        },
+      ),
+    );
+    final repository = _AiAssistantRepository(dio: dio, messages: []);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          aiAssistantRepositoryProvider.overrideWithValue(repository),
+          authProvider.overrideWith((_) => _OrganizationAuthNotifier(12)),
+        ],
+        child: const MaterialApp(
+          home: AiAssistantChatScreen(conversationId: 1),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Finder sourceButton(String text) => find.ancestor(
+      of: find.text(text),
+      matching: find.byWidgetPredicate((widget) => widget is TextButton),
+    );
+    final source = sourceButton('[1] Монтаж!C2');
+    expect(sourceButton('[2] Монтаж!D2'), findsOneWidget);
+    expect(sourceButton('[3] Монтаж!E2'), findsNothing);
+    await tester.tap(source);
+    await tester.pumpAndSettle();
+    final preview = find.byType(BottomSheet);
+    for (final value in ['Объём', 'Монтаж!C2', '0,00', 'м²']) {
+      expect(
+        find.descendant(of: preview, matching: find.text(value)),
+        findsOneWidget,
+      );
+    }
+    expect(find.text('Показана часть фрагмента.'), findsNothing);
+
+    await tester.tapAt(const Offset(20, 20));
+    await tester.pumpAndSettle();
+    for (var expectedReads = 2; expectedReads <= 4; expectedReads++) {
+      await tester.tap(source);
+      await tester.pumpAndSettle();
+      expect(reads, expectedReads);
+      expect(find.text('Фрагмент источника недоступен.'), findsOneWidget);
+      expect(preview, findsNothing);
+      expect(find.text('0,00'), findsNothing);
+      expect(find.text('Чужое значение'), findsNothing);
+      ScaffoldMessenger.of(tester.element(source)).hideCurrentSnackBar();
+      await tester.pumpAndSettle();
+    }
+  });
+
   testWidgets('shows action preview before execution', (tester) async {
     final repository = _AiAssistantRepository(
       messages: [

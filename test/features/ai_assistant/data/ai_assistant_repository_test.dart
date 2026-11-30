@@ -905,40 +905,73 @@ void main() {
     'document fragment uses its ordinal and verifies response identity',
     () async {
       final dio = Dio(BaseOptions(baseUrl: 'https://api.example.test'));
-      var expectedMessage = '17';
+      const fragment = <String, dynamic>{
+        'message_id': '17',
+        'source_index': 2,
+        'kind': 'source_chunk_preview',
+        'title': 'Протокол',
+        'content': 'Условие из протокола.',
+        'content_range': {'truncated': true},
+      };
+      const cellPreview = <String, dynamic>{
+        'message_id': '17',
+        'source_index': 2,
+        'kind': 'source_document_cell_preview',
+        'title': 'Объём',
+        'source': {
+          'entity_type': 'assistant_document',
+          'entity_id': 17,
+          'project_id': 23,
+          'document_id': 17,
+          'unit_id': 32,
+          'chunk_id': 58,
+          'chunk_index': 0,
+          'preview_kind': 'source_document_cell_preview',
+          'display_label': 'Монтаж!C2',
+        },
+        'cell': {
+          'address': {'sheet': 'Монтаж', 'cell': 'C2'},
+          'value': {'kind': 'text', 'value': '0,00'},
+          'label': 'Объём',
+          'unit': null,
+        },
+      };
+      var payload = fragment;
       dio.httpClientAdapter = _JsonAdapter((request) {
         expect(request.method, 'GET');
         expect(
           request.path,
           '/ai-assistant/conversations/12/messages/17/sources/2',
         );
-        return _responseData({
-          'message_id': expectedMessage,
-          'source_index': 2,
-          'kind': 'source_chunk_preview',
-          'title': 'Протокол',
-          'content': 'Условие из протокола.',
-          'content_range': {'truncated': true},
-        });
+        return _responseData(payload);
       });
       final repository = AiAssistantRepository(dio);
-      final preview = await repository.fetchSourcePreview(
-        conversationId: 12,
-        messageId: 17,
-        sourceIndex: 2,
-      );
+      final preview =
+          await repository.fetchSourcePreview(
+                conversationId: 12,
+                messageId: 17,
+                sourceIndex: 2,
+              )
+              as AiAssistantSourceChunkPreview;
       expect(preview.content, 'Условие из протокола.');
       expect(preview.truncated, isTrue);
 
-      expectedMessage = '18';
-      await expectLater(
-        repository.fetchSourcePreview(
-          conversationId: 12,
-          messageId: 17,
-          sourceIndex: 2,
-        ),
-        throwsA(isA<ApiException>()),
-      );
+      for (final untrusted in [
+        {...fragment, 'message_id': '18'},
+        cellPreview,
+        {...fragment, 'cell': cellPreview['cell']},
+        {...fragment, 'cell': null},
+      ]) {
+        payload = untrusted;
+        await expectLater(
+          repository.fetchSourcePreview(
+            conversationId: 12,
+            messageId: 17,
+            sourceIndex: 2,
+          ),
+          throwsA(isA<ApiException>()),
+        );
+      }
     },
   );
 }

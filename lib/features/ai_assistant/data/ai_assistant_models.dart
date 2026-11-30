@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../../knowledge_hub/data/knowledge_article_model.dart';
 import 'ai_assistant_presentation.dart';
 
@@ -119,19 +121,23 @@ class AiMessageModel {
           : null;
 
   Map<int, AiAssistantPublishedSource> get presentationSources {
-    if (role != 'assistant') return const {};
-    final refs = _asList(metadata?['source_refs']);
+    final metadata = this.metadata;
+    if (role != 'assistant' || metadata == null) return const {};
+    final refs = _asList(metadata['source_refs']);
     final hasStoredLocator =
-        metadata?['source_refs_version'] == 'ordinary-publication-locator/1';
-    final decisionContract = metadata?['decision_contract'];
+        metadata['source_refs_version'] == 'ordinary-publication-locator/1';
+    final decisionContract = metadata['decision_contract'];
     final hasDecisionContract =
         decisionContract is int && decisionContract == 3;
+    final hasCellPreviewContract =
+        hasDecisionContract && !metadata.containsKey('source_refs_version');
     return {
       for (final (index, value) in refs.indexed)
         if (AiAssistantPublishedSource.fromJson(
               value,
               hasStoredLocator: hasStoredLocator,
               hasDecisionContract: hasDecisionContract,
+              hasCellPreviewContract: hasCellPreviewContract,
               canPreview: index < 32,
             )
             case final source?)
@@ -201,6 +207,7 @@ class AiAssistantPublishedSource {
     required this.key,
     required this.article,
     required this.documentPreview,
+    this.cellLocator,
     this.fetchedAt,
   });
 
@@ -208,16 +215,29 @@ class AiAssistantPublishedSource {
   final Object key;
   final AiAssistantKnowledgeSource? article;
   final bool documentPreview;
+  final AiAssistantDocumentCellLocator? cellLocator;
   final DateTime? fetchedAt;
 
   static AiAssistantPublishedSource? fromJson(
     Object? value, {
     required bool hasStoredLocator,
     required bool hasDecisionContract,
+    required bool hasCellPreviewContract,
     required bool canPreview,
   }) {
     final json = _nullableMap(value);
     if (json == null) return null;
+    if (json['preview_kind'] == _documentCellPreviewKind) {
+      final locator = hasCellPreviewContract ? _readCellLocator(json) : null;
+      if (locator == null) return null;
+      return AiAssistantPublishedSource._(
+        label: '${locator.sheet}!${locator.cell}',
+        key: locator,
+        article: null,
+        documentPreview: canPreview,
+        cellLocator: locator,
+      );
+    }
     final article = AiAssistantKnowledgeSource.fromJson(json);
     final isDocument = json['entity_type'] == 'assistant_document';
     final hasPreview =
@@ -262,19 +282,125 @@ class AiAssistantPublishedSource {
   }
 }
 
-class AiAssistantSourcePreview {
-  const AiAssistantSourcePreview._(this.title, this.content, this.truncated);
+const _documentCellPreviewKind = 'source_document_cell_preview';
+
+typedef AiAssistantDocumentCellLocator =
+    ({
+      int projectId,
+      int documentId,
+      int unitId,
+      int chunkId,
+      int chunkIndex,
+      String sheet,
+      String cell,
+    });
+
+final _excelCell = RegExp(r'^([A-Z]{1,3})([1-9][0-9]{0,6})$');
+
+AiAssistantDocumentCellLocator? _readCellLocator(Object? value) {
+  if (value is! Map<String, dynamic> || value.length != 9) return null;
+  if (value
+      case {
+        'entity_type': 'assistant_document',
+        'entity_id': int entityId,
+        'project_id': int projectId,
+        'document_id': int documentId,
+        'unit_id': int unitId,
+        'chunk_id': int chunkId,
+        'chunk_index': int chunkIndex,
+        'preview_kind': _documentCellPreviewKind,
+        'display_label': String displayLabel,
+      }
+      when entityId == documentId &&
+          documentId > 0 &&
+          projectId > 0 &&
+          unitId > 0 &&
+          chunkId > 0 &&
+          chunkIndex >= 0) {
+    final separator = displayLabel.lastIndexOf('!');
+    if (separator <= 0) return null;
+    final sheet = displayLabel.substring(0, separator);
+    final cell = displayLabel.substring(separator + 1);
+    final match = _excelCell.firstMatch(cell);
+    if (utf8.encode(sheet).length > 124 ||
+        match == null ||
+        match.end != cell.length) {
+      return null;
+    }
+    final column = match.group(1)!;
+    if ((column.length == 3 && column.compareTo('XFD') > 0) ||
+        int.parse(match.group(2)!) > 1048576) {
+      return null;
+    }
+    return (
+      projectId: projectId,
+      documentId: documentId,
+      unitId: unitId,
+      chunkId: chunkId,
+      chunkIndex: chunkIndex,
+      sheet: sheet,
+      cell: cell,
+    );
+  }
+  return null;
+}
+
+bool _isCellText(String value, int maxBytes) =>
+    value.trim().isNotEmpty && utf8.encode(value).length <= maxBytes;
+
+sealed class AiAssistantSourcePreview {
+  const AiAssistantSourcePreview(this.title);
 
   final String title;
-  final String content;
-  final bool truncated;
 
   static AiAssistantSourcePreview? fromJson(
     Map<String, dynamic> json, {
     required int messageId,
     required int sourceIndex,
+    AiAssistantDocumentCellLocator? expectedCellSource,
   }) {
+    if (expectedCellSource != null) {
+      if (json.length != 6 ||
+          json['kind'] != _documentCellPreviewKind ||
+          json['message_id'] != messageId.toString() ||
+          json['source_index'] is! int ||
+          json['source_index'] != sourceIndex ||
+          _readCellLocator(json['source']) != expectedCellSource) {
+        return null;
+      }
+      final cell = json['cell'];
+      if (cell is! Map<String, dynamic> || cell.length != 4) return null;
+      if (cell
+          case {
+            'address': Map<String, dynamic> address,
+            'value': Map<String, dynamic> value,
+            'label': String label,
+            'unit': final unit,
+          }
+          when address.length == 2 &&
+              address['sheet'] == expectedCellSource.sheet &&
+              address['cell'] == expectedCellSource.cell &&
+              value.length == 2 &&
+              value['kind'] == 'text' &&
+              json['title'] == label &&
+              _isCellText(label, 200) &&
+              (unit == null ||
+                  (unit is String &&
+                      _isCellText(unit, 128) &&
+                      unit.runes.length <= 32))) {
+        final text = value['value'];
+        if (text is! String || !_isCellText(text, 8000)) return null;
+        return AiAssistantDocumentCellPreview._(
+          label,
+          '${expectedCellSource.sheet}!${expectedCellSource.cell}',
+          text,
+          unit as String?,
+        );
+      }
+      return null;
+    }
     if (json['kind'] != 'source_chunk_preview' ||
+        json.containsKey('cell') ||
         _nullableInt(json['message_id']) != messageId ||
         json['source_index'] != sourceIndex) {
       return null;
@@ -284,12 +410,36 @@ class AiAssistantSourcePreview {
     if (title == null || content is! String || content.trim().isEmpty) {
       return null;
     }
-    return AiAssistantSourcePreview._(
+    return AiAssistantSourceChunkPreview._(
       title,
       content,
       _nullableMap(json['content_range'])?['truncated'] == true,
     );
   }
+}
+
+final class AiAssistantSourceChunkPreview extends AiAssistantSourcePreview {
+  const AiAssistantSourceChunkPreview._(
+    super.title,
+    this.content,
+    this.truncated,
+  );
+
+  final String content;
+  final bool truncated;
+}
+
+final class AiAssistantDocumentCellPreview extends AiAssistantSourcePreview {
+  const AiAssistantDocumentCellPreview._(
+    super.title,
+    this.address,
+    this.value,
+    this.unit,
+  );
+
+  final String address;
+  final String value;
+  final String? unit;
 }
 
 class AiImageAttachmentModel {

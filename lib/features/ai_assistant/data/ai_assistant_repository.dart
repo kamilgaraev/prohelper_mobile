@@ -304,6 +304,7 @@ class AiAssistantRepository {
     required int conversationId,
     required int messageId,
     required int sourceIndex,
+    AiAssistantDocumentCellLocator? expectedCellSource,
   }) async {
     const unavailable = ApiException('Фрагмент источника недоступен.');
     try {
@@ -316,6 +317,7 @@ class AiAssistantRepository {
             parsed.data,
             messageId: messageId,
             sourceIndex: sourceIndex,
+            expectedCellSource: expectedCellSource,
           ) ??
           (throw unavailable);
     } on DioException {

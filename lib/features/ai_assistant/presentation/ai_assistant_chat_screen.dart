@@ -1522,8 +1522,13 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     );
   }
 
-  Future<void> _openDocumentSource(int messageId, int sourceIndex) async {
+  Future<void> _openDocumentSource(
+    int messageId,
+    int sourceIndex,
+    AiAssistantPublishedSource source,
+  ) async {
     final conversationId = _conversationId;
+    final revision = _requestRevision;
     final session = _sourceSession(ref.read(authProvider));
     if (conversationId == null || session == null || _isOpeningSource) return;
 
@@ -1535,9 +1540,11 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
             conversationId: conversationId,
             messageId: messageId,
             sourceIndex: sourceIndex,
+            expectedCellSource: source.cellLocator,
           );
       if (!mounted ||
           _conversationId != conversationId ||
+          revision != _requestRevision ||
           _sourceSession(ref.read(authProvider)) != session) {
         return;
       }
@@ -1567,9 +1574,28 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
                           style: Theme.of(context).textTheme.titleSmall,
                         ),
                         const SizedBox(height: 12),
-                        SelectableText(preview.content),
-                        if (preview.truncated)
-                          const Text('Показана часть фрагмента.'),
+                        ...switch (preview) {
+                          AiAssistantSourceChunkPreview(
+                            :final content,
+                            :final truncated,
+                          ) =>
+                            [
+                              SelectableText(content),
+                              if (truncated)
+                                const Text('Показана часть фрагмента.'),
+                            ],
+                          AiAssistantDocumentCellPreview(
+                            :final address,
+                            :final value,
+                            :final unit,
+                          ) =>
+                            [
+                              Text(address),
+                              const SizedBox(height: 8),
+                              SelectableText(value),
+                              if (unit != null) Text(unit),
+                            ],
+                        },
                       ] else
                         const Text('Фрагмент источника недоступен.'),
                     ],
@@ -1581,6 +1607,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     } on ApiException catch (error) {
       if (mounted &&
           _conversationId == conversationId &&
+          revision == _requestRevision &&
           _sourceSession(ref.read(authProvider)) == session) {
         _showSnackBar(_resolveError(error));
       }
@@ -2029,9 +2056,10 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
                                             ) !=
                                             null,
                                     onOpenDocument:
-                                        (index) => _openDocumentSource(
+                                        (index, source) => _openDocumentSource(
                                           message.id,
                                           index,
+                                          source,
                                         ),
                                   ),
                                 if (sourceLinks.isNotEmpty)
