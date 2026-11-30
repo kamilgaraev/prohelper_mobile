@@ -876,6 +876,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     final attachmentIds = attachments.map((item) => item.metadata.id).toList();
     final conversationAtSend = _conversationId;
     final assistantContext = _assistantContext();
+    const supportedSourcePreviews = [AiAssistantDocumentCellPreview.kind];
     setState(() => _isQuoting = true);
     _quotingRequestId = requestId;
     final quote = await _confirmQuote(
@@ -884,6 +885,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       conversationAtSend,
       assistantContext,
       attachmentIds,
+      supportedSourcePreviews,
     );
     if (!mounted || requestId != _quotingRequestId) return;
     setState(() => _isQuoting = false);
@@ -904,15 +906,17 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       metadata: {'request_id': requestId},
       attachments: attachments.map((item) => item.metadata).toList(),
     );
-    _failedRequest = _PendingChat(
+    final pending = _PendingChat(
       requestId: requestId,
       message: message,
       conversationId: conversationAtSend,
       context: assistantContext,
       quote: quote,
       attachmentIds: attachmentIds,
+      supportedSourcePreviews: supportedSourcePreviews,
       optimisticId: optimistic.id,
     );
+    _failedRequest = pending;
 
     setState(() {
       _messages = [..._messages, optimistic];
@@ -953,6 +957,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
         conversationId: conversationAtSend,
         context: assistantContext,
         attachmentIds: attachmentIds,
+        supportedSourcePreviews: pending.supportedSourcePreviews,
         cancelToken: _sendCancelToken,
       );
 
@@ -1110,6 +1115,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     int? conversationId,
     Map<String, dynamic> assistantContext,
     List<String> attachmentIds,
+    List<String> supportedSourcePreviews,
   ) async {
     try {
       final quote = await ref
@@ -1120,6 +1126,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
             conversationId: conversationId,
             context: assistantContext,
             attachmentIds: attachmentIds,
+            supportedSourcePreviews: supportedSourcePreviews,
           );
       if (!mounted || requestId != _quotingRequestId) return null;
       if (double.tryParse(quote.amount) == 0) return quote;
@@ -1204,6 +1211,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       quoteId: pending.quote.id,
       context: pending.context,
       attachmentIds: pending.attachmentIds,
+      supportedSourcePreviews: pending.supportedSourcePreviews,
       cancelToken: _sendCancelToken ??= CancelToken(),
     );
   }
@@ -2892,6 +2900,7 @@ class _PendingChat {
     required this.context,
     required this.quote,
     required this.attachmentIds,
+    required this.supportedSourcePreviews,
     required this.optimisticId,
   });
   final String requestId;
@@ -2900,6 +2909,7 @@ class _PendingChat {
   final Map<String, dynamic> context;
   final AiCreditQuoteModel quote;
   final List<String> attachmentIds;
+  final List<String> supportedSourcePreviews;
   final int optimisticId;
 }
 

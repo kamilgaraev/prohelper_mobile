@@ -220,6 +220,7 @@ class AiAssistantRepository {
     bool allowActions = true,
     Map<String, dynamic>? context,
     List<String> attachmentIds = const <String>[],
+    List<String> supportedSourcePreviews = const <String>[],
     CancelToken? cancelToken,
   }) async {
     try {
@@ -228,6 +229,8 @@ class AiAssistantRepository {
         data: {
           'contract_version': _turnContractVersion,
           ..._rendererCapabilities,
+          if (supportedSourcePreviews.isNotEmpty)
+            'supported_source_previews': supportedSourcePreviews,
           'message': message,
           'request_id': requestId,
           'async': true,
@@ -275,12 +278,15 @@ class AiAssistantRepository {
     int? conversationId,
     Map<String, dynamic>? context,
     List<String> attachmentIds = const <String>[],
+    List<String> supportedSourcePreviews = const <String>[],
   }) async {
     final response = await _dio.post(
       '/ai-assistant/credits/quote',
       data: {
         'contract_version': _turnContractVersion,
         ..._rendererCapabilities,
+        if (supportedSourcePreviews.isNotEmpty)
+          'supported_source_previews': supportedSourcePreviews,
         'message': message,
         'request_id': requestId,
         'allow_actions': allowActions,

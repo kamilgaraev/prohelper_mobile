@@ -227,7 +227,7 @@ class AiAssistantPublishedSource {
   }) {
     final json = _nullableMap(value);
     if (json == null) return null;
-    if (json['preview_kind'] == _documentCellPreviewKind) {
+    if (json['preview_kind'] == AiAssistantDocumentCellPreview.kind) {
       final locator = hasCellPreviewContract ? _readCellLocator(json) : null;
       if (locator == null) return null;
       return AiAssistantPublishedSource._(
@@ -282,8 +282,6 @@ class AiAssistantPublishedSource {
   }
 }
 
-const _documentCellPreviewKind = 'source_document_cell_preview';
-
 typedef AiAssistantDocumentCellLocator =
     ({
       int projectId,
@@ -308,7 +306,7 @@ AiAssistantDocumentCellLocator? _readCellLocator(Object? value) {
         'unit_id': int unitId,
         'chunk_id': int chunkId,
         'chunk_index': int chunkIndex,
-        'preview_kind': _documentCellPreviewKind,
+        'preview_kind': AiAssistantDocumentCellPreview.kind,
         'display_label': String displayLabel,
       }
       when entityId == documentId &&
@@ -361,7 +359,7 @@ sealed class AiAssistantSourcePreview {
   }) {
     if (expectedCellSource != null) {
       if (json.length != 6 ||
-          json['kind'] != _documentCellPreviewKind ||
+          json['kind'] != AiAssistantDocumentCellPreview.kind ||
           json['message_id'] != messageId.toString() ||
           json['source_index'] is! int ||
           json['source_index'] != sourceIndex ||
@@ -430,6 +428,8 @@ final class AiAssistantSourceChunkPreview extends AiAssistantSourcePreview {
 }
 
 final class AiAssistantDocumentCellPreview extends AiAssistantSourcePreview {
+  static const kind = 'source_document_cell_preview';
+
   const AiAssistantDocumentCellPreview._(
     super.title,
     this.address,

@@ -822,36 +822,95 @@ void main() {
     expect(repository.sentIds, hasLength(1));
   });
 
-  testWidgets('retries an unaccepted POST with the same request and quote', (
+  testWidgets('retries an unaccepted POST with the quoted source previews', (
     tester,
   ) async {
-    final repository = _RaceRepository(failFirst: true, notSubmittedOnce: true);
-    await tester.pumpWidget(buildScreen(repository));
+    final requests = <RequestOptions>[];
+    final dio = Dio(BaseOptions(baseUrl: 'https://mobile.example.test'));
+    addTearDown(dio.close);
+    dio.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (options, handler) {
+          requests.add(options);
+          final posts = requests.where(
+            (request) => request.path == '/ai-assistant/chat',
+          );
+          final data = switch (options.path) {
+            '/ai-assistant/conversations/1/history' => {
+              'success': true,
+              'data': [],
+            },
+            '/ai-assistant/credits/quote' => {
+              'quote_id': 'quote-uuid',
+              'max_units_minor': 150,
+            },
+            '/ai-assistant/chat' when posts.length == 1 => null,
+            '/ai-assistant/chat' => {
+              'request_id': (options.data as Map)['request_id'],
+              'conversation_id': 1,
+              'message': {
+                'id': 100,
+                'role': 'assistant',
+                'content': 'Повтор принят',
+              },
+            },
+            _ when options.path.startsWith('/ai-assistant/requests/') => {
+              'request_id': options.path.split('/').last,
+              'conversation_id': 1,
+              'status': 'not_submitted',
+            },
+            _ => fail('Unexpected assistant endpoint'),
+          };
+          if (data == null) {
+            handler.reject(
+              DioException(
+                requestOptions: options,
+                type: DioExceptionType.connectionError,
+              ),
+            );
+          } else {
+            handler.resolve(
+              Response(requestOptions: options, statusCode: 200, data: data),
+            );
+          }
+        },
+      ),
+    );
+    await tester.pumpWidget(
+      buildScreen(_AiAssistantRepository(dio: dio, messages: const [])),
+    );
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'Question');
     await tester.tap(find.byIcon(Icons.send_rounded));
     await tester.pumpAndSettle();
+    final quote = requests.last.data as Map<String, dynamic>;
+    final requestId = quote['request_id'];
+    expect(quote['renderer_version'], 1);
+    expect(quote['supported_source_previews'], [
+      'source_document_cell_preview',
+    ]);
+    expect(requests.map((request) => request.path), [
+      '/ai-assistant/conversations/1/history',
+      '/ai-assistant/credits/quote',
+    ]);
     await tester.tap(find.text('Продолжить'));
-    await tester.pump();
-    expect(repository.sentIds, [repository.requestId, repository.requestId]);
-    expect(repository.quoteCalls, 1);
-    repository.answer.complete(
-      AiAssistantChatRequest(
-        requestId: repository.requestId!,
-        status: 'completed',
-        result: AiAssistantChatResult(
-          requestId: repository.requestId!,
-          conversationId: 1,
-          message: const AiMessageModel(
-            id: 100,
-            role: 'assistant',
-            content: 'Повтор принят',
-            createdAt: null,
-          ),
-        ),
-      ),
-    );
     await tester.pumpAndSettle();
+    expect(requests.map((request) => request.path), [
+      '/ai-assistant/conversations/1/history',
+      '/ai-assistant/credits/quote',
+      '/ai-assistant/chat',
+      '/ai-assistant/requests/$requestId',
+      '/ai-assistant/chat',
+    ]);
+    for (final request in [requests[0], requests[3]]) {
+      expect(
+        request.queryParameters.containsKey('supported_source_previews'),
+        isFalse,
+      );
+    }
+    final firstPost = requests[2].data as Map<String, dynamic>;
+    expect(firstPost, {...quote, 'quote_id': 'quote-uuid', 'async': true});
+    expect(requests[4].data, firstPost);
     expect(find.text('Повтор принят'), findsOneWidget);
   });
 
@@ -2593,6 +2652,7 @@ class _RaceRepository extends AiAssistantRepository {
     int? conversationId,
     Map<String, dynamic>? context,
     List<String> attachmentIds = const <String>[],
+    List<String> supportedSourcePreviews = const <String>[],
   }) async {
     quoteCalls++;
     quoteRequestId = requestId;
@@ -2613,6 +2673,7 @@ class _RaceRepository extends AiAssistantRepository {
     bool allowActions = true,
     Map<String, dynamic>? context,
     List<String> attachmentIds = const <String>[],
+    List<String> supportedSourcePreviews = const <String>[],
     CancelToken? cancelToken,
   }) {
     this.requestId = requestId;
