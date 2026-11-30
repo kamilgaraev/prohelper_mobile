@@ -24,7 +24,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(
-      find.textContaining('Тестовый режим: списания выключены'),
+      find.text(
+        'Списания выключены. Показана оценка расхода, фактическое списание — 0.',
+      ),
       findsOneWidget,
     );
     expect(find.byType(OutlinedButton), findsNothing);
