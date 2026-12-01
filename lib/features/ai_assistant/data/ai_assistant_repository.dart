@@ -16,6 +16,11 @@ final aiAssistantRepositoryProvider = Provider<AiAssistantRepository>((ref) {
   return AiAssistantRepository(ref.read(dioProvider));
 });
 
+class AiAssistantQuoteExecutionChangedException extends ApiException {
+  const AiAssistantQuoteExecutionChangedException(super.message)
+    : super(statusCode: 409);
+}
+
 class AiAssistantRepository {
   static const _turnContractVersion = 1;
   static const _rendererCapabilities = {
@@ -215,6 +220,7 @@ class AiAssistantRepository {
     bool allowActions = true,
     Map<String, dynamic>? context,
     List<String> attachmentIds = const <String>[],
+    List<String> supportedSourcePreviews = const <String>[],
     CancelToken? cancelToken,
   }) async {
     try {
@@ -223,6 +229,8 @@ class AiAssistantRepository {
         data: {
           'contract_version': _turnContractVersion,
           ..._rendererCapabilities,
+          if (supportedSourcePreviews.isNotEmpty)
+            'supported_source_previews': supportedSourcePreviews,
           'message': message,
           'request_id': requestId,
           'async': true,
@@ -246,10 +254,15 @@ class AiAssistantRepository {
       _assertChatRequestIdentity(request, requestId, conversationId);
       return request;
     } on DioException catch (error) {
-      throw ApiException.fromDio(
+      final failure = ApiException.fromDio(
         error,
         fallbackMessage: 'Не удалось отправить сообщение ассистенту.',
       );
+      if (failure.statusCode == 409 &&
+          _asMap(error.response?.data)['code'] == 'quote_execution_changed') {
+        throw AiAssistantQuoteExecutionChangedException(failure.message);
+      }
+      throw failure;
     }
   }
 
@@ -265,12 +278,15 @@ class AiAssistantRepository {
     int? conversationId,
     Map<String, dynamic>? context,
     List<String> attachmentIds = const <String>[],
+    List<String> supportedSourcePreviews = const <String>[],
   }) async {
     final response = await _dio.post(
       '/ai-assistant/credits/quote',
       data: {
         'contract_version': _turnContractVersion,
         ..._rendererCapabilities,
+        if (supportedSourcePreviews.isNotEmpty)
+          'supported_source_previews': supportedSourcePreviews,
         'message': message,
         'request_id': requestId,
         'allow_actions': allowActions,
@@ -294,6 +310,7 @@ class AiAssistantRepository {
     required int conversationId,
     required int messageId,
     required int sourceIndex,
+    AiAssistantDocumentCellLocator? expectedCellSource,
   }) async {
     const unavailable = ApiException('Фрагмент источника недоступен.');
     try {
@@ -306,6 +323,7 @@ class AiAssistantRepository {
             parsed.data,
             messageId: messageId,
             sourceIndex: sourceIndex,
+            expectedCellSource: expectedCellSource,
           ) ??
           (throw unavailable);
     } on DioException {

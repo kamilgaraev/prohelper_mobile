@@ -257,10 +257,13 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
   _PendingChat? _failedRequest;
   final ImagePicker _imagePicker = ImagePicker();
   List<_DraftImage> _draftImages = const [];
+  ({List<_DraftImage> images, int imageRevision, int textRevision})?
+  _submittedDraft;
   bool _isUploadingImage = false;
   double? _imageUploadProgress;
   String? _imageError;
   int _draftRevision = 0;
+  int _draftTextRevision = 0;
   int _uploadRevision = 0;
   bool _isOpeningSource = false;
 
@@ -534,7 +537,11 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
               revision == _requestRevision &&
               requestId == _activeRequestId &&
               conversationId == _conversationId) {
-            _failRequest(_resolveError(error));
+            _failRequest(
+              _resolveError(error),
+              restoreQuotedDraft:
+                  error is AiAssistantQuoteExecutionChangedException,
+            );
           }
           return;
         }
@@ -699,6 +706,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       _conversationId = result.conversationId;
       if (conversationAtSend == null) _canManageParticipants = true;
       _failedRequest = null;
+      _submittedDraft = null;
       if (result.message != null &&
           !_messages.any((item) => item.id == result.message!.id)) {
         _messages = [..._messages, result.message!];
@@ -767,10 +775,22 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     }
   }
 
-  void _failRequest(String message) {
-    _cancelRequested = false;
+  void _failRequest(String message, {bool restoreQuotedDraft = false}) {
     final pending = _failedRequest;
     final requestId = _activeRequestId;
+    final submitted = _submittedDraft;
+    final quotedDraft =
+        restoreQuotedDraft &&
+                !_cancelRequested &&
+                pending != null &&
+                pending.requestId == requestId &&
+                pending.conversationId == _conversationId &&
+                submitted?.imageRevision == _draftRevision &&
+                submitted?.textRevision == _draftTextRevision
+            ? submitted
+            : null;
+    _cancelRequested = false;
+    _submittedDraft = null;
     if (requestId != null) _forgetDraftRequest(requestId);
     _progressTimer?.cancel();
     _resetTurnProgress();
@@ -785,7 +805,14 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       if (pending != null) {
         _messages =
             _messages.where((item) => item.id != pending.optimisticId).toList();
-        if (_controller.text.isEmpty) _controller.text = pending.message;
+        if ((!restoreQuotedDraft || quotedDraft != null) &&
+            _controller.text.isEmpty) {
+          _controller.text = pending.message;
+        }
+        if (quotedDraft != null && quotedDraft.images.isNotEmpty) {
+          _draftImages = quotedDraft.images;
+          _draftRevision++;
+        }
       }
       _failedRequest = null;
     });
@@ -799,6 +826,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     _activeRequestId = null;
     _activeRequestRepository = null;
     _cancelRequested = false;
+    _submittedDraft = null;
     _requestRevision++;
     _conversationScopeRevision++;
     if (mounted && updateUi) {
@@ -844,9 +872,11 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     final requestId = _newRequestId();
     final requestRevision = ++_requestRevision;
     final attachmentRevision = _draftRevision;
+    final textRevision = _draftTextRevision;
     final attachmentIds = attachments.map((item) => item.metadata.id).toList();
     final conversationAtSend = _conversationId;
     final assistantContext = _assistantContext();
+    const supportedSourcePreviews = [AiAssistantDocumentCellPreview.kind];
     setState(() => _isQuoting = true);
     _quotingRequestId = requestId;
     final quote = await _confirmQuote(
@@ -855,6 +885,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       conversationAtSend,
       assistantContext,
       attachmentIds,
+      supportedSourcePreviews,
     );
     if (!mounted || requestId != _quotingRequestId) return;
     setState(() => _isQuoting = false);
@@ -862,7 +893,8 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     if (quote == null ||
         requestRevision != _requestRevision ||
         conversationAtSend != _conversationId ||
-        attachmentRevision != _draftRevision) {
+        attachmentRevision != _draftRevision ||
+        textRevision != _draftTextRevision) {
       return;
     }
     _resetTurnProgress();
@@ -874,15 +906,17 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       metadata: {'request_id': requestId},
       attachments: attachments.map((item) => item.metadata).toList(),
     );
-    _failedRequest = _PendingChat(
+    final pending = _PendingChat(
       requestId: requestId,
       message: message,
       conversationId: conversationAtSend,
       context: assistantContext,
       quote: quote,
       attachmentIds: attachmentIds,
+      supportedSourcePreviews: supportedSourcePreviews,
       optimisticId: optimistic.id,
     );
+    _failedRequest = pending;
 
     setState(() {
       _messages = [..._messages, optimistic];
@@ -894,6 +928,11 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       _activePreview = null;
       _draftImages = const [];
       _draftRevision++;
+      _submittedDraft = (
+        images: attachments,
+        imageRevision: _draftRevision,
+        textRevision: textRevision,
+      );
       _imageError = null;
       if (forcedValue == null) {
         _controller.clear();
@@ -918,6 +957,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
         conversationId: conversationAtSend,
         context: assistantContext,
         attachmentIds: attachmentIds,
+        supportedSourcePreviews: pending.supportedSourcePreviews,
         cancelToken: _sendCancelToken,
       );
 
@@ -933,12 +973,17 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     } catch (error) {
       if (!mounted ||
           requestRevision != _requestRevision ||
-          requestId != _activeRequestId) {
+          requestId != _activeRequestId ||
+          conversationAtSend != _conversationId) {
         return;
       }
       if (error is ApiException &&
           {400, 401, 403, 404, 409, 422, 429}.contains(error.statusCode)) {
-        _failRequest(_resolveError(error));
+        _failRequest(
+          _resolveError(error),
+          restoreQuotedDraft:
+              error is AiAssistantQuoteExecutionChangedException,
+        );
         return;
       }
       setState(() {
@@ -1070,6 +1115,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     int? conversationId,
     Map<String, dynamic> assistantContext,
     List<String> attachmentIds,
+    List<String> supportedSourcePreviews,
   ) async {
     try {
       final quote = await ref
@@ -1080,6 +1126,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
             conversationId: conversationId,
             context: assistantContext,
             attachmentIds: attachmentIds,
+            supportedSourcePreviews: supportedSourcePreviews,
           );
       if (!mounted || requestId != _quotingRequestId) return null;
       if (double.tryParse(quote.amount) == 0) return quote;
@@ -1164,6 +1211,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       quoteId: pending.quote.id,
       context: pending.context,
       attachmentIds: pending.attachmentIds,
+      supportedSourcePreviews: pending.supportedSourcePreviews,
       cancelToken: _sendCancelToken ??= CancelToken(),
     );
   }
@@ -1482,8 +1530,13 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     );
   }
 
-  Future<void> _openDocumentSource(int messageId, int sourceIndex) async {
+  Future<void> _openDocumentSource(
+    int messageId,
+    int sourceIndex,
+    AiAssistantPublishedSource source,
+  ) async {
     final conversationId = _conversationId;
+    final revision = _requestRevision;
     final session = _sourceSession(ref.read(authProvider));
     if (conversationId == null || session == null || _isOpeningSource) return;
 
@@ -1495,9 +1548,11 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
             conversationId: conversationId,
             messageId: messageId,
             sourceIndex: sourceIndex,
+            expectedCellSource: source.cellLocator,
           );
       if (!mounted ||
           _conversationId != conversationId ||
+          revision != _requestRevision ||
           _sourceSession(ref.read(authProvider)) != session) {
         return;
       }
@@ -1527,9 +1582,28 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
                           style: Theme.of(context).textTheme.titleSmall,
                         ),
                         const SizedBox(height: 12),
-                        SelectableText(preview.content),
-                        if (preview.truncated)
-                          const Text('Показана часть фрагмента.'),
+                        ...switch (preview) {
+                          AiAssistantSourceChunkPreview(
+                            :final content,
+                            :final truncated,
+                          ) =>
+                            [
+                              SelectableText(content),
+                              if (truncated)
+                                const Text('Показана часть фрагмента.'),
+                            ],
+                          AiAssistantDocumentCellPreview(
+                            :final address,
+                            :final value,
+                            :final unit,
+                          ) =>
+                            [
+                              Text(address),
+                              const SizedBox(height: 8),
+                              SelectableText(value),
+                              if (unit != null) Text(unit),
+                            ],
+                        },
                       ] else
                         const Text('Фрагмент источника недоступен.'),
                     ],
@@ -1541,6 +1615,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     } on ApiException catch (error) {
       if (mounted &&
           _conversationId == conversationId &&
+          revision == _requestRevision &&
           _sourceSession(ref.read(authProvider)) == session) {
         _showSnackBar(_resolveError(error));
       }
@@ -1989,9 +2064,10 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
                                             ) !=
                                             null,
                                     onOpenDocument:
-                                        (index) => _openDocumentSource(
+                                        (index, source) => _openDocumentSource(
                                           message.id,
                                           index,
+                                          source,
                                         ),
                                   ),
                                 if (sourceLinks.isNotEmpty)
@@ -2167,6 +2243,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
                         Expanded(
                           child: TextField(
                             controller: _controller,
+                            onChanged: (_) => _draftTextRevision++,
                             minLines: 1,
                             maxLines: 5,
                             textInputAction: TextInputAction.newline,
@@ -2823,6 +2900,7 @@ class _PendingChat {
     required this.context,
     required this.quote,
     required this.attachmentIds,
+    required this.supportedSourcePreviews,
     required this.optimisticId,
   });
   final String requestId;
@@ -2831,6 +2909,7 @@ class _PendingChat {
   final Map<String, dynamic> context;
   final AiCreditQuoteModel quote;
   final List<String> attachmentIds;
+  final List<String> supportedSourcePreviews;
   final int optimisticId;
 }
 

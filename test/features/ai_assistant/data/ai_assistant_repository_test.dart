@@ -403,29 +403,55 @@ void main() {
     },
   );
 
-  test('handles a v1 local quote and an inline final answer', () async {
+  test('replays a legacy quote without advertising source previews', () async {
     const requestId = '6d4cbf59-a08a-48cb-9f93-a9ac85ea4e16';
     final dio = Dio(BaseOptions(baseUrl: 'https://api.example.test'));
-    dio.httpClientAdapter = _JsonAdapter((request) {
-      expect(request.method, 'POST');
-      expect((request.data as Map)['contract_version'], 1);
-      if (request.path == '/ai-assistant/credits/quote') {
+    final posts = <Map<String, dynamic>>[];
+    dio.httpClientAdapter = _JsonAdapter(
+      (request) {
+        if (request.path == '/ai-assistant/requests/$requestId') {
+          expect(request.method, 'GET');
+          expect(request.queryParameters, {'contract_version': 1});
+          return _responseData({
+            'request_id': requestId,
+            'conversation_id': 12,
+            'status': 'not_submitted',
+          });
+        }
+        expect(request.method, 'POST');
+        final payload = request.data as Map<String, dynamic>;
+        expect(payload['contract_version'], 1);
+        expect(payload['renderer_version'], 1);
+        expect(payload.containsKey('supported_source_previews'), isFalse);
+        if (request.path == '/ai-assistant/credits/quote') {
+          return _responseData({
+            'quote_id': 'quote-local',
+            'max_units_minor': 0,
+            'metadata': {'processing_mode': 'local'},
+          });
+        }
+        expect(request.path, '/ai-assistant/chat');
+        expect(payload['quote_id'], 'quote-local');
+        expect(payload['request_id'], requestId);
+        posts.add(payload);
         return _responseData({
-          'quote_id': 'quote-local',
-          'max_units_minor': 0,
-          'metadata': {'processing_mode': 'local'},
+          'request_id': requestId,
+          'conversation_id': 12,
+          'run_status': 'completed',
+          'result_key': 'answer',
+          'message': {
+            'id': 18,
+            'role': 'assistant',
+            'content': 'Здравствуйте!',
+          },
         });
-      }
-      expect(request.path, '/ai-assistant/chat');
-      expect((request.data as Map)['quote_id'], 'quote-local');
-      return _responseData({
-        'request_id': requestId,
-        'conversation_id': 12,
-        'run_status': 'completed',
-        'result_key': 'answer',
-        'message': {'id': 18, 'role': 'assistant', 'content': 'Здравствуйте!'},
-      });
-    });
+      },
+      statusCode:
+          (request) =>
+              request.path == '/ai-assistant/chat' && posts.length == 1
+                  ? 503
+                  : 200,
+    );
     final repository = AiAssistantRepository(dio);
 
     final quote = await repository.quoteCredits(
@@ -433,11 +459,17 @@ void main() {
       requestId: requestId,
     );
     expect(quote.amount, '0.00');
-    final request = await repository.sendMessageRequest(
+    Future<AiAssistantChatRequest> submit() => repository.sendMessageRequest(
       message: 'Привет',
       requestId: requestId,
       quoteId: quote.id,
     );
+    await expectLater(submit(), throwsA(isA<ApiException>()));
+    final status = await repository.fetchChatRequest(requestId);
+    expect(status.status, 'not_submitted');
+    final request = await submit();
+    expect(posts, hasLength(2));
+    expect(posts.last, posts.first);
     expect(request.runStatus, 'completed');
     expect(request.result?.message?.content, 'Здравствуйте!');
   });
@@ -905,40 +937,73 @@ void main() {
     'document fragment uses its ordinal and verifies response identity',
     () async {
       final dio = Dio(BaseOptions(baseUrl: 'https://api.example.test'));
-      var expectedMessage = '17';
+      const fragment = <String, dynamic>{
+        'message_id': '17',
+        'source_index': 2,
+        'kind': 'source_chunk_preview',
+        'title': 'Протокол',
+        'content': 'Условие из протокола.',
+        'content_range': {'truncated': true},
+      };
+      const cellPreview = <String, dynamic>{
+        'message_id': '17',
+        'source_index': 2,
+        'kind': 'source_document_cell_preview',
+        'title': 'Объём',
+        'source': {
+          'entity_type': 'assistant_document',
+          'entity_id': 17,
+          'project_id': 23,
+          'document_id': 17,
+          'unit_id': 32,
+          'chunk_id': 58,
+          'chunk_index': 0,
+          'preview_kind': 'source_document_cell_preview',
+          'display_label': 'Монтаж!C2',
+        },
+        'cell': {
+          'address': {'sheet': 'Монтаж', 'cell': 'C2'},
+          'value': {'kind': 'text', 'value': '0,00'},
+          'label': 'Объём',
+          'unit': null,
+        },
+      };
+      var payload = fragment;
       dio.httpClientAdapter = _JsonAdapter((request) {
         expect(request.method, 'GET');
         expect(
           request.path,
           '/ai-assistant/conversations/12/messages/17/sources/2',
         );
-        return _responseData({
-          'message_id': expectedMessage,
-          'source_index': 2,
-          'kind': 'source_chunk_preview',
-          'title': 'Протокол',
-          'content': 'Условие из протокола.',
-          'content_range': {'truncated': true},
-        });
+        return _responseData(payload);
       });
       final repository = AiAssistantRepository(dio);
-      final preview = await repository.fetchSourcePreview(
-        conversationId: 12,
-        messageId: 17,
-        sourceIndex: 2,
-      );
+      final preview =
+          await repository.fetchSourcePreview(
+                conversationId: 12,
+                messageId: 17,
+                sourceIndex: 2,
+              )
+              as AiAssistantSourceChunkPreview;
       expect(preview.content, 'Условие из протокола.');
       expect(preview.truncated, isTrue);
 
-      expectedMessage = '18';
-      await expectLater(
-        repository.fetchSourcePreview(
-          conversationId: 12,
-          messageId: 17,
-          sourceIndex: 2,
-        ),
-        throwsA(isA<ApiException>()),
-      );
+      for (final untrusted in [
+        {...fragment, 'message_id': '18'},
+        cellPreview,
+        {...fragment, 'cell': cellPreview['cell']},
+        {...fragment, 'cell': null},
+      ]) {
+        payload = untrusted;
+        await expectLater(
+          repository.fetchSourcePreview(
+            conversationId: 12,
+            messageId: 17,
+            sourceIndex: 2,
+          ),
+          throwsA(isA<ApiException>()),
+        );
+      }
     },
   );
 }

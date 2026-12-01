@@ -23,7 +23,8 @@ class AiAssistantPresentationView extends StatelessWidget {
   final bool canOpenArticle;
   final ValueChanged<AiAssistantKnowledgeSource> onOpenArticle;
   final bool canOpenDocument;
-  final ValueChanged<int> onOpenDocument;
+  final void Function(int index, AiAssistantPublishedSource source)
+  onOpenDocument;
 
   @override
   Widget build(BuildContext context) {
@@ -150,7 +151,7 @@ class AiAssistantPresentationView extends StatelessWidget {
             )
           else if (source.documentPreview && canOpenDocument)
             TextButton.icon(
-              onPressed: () => onOpenDocument(index),
+              onPressed: () => onOpenDocument(index, source),
               icon: const Icon(Icons.description_outlined, size: 16),
               label: Text(label),
             )
