@@ -197,6 +197,29 @@ void main() {
     expect(find.text('Подтвердить время поставки до 14:00.'), findsOneWidget);
   });
 
+  testWidgets(
+    'складской флаг старого ответа не означает полную приёмку на объекте',
+    (tester) async {
+      final request =
+          SiteRequestModel()
+            ..serverId = 1001
+            ..title = 'Арматура'
+            ..status = 'in_progress'
+            ..priority = 'medium'
+            ..requestType = 'material_request'
+            ..materialQuantity = 8
+            ..materialUnit = 'т'
+            ..materialsReceived = true;
+      await tester.pumpWidget(createWidget(request: request));
+      await tester.pump();
+      expect(find.text('Материалы приняты'), findsNothing);
+      expect(
+        find.textContaining('Складская приёмка не закрывает потребность'),
+        findsOneWidget,
+      );
+    },
+  );
+
   testWidgets('узкая деталь заявки прокручивает полный кеш-статусный баннер', (
     tester,
   ) async {

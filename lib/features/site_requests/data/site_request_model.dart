@@ -1,4 +1,6 @@
-﻿import 'package:isar/isar.dart';
+import 'package:isar/isar.dart';
+
+import 'site_request_material_progress.dart';
 
 class SiteRequestTransition {
   const SiteRequestTransition({
@@ -338,6 +340,7 @@ class SiteRequestModel {
   List<SiteRequestSupplierRequestSummary> supplierRequests = const [];
   List<SiteRequestPurchaseOrderSummary> purchaseOrders = const [];
   SiteRequestDeliverySummary? deliverySummary;
+  SiteRequestMaterialProgress? materialProgress;
 
   SiteRequestModel();
 
@@ -524,6 +527,12 @@ class SiteRequestModel {
       ..purchaseRequests = purchaseRequests
       ..supplierRequests = supplierRequests
       ..purchaseOrders = purchaseOrders
+      ..materialProgress =
+          json['material_progress'] is Map
+              ? SiteRequestMaterialProgress.fromJson(
+                Map<String, dynamic>.from(json['material_progress'] as Map),
+              )
+              : null
       ..deliverySummary =
           rawDeliverySummary is Map
               ? SiteRequestDeliverySummary.fromJson(

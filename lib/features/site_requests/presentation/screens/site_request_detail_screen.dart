@@ -18,6 +18,7 @@ import 'package:prohelpers_mobile/features/site_requests/domain/site_request_det
 import 'package:prohelpers_mobile/features/site_requests/domain/site_requests_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repository.dart';
 import 'package:prohelpers_mobile/features/site_requests/presentation/screens/site_request_form_screen.dart';
+import '../widgets/site_request_material_progress_card.dart';
 
 class SiteRequestDetailScreen extends ConsumerWidget {
   const SiteRequestDetailScreen({super.key, required this.id});
@@ -290,6 +291,11 @@ class _SiteRequestDetailContent extends ConsumerWidget {
           ],
           _RequestHeroCard(request: request),
           const SizedBox(height: 16),
+          if (request.requestType == 'material_request' ||
+              request.requestType == 'material') ...[
+            SiteRequestMaterialProgressCard(progress: request.materialProgress),
+            const SizedBox(height: 16),
+          ],
           _RequestAttentionBanner(request: request),
           const SizedBox(height: 16),
           _RequestContextCard(request: request),
@@ -847,12 +853,6 @@ class _RequestProcurementCard extends StatelessWidget {
             : request.purchaseOrders.isNotEmpty
             ? 'Ожидается резервирование или приемка'
             : 'Закупка еще не запущена';
-    final receiptStatus =
-        request.materialsReceived
-            ? 'Материалы приняты'
-            : request.purchaseOrders.isNotEmpty
-            ? 'Ожидается поставка'
-            : 'Поставка еще не оформлена';
 
     return ProCard(
       child: Column(
@@ -890,25 +890,6 @@ class _RequestProcurementCard extends StatelessWidget {
               label: 'Склад',
               value: 'ID #${request.warehouseId}',
             ),
-          _ParamRow(
-            icon: Icons.local_shipping_outlined,
-            label: 'Приемка',
-            value: receiptStatus,
-            valueColor: request.materialsReceived ? AppColors.success : null,
-          ),
-          if (request.materialsReceivedAt != null)
-            _ParamRow(
-              icon: Icons.fact_check_outlined,
-              label: 'Принято',
-              value: _formatDateTime(request.materialsReceivedAt!),
-            ),
-          if (request.deliverySummary != null) ...[
-            const SizedBox(height: 4),
-            _DeliverySummaryBox(
-              summary: request.deliverySummary!,
-              unit: request.materialUnit,
-            ),
-          ],
           if (request.purchaseRequests.isNotEmpty) ...[
             const SizedBox(height: 4),
             Text(
@@ -1004,68 +985,6 @@ class _RequestProcurementCard extends StatelessWidget {
               ).copyWith(color: theme.colorScheme.onSurfaceVariant),
             ),
           ],
-        ],
-      ),
-    );
-  }
-}
-
-class _DeliverySummaryBox extends StatelessWidget {
-  const _DeliverySummaryBox({required this.summary, this.unit});
-
-  final SiteRequestDeliverySummary summary;
-  final String? unit;
-
-  @override
-  Widget build(BuildContext context) {
-    final color = _statusColor(summary.status);
-
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: color.withValues(alpha: 0.22)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.local_shipping_outlined, size: 20, color: color),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  summary.statusLabel ?? _deliveryStatusLabel(summary.status),
-                  style: AppTypography.bodyLarge(
-                    context,
-                  ).copyWith(color: color, fontWeight: FontWeight.w800),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 12,
-            runSpacing: 8,
-            children: [
-              _InfoLabel(
-                label:
-                    'Заказано ${_formatOptionalQuantity(summary.requestedQuantity, unit)}',
-              ),
-              _InfoLabel(
-                label:
-                    'Отправлено ${_formatOptionalQuantity(summary.shippedQuantity, unit)}',
-              ),
-              _InfoLabel(
-                label:
-                    'Принято ${_formatOptionalQuantity(summary.acceptedQuantity, unit)}',
-              ),
-              if ((summary.plannedDeliveryDate ?? '').trim().isNotEmpty)
-                _InfoLabel(label: 'План ${summary.plannedDeliveryDate}'),
-            ],
-          ),
         ],
       ),
     );
@@ -1653,22 +1572,6 @@ String _purchaseOrderStatusLabel(SiteRequestPurchaseOrderSummary item) {
   };
 }
 
-String _deliveryStatusLabel(String status) {
-  return switch (status.trim().toLowerCase()) {
-    'requested' => 'Запрошено',
-    'processing' => 'В обработке',
-    'reserved' => 'Зарезервировано',
-    'preparing' => 'Готовится',
-    'in_transit' => 'В доставке',
-    'partially_delivered' => 'Частично принято',
-    'delivered' => 'Доставлено',
-    'accepted' => 'Принято',
-    'problem' => 'Проблема',
-    'cancelled' => 'Отменено',
-    _ => 'Состояние поставки не распознано',
-  };
-}
-
 String _transitionActionLabel(SiteRequestTransition transition) {
   return switch (transition.status.trim().toLowerCase()) {
     'pending' => 'Отправить на согласование',
@@ -1730,6 +1633,12 @@ int _transitionPriority(String status) {
 String _attentionTitle(SiteRequestModel request) {
   final status = request.status.trim().toLowerCase();
 
+  if (request.materialProgress?.quantitiesConfirmed == true &&
+      request.materialProgress?.isComplete == false &&
+      (status == 'fulfilled' || status == 'completed')) {
+    return 'Остаток на объекте ещё не принят';
+  }
+
   if (_isUrgent(request.priority)) {
     return 'Срочная заявка';
   }
@@ -1748,6 +1657,12 @@ String _attentionTitle(SiteRequestModel request) {
 
 String _attentionDescription(SiteRequestModel request) {
   final status = request.status.trim().toLowerCase();
+
+  if (request.materialProgress?.quantitiesConfirmed == true &&
+      request.materialProgress?.isComplete == false &&
+      (status == 'fulfilled' || status == 'completed')) {
+    return 'В заявке указан завершённый статус. Проверьте остаток и получение на объекте.';
+  }
 
   if (_isUrgent(request.priority)) {
     return 'Приоритет высокий: желательно быстро подтвердить дальнейшие действия по заявке.';
@@ -1923,17 +1838,6 @@ bool _isUrgent(String priority) {
 
 String _formatQuantity(double value) {
   return value.toStringAsFixed(3).replaceFirst(RegExp(r'\.?0+$'), '');
-}
-
-String _formatOptionalQuantity(double? value, String? unit) {
-  if (value == null) {
-    return 'не указано';
-  }
-
-  return [
-    _formatQuantity(value),
-    unit,
-  ].whereType<String>().where((item) => item.trim().isNotEmpty).join(' ');
 }
 
 String _formatDate(DateTime date) {
