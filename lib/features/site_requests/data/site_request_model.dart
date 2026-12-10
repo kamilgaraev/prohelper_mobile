@@ -520,11 +520,10 @@ class SiteRequestModel {
       ..warehouseId =
           metadata is Map ? _asNullableInt(metadata['warehouse_id']) : null
       ..closedWithoutProcurement =
-          metadata is Map && metadata['closure_without_procurement'] is Map
+          json['status'] == 'completed' && json['procurement_closure'] is Map
       ..closureReason =
-          metadata is Map && metadata['closure_without_procurement'] is Map
-              ? (metadata['closure_without_procurement'] as Map)['reason']
-                  ?.toString()
+          json['status'] == 'completed' && json['procurement_closure'] is Map
+              ? (json['procurement_closure'] as Map)['reason']?.toString()
               : null
       ..createdAt =
           json['created_at'] != null

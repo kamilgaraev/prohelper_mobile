@@ -140,6 +140,22 @@ final _request =
       ..createdAt = DateTime(2026, 3, 14);
 
 void main() {
+  test('editable metadata cannot hide the receipt card or prove closure', () {
+    for (final status in ['draft', 'in_progress', 'completed']) {
+      final request = SiteRequestModel.fromJson({
+        'id': 1001,
+        'title': 'Material',
+        'status': status,
+        'priority': 'medium',
+        'request_type': 'material_request',
+        'metadata': {
+          'closure_without_procurement': {'reason': 'untrusted'},
+        },
+      });
+      expect(request.closedWithoutProcurement, isFalse);
+      expect(request.closureReason, isNull);
+    }
+  });
   Widget createWidget({
     SiteRequestModel? request,
     _FakeSiteRequestsRepository? repository,
@@ -207,9 +223,7 @@ void main() {
         'request_type': 'material_request',
         'material_quantity': 8,
         'material_unit': 'т',
-        'metadata': {
-          'closure_without_procurement': {'reason': 'Материал больше не нужен'},
-        },
+        'procurement_closure': {'reason': 'Материал больше не нужен'},
       });
       await tester.pumpWidget(createWidget(request: request));
       await tester.pump();
