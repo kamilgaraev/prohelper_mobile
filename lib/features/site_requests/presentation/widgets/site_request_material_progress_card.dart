@@ -51,7 +51,7 @@ class SiteRequestMaterialProgressCard extends StatelessWidget {
               child: Text(
                 value == null
                     ? 'Получение на объекте не подтверждено. Складская приёмка не закрывает потребность объекта.'
-                    : 'Количество не подтверждено. Проверьте материал и единицы измерения.',
+                    : 'Принятое количество не подтверждено. Проверьте материал, единицы и входной контроль.',
                 style: AppTypography.bodyMedium(context),
               ),
             ),
@@ -63,17 +63,6 @@ class SiteRequestMaterialProgressCard extends StatelessWidget {
               'Осталось получить и принять на объекте',
               quantity(value.remainingQuantity),
             ),
-            fact(
-              'Принято на складе',
-              quantity(value.warehouseAcceptedQuantity),
-            ),
-            if (value.warehouseRejectedQuantity != null &&
-                value.warehouseRejectedQuantity! > 0)
-              fact(
-                'Отклонено на складе',
-                quantity(value.warehouseRejectedQuantity),
-              ),
-            fact('Получено на объекте', quantity(value.siteReceivedQuantity)),
             if (value.isComplete)
               fact('Потребность объекта', 'Получена полностью')
             else ...[
@@ -105,6 +94,19 @@ class SiteRequestMaterialProgressCard extends StatelessWidget {
               ),
             ],
           ],
+          if (value?.warehouseAcceptedQuantity != null)
+            fact(
+              'Принято на складе',
+              quantity(value!.warehouseAcceptedQuantity),
+            ),
+          if (value?.warehouseRejectedQuantity != null &&
+              value!.warehouseRejectedQuantity! > 0)
+            fact(
+              'Отклонено на складе',
+              quantity(value.warehouseRejectedQuantity),
+            ),
+          if (value?.siteReceivedQuantity != null)
+            fact('Получено на объекте', quantity(value!.siteReceivedQuantity)),
         ],
       ),
     );

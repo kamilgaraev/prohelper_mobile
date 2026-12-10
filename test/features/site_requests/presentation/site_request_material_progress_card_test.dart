@@ -81,25 +81,28 @@ void main() {
     },
   );
 
-  testWidgets(
-    'несовместимые единицы не превращаются в подтверждённый остаток',
-    (tester) async {
-      await show(tester, {
-        ...payload(),
-        'quantities_confirmed': false,
-        'remaining_quantity': null,
-        'site_accepted_quantity': null,
-      });
-      expect(
-        find.text(
-          'Количество не подтверждено. Проверьте материал и единицы измерения.',
-        ),
-        findsOneWidget,
-      );
-      expect(find.text('Принято на объекте'), findsNothing);
-      expect(find.text('Получена полностью'), findsNothing);
-    },
-  );
+  testWidgets('несовместимые единицы не превращаются в подтверждённый остаток', (
+    tester,
+  ) async {
+    await show(tester, {
+      ...payload(),
+      'quantities_confirmed': false,
+      'remaining_quantity': null,
+      'site_accepted_quantity': null,
+    });
+    expect(
+      find.text(
+        'Принятое количество не подтверждено. Проверьте материал, единицы и входной контроль.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Принято на объекте'), findsNothing);
+    expect(find.text('Получено на объекте'), findsOneWidget);
+    expect(find.text('Принято на складе'), findsOneWidget);
+    expect(find.text('4 т'), findsOneWidget);
+    expect(find.text('0 т'), findsOneWidget);
+    expect(find.text('Получена полностью'), findsNothing);
+  });
 
   testWidgets(
     'старый сервер и старый кеш не подтверждают объект по складскому флагу',
