@@ -291,8 +291,9 @@ class _SiteRequestDetailContent extends ConsumerWidget {
           ],
           _RequestHeroCard(request: request),
           const SizedBox(height: 16),
-          if (request.requestType == 'material_request' ||
-              request.requestType == 'material') ...[
+          if (!request.closedWithoutProcurement &&
+              (request.requestType == 'material_request' ||
+                  request.requestType == 'material')) ...[
             SiteRequestMaterialProgressCard(progress: request.materialProgress),
             const SizedBox(height: 16),
           ],
@@ -378,7 +379,12 @@ class _RequestHeroCard extends StatelessWidget {
               _InfoLabel(label: 'ID #${request.serverId}'),
               _StatusBadge(
                 label: _statusLabel(request),
-                color: _statusColor(request.status),
+                color:
+                    _receiptStatusNeedsCheck(request)
+                        ? Theme.of(context).colorScheme.error
+                        : request.closedWithoutProcurement
+                        ? Theme.of(context).colorScheme.onSurfaceVariant
+                        : _statusColor(request.status),
               ),
               _SoftBadge(
                 icon: Icons.flag_outlined,
@@ -406,7 +412,10 @@ class _RequestAttentionBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final color = _attentionColor(request);
+    final color =
+        _receiptStatusNeedsCheck(request)
+            ? theme.colorScheme.error
+            : _attentionColor(request);
 
     return ProCard(
       child: Row(
@@ -1630,13 +1639,22 @@ int _transitionPriority(String status) {
   };
 }
 
+bool _receiptStatusNeedsCheck(SiteRequestModel request) =>
+    (request.requestType == 'material_request' ||
+        request.requestType == 'material') &&
+    !request.closedWithoutProcurement &&
+    (request.status == 'fulfilled' || request.status == 'completed') &&
+    !(request.materialProgress?.quantitiesConfirmed == true &&
+        request.materialProgress?.isComplete == true);
+
 String _attentionTitle(SiteRequestModel request) {
   final status = request.status.trim().toLowerCase();
 
-  if (request.materialProgress?.quantitiesConfirmed == true &&
-      request.materialProgress?.isComplete == false &&
-      (status == 'fulfilled' || status == 'completed')) {
-    return 'Остаток на объекте ещё не принят';
+  if (request.closedWithoutProcurement) return 'Заявка закрыта без закупки';
+  if (_receiptStatusNeedsCheck(request)) {
+    return request.materialProgress?.quantitiesConfirmed == true
+        ? 'Остаток на объекте ещё не принят'
+        : 'Проверьте получение на объекте';
   }
 
   if (_isUrgent(request.priority)) {
@@ -1658,10 +1676,12 @@ String _attentionTitle(SiteRequestModel request) {
 String _attentionDescription(SiteRequestModel request) {
   final status = request.status.trim().toLowerCase();
 
-  if (request.materialProgress?.quantitiesConfirmed == true &&
-      request.materialProgress?.isComplete == false &&
-      (status == 'fulfilled' || status == 'completed')) {
-    return 'В заявке указан завершённый статус. Проверьте остаток и получение на объекте.';
+  if (request.closedWithoutProcurement) {
+    return request.closureReason ??
+        'Потребность закрыта по отдельному решению.';
+  }
+  if (_receiptStatusNeedsCheck(request)) {
+    return 'В заявке указан завершённый статус, но полная приёмка на объекте не подтверждена. Проверьте данные.';
   }
 
   if (_isUrgent(request.priority)) {
@@ -1684,6 +1704,7 @@ String _attentionDescription(SiteRequestModel request) {
 
 IconData _attentionIcon(SiteRequestModel request) {
   final status = request.status.trim().toLowerCase();
+  if (_receiptStatusNeedsCheck(request)) return Icons.error_outline_rounded;
 
   if (_isUrgent(request.priority)) {
     return Icons.priority_high_rounded;
@@ -1710,6 +1731,8 @@ Color _attentionColor(SiteRequestModel request) {
 }
 
 String _statusLabel(SiteRequestModel request) {
+  if (request.closedWithoutProcurement) return 'Закрыта без закупки';
+  if (_receiptStatusNeedsCheck(request)) return 'Получение не подтверждено';
   final label = request.statusLabel?.trim();
   if (label != null && label.isNotEmpty) {
     return label;

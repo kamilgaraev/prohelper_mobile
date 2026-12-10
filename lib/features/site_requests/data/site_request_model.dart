@@ -341,6 +341,8 @@ class SiteRequestModel {
   List<SiteRequestPurchaseOrderSummary> purchaseOrders = const [];
   SiteRequestDeliverySummary? deliverySummary;
   SiteRequestMaterialProgress? materialProgress;
+  bool closedWithoutProcurement = false;
+  String? closureReason;
 
   SiteRequestModel();
 
@@ -517,6 +519,13 @@ class SiteRequestModel {
               : null
       ..warehouseId =
           metadata is Map ? _asNullableInt(metadata['warehouse_id']) : null
+      ..closedWithoutProcurement =
+          metadata is Map && metadata['closure_without_procurement'] is Map
+      ..closureReason =
+          metadata is Map && metadata['closure_without_procurement'] is Map
+              ? (metadata['closure_without_procurement'] as Map)['reason']
+                  ?.toString()
+              : null
       ..createdAt =
           json['created_at'] != null
               ? DateTime.tryParse(json['created_at'].toString())
