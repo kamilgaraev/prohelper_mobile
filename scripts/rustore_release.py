@@ -252,7 +252,8 @@ def publication_action(status: str) -> str:
 
 
 def verify_uploaded_draft(
-    details: dict[str, Any], version_id: int, version: ReleaseVersion
+    details: dict[str, Any], version_id: int, version: ReleaseVersion,
+    *, verified_upload: bool = False,
 ) -> None:
     if type(details.get("versionId")) is not int or details["versionId"] != version_id:
         raise RuStoreError("ID черновика RuStore не совпадает")
@@ -261,8 +262,11 @@ def verify_uploaded_draft(
     if details.get("publishType") != "MANUAL":
         raise RuStoreError("Черновик должен сохранять ручную публикацию")
     packages = details.get("packages")
+    if verified_upload and (packages is None or packages == []):
+        return
     if not isinstance(packages, list) or len(packages) != 1:
-        raise RuStoreError("В черновике должен быть ровно один проверяемый пакет")
+        count = len(packages) if isinstance(packages, list) else "нет списка"
+        raise RuStoreError(f"В черновике должен быть ровно один проверяемый пакет; получено: {count}")
     package = packages[0]
     if (
         not isinstance(package, dict)
@@ -272,6 +276,95 @@ def verify_uploaded_draft(
         or package["verCode"] != version.code
     ):
         raise RuStoreError("Основной пакет черновика не совпадает с версией проверенного AAB")
+
+
+def verify_uploaded_version(record: dict[str, Any], version_id: int, version: ReleaseVersion) -> None:
+    if (
+        record.get("versionId") != version_id
+        or record.get("versionStatus") != "DRAFT"
+        or record.get("versionName") != version.name
+        or type(record.get("versionCode")) is not int
+        or record["versionCode"] != version.code
+    ):
+        raise RuStoreError("RuStore не подтвердил версию и код загруженного AAB в выбранном DRAFT")
+
+
+def verify_upload_evidence(
+    metadata: dict[str, Any], log: str, *, upload_run_id: str,
+    build_run_id: str, release_tag: str, expected_sha256: str,
+    version_id: int, repository: str,
+) -> str:
+    parse_release_tag(release_tag)
+    if (
+        not isinstance(build_run_id, str) or not build_run_id.isdecimal()
+        or int(build_run_id) <= 0 or type(version_id) is not int or version_id <= 0
+        or not SHA256_PATTERN.fullmatch(expected_sha256)
+    ):
+        raise RuStoreError("Некорректные ожидаемые данные исходной загрузки")
+    if (
+        not upload_run_id.isdecimal() or int(upload_run_id) <= 0
+        or str(metadata.get("id")) != upload_run_id
+        or metadata.get("path", "").split("@", 1)[0] != ".github/workflows/rustore-submit.yml"
+        or metadata.get("event") != "workflow_dispatch"
+        or metadata.get("head_branch") != "main"
+        or metadata.get("status") != "completed"
+        or (metadata.get("repository") or {}).get("full_name") != repository
+        or (metadata.get("head_repository") or {}).get("full_name") != repository
+    ):
+        raise RuStoreError("Исходный запуск загрузки не соответствует штатному workflow")
+    source_sha = metadata.get("head_sha")
+    if not isinstance(source_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", source_sha):
+        raise RuStoreError("В исходной загрузке отсутствует корректный SHA")
+    expected = {
+        "BUILD_RUN_ID: ": build_run_id,
+        "EXPECTED_SHA256: ": expected_sha256.lower(),
+        "RELEASE_TAG: ": release_tag,
+        "Создана версия RuStore: ": str(version_id),
+    }
+    observed: dict[str, list[str]] = {key: [] for key in expected}
+    for line in log.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) != 3 or parts[1] != "Создание черновика и отправка проверенного AAB":
+            continue
+        timestamp_and_text = parts[2].split(maxsplit=1)
+        if len(timestamp_and_text) != 2 or not timestamp_and_text[0].endswith("Z"):
+            continue
+        value = timestamp_and_text[1].strip()
+        for prefix in expected:
+            if value.startswith(prefix):
+                observed_value = value[len(prefix):]
+                if prefix == "EXPECTED_SHA256: ":
+                    observed_value = observed_value.lower()
+                observed[prefix].append(observed_value)
+    if any(values != [expected[prefix]] for prefix, values in observed.items()):
+        raise RuStoreError("Журнал исходной загрузки не подтверждает сборку, хеш, тег и созданный черновик")
+    return source_sha
+
+
+def verified_upload_source(args: argparse.Namespace) -> str:
+    if (
+        not isinstance(getattr(args, "upload_run_metadata", None), Path)
+        or not isinstance(getattr(args, "upload_log", None), Path)
+        or not isinstance(getattr(args, "upload_run_id", None), str)
+        or not isinstance(getattr(args, "run_id", None), str)
+        or not isinstance(getattr(args, "repository", None), str)
+    ):
+        raise RuStoreError("Для продолжения нужны данные и журнал исходной загрузки")
+    metadata = load_json_object(args.upload_run_metadata, "данные исходной загрузки")
+    try:
+        log = args.upload_log.read_text(encoding="utf-8-sig")
+    except OSError as error:
+        raise RuStoreError("Не удалось прочитать журнал исходной загрузки") from error
+    return verify_upload_evidence(
+        metadata, log,
+        upload_run_id=args.upload_run_id, build_run_id=args.run_id,
+        release_tag=args.tag, expected_sha256=args.expected_sha256,
+        version_id=args.version_id, repository=args.repository,
+    )
+
+
+def verify_upload(args: argparse.Namespace) -> None:
+    print(verified_upload_source(args))
 
 
 class RuStoreClient:
@@ -344,14 +437,20 @@ class RuStoreClient:
         )
         self._json_request("POST", path)
 
-    def version_status(self, version_id: int) -> str:
+    def version_record(self, version_id: int) -> dict[str, Any]:
         body = self._json_request(
             "GET", f"{self.application_path}/version?ids={version_id}"
         )
         content = body.get("content") if isinstance(body, dict) else None
         if not isinstance(content, list) or len(content) != 1:
             raise RuStoreError("Версия с указанным идентификатором не найдена")
-        status = content[0].get("versionStatus")
+        record = content[0]
+        if not isinstance(record, dict) or record.get("versionId") != version_id:
+            raise RuStoreError("RuStore вернул другую версию")
+        return record
+
+    def version_status(self, version_id: int) -> str:
+        status = self.version_record(version_id).get("versionStatus")
         if not isinstance(status, str) or not status:
             raise RuStoreError("RuStore не вернул статус версии")
         return status
@@ -445,6 +544,8 @@ def submit_release(args: argparse.Namespace) -> None:
     resume_uploaded = getattr(args, "resume_uploaded", False)
     if resume_uploaded and (type(args.version_id) is not int or args.version_id <= 0):
         raise RuStoreError("Для продолжения загруженного AAB нужен положительный ID черновика")
+    if resume_uploaded:
+        verified_upload_source(args)
     if not SHA256_PATTERN.fullmatch(args.expected_sha256):
         raise RuStoreError("Ожидаемый SHA-256 должен содержать ровно 64 шестнадцатеричных символа")
     if not args.aab.is_file() or args.aab.suffix.lower() != ".aab":
@@ -464,14 +565,17 @@ def submit_release(args: argparse.Namespace) -> None:
         print(f"Продолжается существующая версия RuStore: {version_id}", flush=True)
     write_github_output("version_id", str(version_id))
     if resume_uploaded:
-        verify_uploaded_draft(client.version_details(version_id), version_id, version)
+        verify_uploaded_version(client.version_record(version_id), version_id, version)
+        verify_uploaded_draft(client.version_details(version_id), version_id, version,
+                              verified_upload=True)
         print(
-            f"Проверен DRAFT {version_id}: основной пакет {version.name} ({version.code}), "
+            f"Проверен DRAFT {version_id} и исходная загрузка AAB {version.name} ({version.code}), "
             "ручная публикация; повторная загрузка не выполняется",
             flush=True,
         )
     else:
         client.upload_aab(version_id, args.aab)
+        print(f"Загрузка AAB подтверждена: versionId {version_id}, SHA-256 {actual_sha256}", flush=True)
     client.authenticate()
     client.commit_draft(version_id, args.priority_update)
     print(
@@ -504,8 +608,24 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument("--priority-update", type=int, choices=range(0, 6), default=0)
     submit.add_argument("--version-id", type=int)
     submit.add_argument("--resume-uploaded", action="store_true")
+    submit.add_argument("--upload-run-id")
+    submit.add_argument("--upload-run-metadata", type=Path)
+    submit.add_argument("--upload-log", type=Path)
+    submit.add_argument("--run-id")
+    submit.add_argument("--repository")
     submit.add_argument("--expected-sha256", required=True)
     submit.set_defaults(handler=submit_release)
+
+    upload = commands.add_parser("verify-upload")
+    upload.add_argument("--upload-run-id", required=True)
+    upload.add_argument("--upload-run-metadata", required=True, type=Path)
+    upload.add_argument("--upload-log", required=True, type=Path)
+    upload.add_argument("--run-id", required=True)
+    upload.add_argument("--tag", required=True)
+    upload.add_argument("--expected-sha256", required=True)
+    upload.add_argument("--version-id", required=True, type=int)
+    upload.add_argument("--repository", required=True)
+    upload.set_defaults(handler=verify_upload)
 
     verify_run = commands.add_parser("verify-run")
     verify_run.add_argument("--print-sha", action="store_true", help="Вывести проверенный SHA исходного кода")
