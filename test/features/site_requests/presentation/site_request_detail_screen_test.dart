@@ -140,6 +140,22 @@ final _request =
       ..createdAt = DateTime(2026, 3, 14);
 
 void main() {
+  test('editable metadata cannot hide the receipt card or prove closure', () {
+    for (final status in ['draft', 'in_progress', 'completed']) {
+      final request = SiteRequestModel.fromJson({
+        'id': 1001,
+        'title': 'Material',
+        'status': status,
+        'priority': 'medium',
+        'request_type': 'material_request',
+        'metadata': {
+          'closure_without_procurement': {'reason': 'untrusted'},
+        },
+      });
+      expect(request.closedWithoutProcurement, isFalse);
+      expect(request.closureReason, isNull);
+    }
+  });
   Widget createWidget({
     SiteRequestModel? request,
     _FakeSiteRequestsRepository? repository,
@@ -175,6 +191,49 @@ void main() {
     );
   }
 
+  testWidgets(
+    'исторический завершённый статус без подтверждения не выглядит полной приёмкой',
+    (tester) async {
+      final request =
+          SiteRequestModel()
+            ..serverId = 1001
+            ..title = 'Арматура'
+            ..status = 'completed'
+            ..statusLabel = 'Закрыта'
+            ..priority = 'medium'
+            ..requestType = 'material_request'
+            ..materialQuantity = 8
+            ..materialUnit = 'т';
+      await tester.pumpWidget(createWidget(request: request));
+      await tester.pump();
+      expect(find.text('Получение не подтверждено'), findsWidgets);
+      expect(find.text('Проверьте получение на объекте'), findsOneWidget);
+      expect(find.text('Все действия по этой заявке завершены.'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'отдельное закрытие без закупки сохраняет причину и не требует поставки',
+    (tester) async {
+      final request = SiteRequestModel.fromJson({
+        'id': 1001,
+        'title': 'Арматура',
+        'status': 'completed',
+        'priority': 'medium',
+        'request_type': 'material_request',
+        'material_quantity': 8,
+        'material_unit': 'т',
+        'procurement_closure': {'reason': 'Материал больше не нужен'},
+      });
+      await tester.pumpWidget(createWidget(request: request));
+      await tester.pump();
+      expect(find.text('Заявка закрыта без закупки'), findsOneWidget);
+      expect(find.text('Материал больше не нужен'), findsOneWidget);
+      expect(find.text('Обеспечение объекта'), findsNothing);
+      expect(find.text('Получение не подтверждено'), findsNothing);
+    },
+  );
+
   testWidgets('показывает ключевой контекст, группу и историю по заявке', (
     tester,
   ) async {
@@ -196,6 +255,29 @@ void main() {
     expect(find.text('Иван Петров'), findsWidgets);
     expect(find.text('Подтвердить время поставки до 14:00.'), findsOneWidget);
   });
+
+  testWidgets(
+    'складской флаг старого ответа не означает полную приёмку на объекте',
+    (tester) async {
+      final request =
+          SiteRequestModel()
+            ..serverId = 1001
+            ..title = 'Арматура'
+            ..status = 'in_progress'
+            ..priority = 'medium'
+            ..requestType = 'material_request'
+            ..materialQuantity = 8
+            ..materialUnit = 'т'
+            ..materialsReceived = true;
+      await tester.pumpWidget(createWidget(request: request));
+      await tester.pump();
+      expect(find.text('Материалы приняты'), findsNothing);
+      expect(
+        find.textContaining('Складская приёмка не закрывает потребность'),
+        findsOneWidget,
+      );
+    },
+  );
 
   testWidgets('узкая деталь заявки прокручивает полный кеш-статусный баннер', (
     tester,
