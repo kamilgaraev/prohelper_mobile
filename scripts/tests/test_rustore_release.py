@@ -283,7 +283,19 @@ class ApiContractTest(unittest.TestCase):
         request = urlopen.call_args.args[0]
         self.assertEqual(request.method, "GET")
         self.assertEqual(request.full_url,
-                         "https://public-api-m.rustore.ru/public/v2/application/ru.example.app/version/734")
+                         "https://public-api.rustore.ru/public/v2/application/ru.example.app/version/734")
+
+    @patch("rustore_release.urllib.request.urlopen")
+    def test_connection_error_reports_kind_without_credentials_or_response(self, urlopen):
+        urlopen.side_effect = rustore_release.urllib.error.URLError(
+            ConnectionRefusedError("private token and response")
+        )
+        client = rustore_release.RuStoreClient("ru.example.app", "test-key", "private-key")
+        client.token = "private-token"
+        with self.assertRaises(rustore_release.RuStoreError) as error:
+            client.version_details(734)
+        self.assertIn("ConnectionRefusedError", str(error.exception))
+        self.assertNotIn("private", str(error.exception))
 
     @patch("rustore_release.create_client")
     def test_refreshes_authentication_after_upload_before_commit(self, create_client):

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 
-API_ORIGIN = "https://public-api-m.rustore.ru"
+API_ORIGIN = "https://public-api.rustore.ru"
 TAG_PATTERN = re.compile(
     r"^android-v(?P<name>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\+(?P<code>[0-9]+)$"
 )
@@ -403,7 +403,8 @@ class RuStoreClient:
             response_body = error.read()
             status = error.code
         except urllib.error.URLError as error:
-            raise RuStoreError("Не удалось подключиться к RuStore") from error
+            reason_type = type(error.reason).__name__
+            raise RuStoreError(f"Не удалось подключиться к RuStore ({reason_type})") from error
         return require_ok(self._decode_response(status, response_body))
 
     @staticmethod
