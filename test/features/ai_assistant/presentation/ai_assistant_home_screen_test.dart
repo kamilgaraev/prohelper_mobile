@@ -32,7 +32,7 @@ void main() {
     expect(find.byType(OutlinedButton), findsNothing);
   });
 
-  testWidgets('new chat button follows the intro at compact large text size', (
+  testWidgets('shows new chat and the latest conversation before statistics', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(720, 1280);
@@ -59,15 +59,34 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    final intro = find.textContaining('прошлым разборам');
     final button = find.widgetWithText(FilledButton, 'Новый чат');
-    expect(intro, findsOneWidget);
-    expect(button, findsOneWidget);
+    final title = find.text('Сроки по корпусу 2');
+    expect(button.hitTestable(), findsOneWidget);
+    expect(title.hitTestable(), findsOneWidget);
     expect(
-      tester.getTopLeft(button).dy,
-      greaterThanOrEqualTo(tester.getBottomLeft(intro).dy),
+      tester.getTopLeft(title).dy,
+      greaterThanOrEqualTo(tester.getBottomLeft(button).dy),
     );
+    expect(find.text('Статистика помощника'), findsNothing);
+    await tester.tap(find.byTooltip('Найти диалог'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'Поставка');
+    await tester.pumpAndSettle();
+    expect(title, findsNothing);
+    expect(find.text('Остатки материалов'), findsOneWidget);
+    await tester.tap(find.byTooltip('Закрыть поиск'));
+    await tester.pumpAndSettle();
+    expect(title, findsOneWidget);
     expect(tester.takeException(), isNull);
+    await tester.tap(find.byTooltip('Меню помощника'));
+    await tester.pumpAndSettle();
+    for (final item in ['Документы', 'Память', 'Баланс', 'Статистика']) {
+      expect(find.text(item), findsOneWidget);
+    }
+    await tester.tap(find.text('Статистика'));
+    await tester.pumpAndSettle();
+    expect(find.text('Статистика помощника'), findsOneWidget);
+    expect(find.text('Запросов: 0'), findsOneWidget);
   });
 }
 
@@ -82,7 +101,22 @@ class _Repository extends AiAssistantRepository {
       remaining: null,
       percentageUsed: null,
     ),
-    conversations: [],
+    conversations: [
+      AiConversationModel(
+        id: 1,
+        title: 'Сроки по корпусу 2',
+        createdAt: null,
+        updatedAt: null,
+        lastMessagePreview: 'Монтаж каркаса отстаёт на четыре дня.',
+      ),
+      AiConversationModel(
+        id: 2,
+        title: 'Остатки материалов',
+        createdAt: null,
+        updatedAt: null,
+        lastMessagePreview: 'Следующая поставка запланирована на завтра.',
+      ),
+    ],
   );
 }
 
