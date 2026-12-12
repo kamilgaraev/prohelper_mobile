@@ -196,12 +196,15 @@ class ApiContractTest(unittest.TestCase):
 
     @patch("rustore_release.create_client")
     def test_resumes_uploaded_bundle_without_uploading_again(self, create_client):
+        proof_patch = patch("rustore_release.verified_upload_source", return_value="a" * 40)
+        proof = proof_patch.start()
+        self.addCleanup(proof_patch.stop)
         client = create_client.return_value
         client.version_details.return_value = {
             "versionId": 2064757837,
             "versionStatus": "DRAFT",
             "publishType": "MANUAL",
-            "packages": [{"isMainApk": True, "verName": "1.0.1", "verCode": 5}],
+            "packages": [],
         }
         with tempfile.TemporaryDirectory() as temp_dir:
             artifact = Path(temp_dir) / "app-release.aab"
@@ -218,6 +221,7 @@ class ApiContractTest(unittest.TestCase):
         client.upload_aab.assert_not_called()
         client.version_details.assert_called_once_with(2064757837)
         client.commit_draft.assert_called_once_with(2064757837, 0)
+        proof.assert_called_once_with(args)
         self.assertEqual(client.method_calls, [
             call.authenticate(), call.version_details(2064757837),
             call.authenticate(), call.commit_draft(2064757837, 0),
@@ -225,6 +229,9 @@ class ApiContractTest(unittest.TestCase):
 
     @patch("rustore_release.create_client")
     def test_refuses_unverified_uploaded_draft_before_commit(self, create_client):
+        proof_patch = patch("rustore_release.verified_upload_source", return_value="a" * 40)
+        proof_patch.start()
+        self.addCleanup(proof_patch.stop)
         valid = {
             "versionId": 734, "versionStatus": "DRAFT", "publishType": "MANUAL",
             "packages": [{"isMainApk": True, "verName": "1.0.1", "verCode": 5}],
@@ -233,8 +240,7 @@ class ApiContractTest(unittest.TestCase):
             dict(valid, versionId=735), dict(valid, versionId="734"),
             dict(valid, versionStatus="MODERATION"),
             dict(valid, versionStatus="READY_FOR_PUBLICATION"),
-            dict(valid, publishType="INSTANTLY"), dict(valid, packages=[]),
-            dict(valid, packages=None), dict(valid, packages=[{}, {}]),
+            dict(valid, publishType="INSTANTLY"), dict(valid, packages=[{}, {}]),
             dict(valid, packages=[None]), dict(valid, packages=[{}]),
             dict(valid, packages=[{"isMainApk": False, "verName": "1.0.1", "verCode": 5}]),
             dict(valid, packages=[{"isMainApk": True, "verName": "1.0.0", "verCode": 5}]),
@@ -260,6 +266,22 @@ class ApiContractTest(unittest.TestCase):
                     client.create_draft.assert_not_called()
                     client.upload_aab.assert_not_called()
                     client.commit_draft.assert_not_called()
+
+    @patch("rustore_release.create_client")
+    def test_requires_original_upload_proof_before_recovery(self, create_client):
+        args = SimpleNamespace(tag="android-v1.0.1+5", version_id=734, resume_uploaded=True)
+        with self.assertRaisesRegex(rustore_release.RuStoreError, "исходной загрузки"):
+            rustore_release.submit_release(args)
+        create_client.assert_not_called()
+
+    def test_unlisted_aab_requires_verified_upload(self):
+        details = {"versionId": 734, "versionStatus": "DRAFT", "publishType": "MANUAL"}
+        version = rustore_release.ReleaseVersion("1.0.1", 5)
+        for packages in (None, []):
+            details["packages"] = packages
+            with self.assertRaises(rustore_release.RuStoreError):
+                rustore_release.verify_uploaded_draft(details, 734, version)
+            rustore_release.verify_uploaded_draft(details, 734, version, verified_upload=True)
 
     @patch("rustore_release.create_client")
     def test_requires_existing_id_for_uploaded_bundle_recovery(self, create_client):
@@ -339,6 +361,49 @@ class ApiContractTest(unittest.TestCase):
         client.commit_draft.assert_called_once_with(2064757837, 0)
 
 
+class UploadEvidenceTest(unittest.TestCase):
+    def setUp(self):
+        self.metadata = {
+            "id": 123, "path": ".github/workflows/rustore-submit.yml",
+            "event": "workflow_dispatch", "head_branch": "main", "status": "completed",
+            "head_sha": "a" * 40,
+            "repository": {"full_name": "owner/repo"},
+            "head_repository": {"full_name": "owner/repo"},
+        }
+        self.expected = dict(upload_run_id="123", build_run_id="456",
+                             release_tag="android-v1.0.1+5", expected_sha256="b" * 64,
+                             version_id=734, repository="owner/repo")
+        self.prefix = "job\tСоздание черновика и отправка проверенного AAB\t2026-12-12T18:00:00.000Z "
+        self.log = "\n".join(self.prefix + value for value in (
+            "  BUILD_RUN_ID: 456", "  EXPECTED_SHA256: " + "b" * 64,
+            "  RELEASE_TAG: android-v1.0.1+5", "Создана версия RuStore: 734",
+        ))
+
+    def test_accepts_matching_reviewable_workflow_and_upload_log(self):
+        self.assertEqual(rustore_release.verify_upload_evidence(
+            self.metadata, self.log, **self.expected), "a" * 40)
+
+    def test_refuses_unrelated_or_pending_original_workflow(self):
+        for change in ({"id": 124}, {"path": "other.yml"}, {"event": "pull_request"},
+                       {"head_branch": "task/other"}, {"status": "in_progress"},
+                       {"repository": {"full_name": "other/repo"}},
+                       {"head_repository": {"full_name": "other/repo"}}, {"head_sha": "bad"}):
+            with self.subTest(change=change), self.assertRaises(rustore_release.RuStoreError):
+                rustore_release.verify_upload_evidence(dict(self.metadata, **change),
+                                                       self.log, **self.expected)
+
+    def test_refuses_changed_identity_missing_or_ambiguous_evidence(self):
+        for old, new in (("456", "457"), ("b" * 64, "c" * 64), ("1.0.1+5", "1.0.2+6"),
+                         ("734", "735"), ("Создание черновика и отправка проверенного AAB", "Проверка клиента RuStore")):
+            with self.subTest(old=old), self.assertRaises(rustore_release.RuStoreError):
+                rustore_release.verify_upload_evidence(self.metadata, self.log.replace(old, new),
+                                                       **self.expected)
+        for log in ("", self.log + "\n" + self.prefix + "Создана версия RuStore: 735",
+                    self.log.replace(self.prefix, "")):
+            with self.subTest(log=log), self.assertRaises(rustore_release.RuStoreError):
+                rustore_release.verify_upload_evidence(self.metadata, log, **self.expected)
+
+
 class WorkflowContractTest(unittest.TestCase):
     def test_build_workflow_validates_and_uploads_aab_without_store_api(self):
         workflow = (
@@ -384,7 +449,11 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn('draft_args+=(--version-id "$VERSION_ID")', workflow)
         self.assertIn("resume_uploaded:", workflow)
         self.assertIn("RESUME_UPLOADED: ${{ inputs.resume_uploaded }}", workflow)
-        self.assertIn('draft_args+=(--resume-uploaded)', workflow)
+        self.assertIn('draft_args+=(--resume-uploaded --upload-run-id "$UPLOAD_RUN_ID"', workflow)
+        self.assertIn("--attempt 1 --log", workflow)
+        self.assertIn('verify-upload', workflow)
+        self.assertLess(workflow.index('verify-upload'), workflow.index('RUSTORE_KEY_ID'))
+        self.assertIn('verify-release-review.py "$upload_source_sha"', workflow)
         self.assertIn('"$RESUME_UPLOADED" == "true" && -z "$VERSION_ID"', workflow)
         self.assertIn("actions: read", workflow)
         self.assertIn("run-id: ${{ inputs.build_run_id }}", workflow)
