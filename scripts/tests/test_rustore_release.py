@@ -200,6 +200,10 @@ class ApiContractTest(unittest.TestCase):
         proof = proof_patch.start()
         self.addCleanup(proof_patch.stop)
         client = create_client.return_value
+        client.version_record.return_value = {
+            "versionId": 2064757837, "versionStatus": "DRAFT",
+            "versionName": "1.0.1", "versionCode": 5,
+        }
         client.version_details.return_value = {
             "versionId": 2064757837,
             "versionStatus": "DRAFT",
@@ -223,7 +227,7 @@ class ApiContractTest(unittest.TestCase):
         client.commit_draft.assert_called_once_with(2064757837, 0)
         proof.assert_called_once_with(args)
         self.assertEqual(client.method_calls, [
-            call.authenticate(), call.version_details(2064757837),
+            call.authenticate(), call.version_record(2064757837), call.version_details(2064757837),
             call.authenticate(), call.commit_draft(2064757837, 0),
         ])
 
@@ -260,10 +264,41 @@ class ApiContractTest(unittest.TestCase):
                 with self.subTest(details=details):
                     create_client.reset_mock()
                     client = create_client.return_value
+                    client.version_record.return_value = {
+                        "versionId": 734, "versionStatus": "DRAFT",
+                        "versionName": "1.0.1", "versionCode": 5,
+                    }
                     client.version_details.return_value = details
                     with self.assertRaises(rustore_release.RuStoreError):
                         rustore_release.submit_release(args)
                     client.create_draft.assert_not_called()
+                    client.upload_aab.assert_not_called()
+                    client.commit_draft.assert_not_called()
+
+    @patch("rustore_release.verified_upload_source", return_value="a" * 40)
+    @patch("rustore_release.create_client")
+    def test_created_draft_provenance_without_server_upload_confirmation_cannot_commit(self, create_client, proof):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            artifact = Path(temp_dir) / "app-release.aab"
+            artifact.write_bytes(b"test signed bundle")
+            args = SimpleNamespace(
+                tag="android-v1.0.1+5", aab=artifact,
+                expected_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                whats_new="Исправили ошибки", min_android_version=5,
+                priority_update=0, version_id=734, resume_uploaded=True,
+            )
+            valid = {"versionId": 734, "versionStatus": "DRAFT", "versionName": "1.0.1", "versionCode": 5}
+            for record in ({"versionId": 734, "versionStatus": "DRAFT"},
+                           dict(valid, versionId=735), dict(valid, versionName="1.0.0"),
+                           dict(valid, versionCode=4), dict(valid, versionCode="5"),
+                           dict(valid, versionStatus="MODERATION")):
+                with self.subTest(record=record):
+                    create_client.reset_mock()
+                    client = create_client.return_value
+                    client.version_record.return_value = record
+                    with self.assertRaisesRegex(rustore_release.RuStoreError, "не подтвердил"):
+                        rustore_release.submit_release(args)
+                    client.version_details.assert_not_called()
                     client.upload_aab.assert_not_called()
                     client.commit_draft.assert_not_called()
 
@@ -382,6 +417,13 @@ class UploadEvidenceTest(unittest.TestCase):
     def test_accepts_matching_reviewable_workflow_and_upload_log(self):
         self.assertEqual(rustore_release.verify_upload_evidence(
             self.metadata, self.log, **self.expected), "a" * 40)
+
+    def test_normalizes_original_uppercase_or_mixed_hash(self):
+        for original_hash in (("b" * 64).upper(), "bB" * 32):
+            with self.subTest(original_hash=original_hash):
+                self.assertEqual(rustore_release.verify_upload_evidence(
+                    self.metadata, self.log.replace("b" * 64, original_hash), **self.expected),
+                    "a" * 40)
 
     def test_refuses_unrelated_or_pending_original_workflow(self):
         for change in ({"id": 124}, {"path": "other.yml"}, {"event": "pull_request"},

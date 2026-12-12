@@ -278,6 +278,17 @@ def verify_uploaded_draft(
         raise RuStoreError("Основной пакет черновика не совпадает с версией проверенного AAB")
 
 
+def verify_uploaded_version(record: dict[str, Any], version_id: int, version: ReleaseVersion) -> None:
+    if (
+        record.get("versionId") != version_id
+        or record.get("versionStatus") != "DRAFT"
+        or record.get("versionName") != version.name
+        or type(record.get("versionCode")) is not int
+        or record["versionCode"] != version.code
+    ):
+        raise RuStoreError("RuStore не подтвердил версию и код загруженного AAB в выбранном DRAFT")
+
+
 def verify_upload_evidence(
     metadata: dict[str, Any], log: str, *, upload_run_id: str,
     build_run_id: str, release_tag: str, expected_sha256: str,
@@ -321,7 +332,10 @@ def verify_upload_evidence(
         value = timestamp_and_text[1].strip()
         for prefix in expected:
             if value.startswith(prefix):
-                observed[prefix].append(value[len(prefix):])
+                observed_value = value[len(prefix):]
+                if prefix == "EXPECTED_SHA256: ":
+                    observed_value = observed_value.lower()
+                observed[prefix].append(observed_value)
     if any(values != [expected[prefix]] for prefix, values in observed.items()):
         raise RuStoreError("Журнал исходной загрузки не подтверждает сборку, хеш, тег и созданный черновик")
     return source_sha
@@ -423,14 +437,20 @@ class RuStoreClient:
         )
         self._json_request("POST", path)
 
-    def version_status(self, version_id: int) -> str:
+    def version_record(self, version_id: int) -> dict[str, Any]:
         body = self._json_request(
             "GET", f"{self.application_path}/version?ids={version_id}"
         )
         content = body.get("content") if isinstance(body, dict) else None
         if not isinstance(content, list) or len(content) != 1:
             raise RuStoreError("Версия с указанным идентификатором не найдена")
-        status = content[0].get("versionStatus")
+        record = content[0]
+        if not isinstance(record, dict) or record.get("versionId") != version_id:
+            raise RuStoreError("RuStore вернул другую версию")
+        return record
+
+    def version_status(self, version_id: int) -> str:
+        status = self.version_record(version_id).get("versionStatus")
         if not isinstance(status, str) or not status:
             raise RuStoreError("RuStore не вернул статус версии")
         return status
@@ -545,6 +565,7 @@ def submit_release(args: argparse.Namespace) -> None:
         print(f"Продолжается существующая версия RuStore: {version_id}", flush=True)
     write_github_output("version_id", str(version_id))
     if resume_uploaded:
+        verify_uploaded_version(client.version_record(version_id), version_id, version)
         verify_uploaded_draft(client.version_details(version_id), version_id, version,
                               verified_upload=True)
         print(
@@ -554,6 +575,7 @@ def submit_release(args: argparse.Namespace) -> None:
         )
     else:
         client.upload_aab(version_id, args.aab)
+        print(f"Загрузка AAB подтверждена: versionId {version_id}, SHA-256 {actual_sha256}", flush=True)
     client.authenticate()
     client.commit_draft(version_id, args.priority_update)
     print(
