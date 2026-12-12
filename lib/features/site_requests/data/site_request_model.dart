@@ -1,4 +1,6 @@
-﻿import 'package:isar/isar.dart';
+import 'package:isar/isar.dart';
+
+import 'site_request_material_progress.dart';
 
 class SiteRequestTransition {
   const SiteRequestTransition({
@@ -338,6 +340,9 @@ class SiteRequestModel {
   List<SiteRequestSupplierRequestSummary> supplierRequests = const [];
   List<SiteRequestPurchaseOrderSummary> purchaseOrders = const [];
   SiteRequestDeliverySummary? deliverySummary;
+  SiteRequestMaterialProgress? materialProgress;
+  bool closedWithoutProcurement = false;
+  String? closureReason;
 
   SiteRequestModel();
 
@@ -514,6 +519,12 @@ class SiteRequestModel {
               : null
       ..warehouseId =
           metadata is Map ? _asNullableInt(metadata['warehouse_id']) : null
+      ..closedWithoutProcurement =
+          json['status'] == 'completed' && json['procurement_closure'] is Map
+      ..closureReason =
+          json['status'] == 'completed' && json['procurement_closure'] is Map
+              ? (json['procurement_closure'] as Map)['reason']?.toString()
+              : null
       ..createdAt =
           json['created_at'] != null
               ? DateTime.tryParse(json['created_at'].toString())
@@ -524,6 +535,12 @@ class SiteRequestModel {
       ..purchaseRequests = purchaseRequests
       ..supplierRequests = supplierRequests
       ..purchaseOrders = purchaseOrders
+      ..materialProgress =
+          json['material_progress'] is Map
+              ? SiteRequestMaterialProgress.fromJson(
+                Map<String, dynamic>.from(json['material_progress'] as Map),
+              )
+              : null
       ..deliverySummary =
           rawDeliverySummary is Map
               ? SiteRequestDeliverySummary.fromJson(
