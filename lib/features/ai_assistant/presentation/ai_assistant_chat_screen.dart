@@ -15,7 +15,6 @@ import '../../../core/models/user_context.dart';
 import '../../../core/network/api_exception.dart';
 import '../../../core/providers/context_provider.dart';
 import '../../../core/theme/app_typography.dart';
-import '../../../core/widgets/app_empty_state.dart';
 import '../../../core/widgets/app_loading_state.dart';
 import '../../../core/widgets/industrial_card.dart';
 import '../../projects/domain/projects_provider.dart';
@@ -28,10 +27,8 @@ import '../data/assistant_source_navigation.dart';
 import '../data/ai_assistant_draft_turn_store.dart';
 import '../data/ai_assistant_models.dart';
 import '../data/ai_assistant_repository.dart';
-import 'ai_assistant_memory_screen.dart';
+import 'ai_assistant_menu.dart';
 import 'ai_assistant_sharing_screen.dart';
-import 'ai_assistant_credits_screen.dart';
-import 'ai_assistant_documents_screen.dart';
 import 'ai_assistant_presentation_view.dart';
 
 const _progressLabels = <String, List<String>>{
@@ -230,6 +227,10 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
   String? _error;
   String? _actionError;
   int? _conversationId;
+  String? _conversationTitle;
+  final _latestMessageKey = GlobalKey();
+  final _historyCenter = UniqueKey();
+  int _olderMessages = 0;
   AiActionPreviewModel? _activePreview;
   CancelToken? _sendCancelToken;
   int _requestRevision = 0;
@@ -299,6 +300,8 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       _draftRevision++;
       _uploadRevision++;
       _conversationId = widget.conversationId;
+      _conversationTitle = null;
+      _olderMessages = 0;
       _draftImages = const [];
       _isUploadingImage = false;
       _imageUploadProgress = null;
@@ -386,6 +389,8 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       if (!mounted || requestRevision != _requestRevision) return;
       setState(() {
         _conversationId = details.conversation.id;
+        _conversationTitle = details.conversation.title.trim();
+        _olderMessages = 0;
         _canWrite = details.conversation.canWrite;
         _canManageParticipants = details.conversation.canManageParticipants;
         _messages = details.messages;
@@ -399,7 +404,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       if (!_isSending && activeRequest?.isActive == true) {
         _observeRequest(activeRequest!.requestId, snapshot: activeRequest);
       }
-      _scrollToBottom();
+      _revealLatestMessage();
     } catch (error) {
       if (!mounted || requestRevision != _requestRevision) return;
       setState(() {
@@ -424,10 +429,12 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
         return null;
       }
       setState(() {
+        final previousCount = _messages.length;
         final combined =
             page == 1 ? result.items : [...result.items, ..._messages];
         final ids = <int>{};
         _messages = combined.where((message) => ids.add(message.id)).toList();
+        if (page > 1) _olderMessages += _messages.length - previousCount;
         _nextHistoryPage = result.nextPage;
       });
       return result.activeRequest;
@@ -606,7 +613,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
         _interimResult?.revision != previousInterim?.revision &&
         _scrollController.hasClients &&
         _scrollController.position.extentAfter < 80) {
-      _scrollToBottom();
+      _revealLatestMessage();
     }
     return false;
   }
@@ -727,7 +734,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
         ),
       );
     }
-    _scrollToBottom();
+    if (_isReadingLatest) _revealLatestMessage();
   }
 
   Future<void> _refreshAfterRecovery(
@@ -747,6 +754,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       final ids = <int>{};
       final userRequests = <String>{};
       setState(() {
+        _conversationTitle = details.conversation.title.trim();
         _canWrite = details.conversation.canWrite;
         _canManageParticipants = details.conversation.canManageParticipants;
         _messages = [...details.messages, ..._messages]
@@ -760,7 +768,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
             })
             .toList(growable: false);
       });
-      _scrollToBottom();
+      if (_isReadingLatest) _revealLatestMessage();
     } catch (error) {
       if (isCurrentScope()) {
         _showSnackBar(_resolveError(error));
@@ -885,6 +893,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     const supportedSourcePreviews = [AiAssistantDocumentCellPreview.kind];
     setState(() => _isQuoting = true);
     _quotingRequestId = requestId;
+    FocusScope.of(context).unfocus();
     final quote = await _confirmQuote(
       message,
       requestId,
@@ -949,7 +958,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       }
     });
 
-    _scrollToBottom();
+    _revealLatestMessage();
 
     try {
       _activeRequestId = requestId;
@@ -987,8 +996,6 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       });
       _startPolling(requestId, requestRevision, conversationAtSend);
     }
-
-    _scrollToBottom();
   }
 
   Future<void> _pickImage() async {
@@ -1222,6 +1229,8 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       _imageUploadProgress = null;
       _imageError = null;
       _conversationId = null;
+      _conversationTitle = null;
+      _olderMessages = 0;
       _activePreview = null;
       _actionError = null;
       _error = null;
@@ -1265,6 +1274,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       return;
     }
     if (!_canWrite) return;
+    FocusScope.of(context).unfocus();
     final revision = _requestRevision;
     final conversation = _conversationId;
     if (_isPreviewLoading || _isActionBusy || !action.allowed) {
@@ -1305,7 +1315,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       });
     }
 
-    _scrollToBottom();
+    _revealLatestMessage();
   }
 
   Future<void> _executeActivePreview() async {
@@ -1355,7 +1365,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       _failPreviewOperation(error);
     }
 
-    _scrollToBottom();
+    _revealLatestMessage();
   }
 
   void _closeActionPreview() {
@@ -1426,19 +1436,37 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     return UserMessage.fromError(error);
   }
 
-  void _scrollToBottom() {
+  bool get _isReadingLatest =>
+      !_scrollController.hasClients ||
+      _scrollController.position.extentAfter < 80;
+
+  void _revealLatestMessage({int attempts = 0}) {
+    final scope = _conversationScopeRevision;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_scrollController.hasClients) {
+      if (!mounted ||
+          scope != _conversationScopeRevision ||
+          !_scrollController.hasClients) {
         return;
       }
-
       final position = _scrollController.position;
-      if (position.maxScrollExtent <= position.minScrollExtent) return;
-      _scrollController.animateTo(
-        position.maxScrollExtent + 80,
-        duration: const Duration(milliseconds: 250),
-        curve: Curves.easeOut,
-      );
+      if (_nextHistoryPage != null &&
+          _olderMessages == 0 &&
+          position.maxScrollExtent == 0 &&
+          position.minScrollExtent < 0) {
+        _scrollController.jumpTo(position.minScrollExtent);
+        return;
+      }
+      final last = _latestMessageKey.currentContext;
+      if (last != null) {
+        Scrollable.ensureVisible(
+          last,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOut,
+        );
+      } else if (position.maxScrollExtent > 0 && attempts < 3) {
+        _scrollController.jumpTo(position.maxScrollExtent);
+        _revealLatestMessage(attempts: attempts + 1);
+      }
     });
   }
 
@@ -1701,48 +1729,487 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     };
   }
 
+  Widget _buildComposer(BuildContext context) {
+    final theme = Theme.of(context);
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(8, 8, 12, 10),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (_draftImages.isNotEmpty || _isUploadingImage)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    ..._draftImages.map(
+                      (image) => Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(10),
+                            child: Image.memory(
+                              image.bytes,
+                              width: 64,
+                              height: 64,
+                              fit: BoxFit.cover,
+                            ),
+                          ),
+                          Positioned(
+                            right: 0,
+                            top: 0,
+                            child: IconButton.filledTonal(
+                              tooltip: 'Удалить изображение',
+                              constraints: const BoxConstraints.tightFor(
+                                width: 48,
+                                height: 48,
+                              ),
+                              onPressed:
+                                  _isSending
+                                      ? null
+                                      : () => _removeDraftImage(image),
+                              icon: const Icon(Icons.close, size: 16),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (_isUploadingImage)
+                      SizedBox(
+                        width: 64,
+                        height: 64,
+                        child: Center(
+                          child: CircularProgressIndicator(
+                            value: _imageUploadProgress,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            if (_imageError != null)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    _imageError!,
+                    style: TextStyle(color: theme.colorScheme.error),
+                  ),
+                ),
+              ),
+            Row(
+              children: [
+                IconButton(
+                  tooltip: 'Прикрепить изображение\n$_imageRequirements',
+                  onPressed:
+                      _isSending ||
+                              _isUploadingImage ||
+                              _draftImages.length >= 2
+                          ? null
+                          : _pickImage,
+                  icon: const Icon(Icons.image_outlined),
+                ),
+                Expanded(
+                  child: TextField(
+                    controller: _controller,
+                    onChanged: (_) => _draftTextRevision++,
+                    minLines: 1,
+                    maxLines:
+                        MediaQuery.viewInsetsOf(context).bottom > 0 ? 2 : 4,
+                    style: AppTypography.bodyLarge(
+                      context,
+                    ).copyWith(fontWeight: FontWeight.w400, height: 1.4),
+                    textInputAction: TextInputAction.newline,
+                    decoration: InputDecoration(
+                      hintText: 'Сообщение',
+                      hintMaxLines: 1,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 13,
+                      ),
+                      hintStyle: AppTypography.bodyLarge(context).copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w400,
+                      ),
+                      filled: true,
+                      fillColor: theme.colorScheme.surface,
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(24),
+                        borderSide: BorderSide(
+                          color: theme.colorScheme.outlineVariant,
+                        ),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(24),
+                        borderSide: BorderSide(
+                          color: theme.colorScheme.primary,
+                          width: 1.5,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Tooltip(
+                  message: 'Отправить сообщение',
+                  child: FilledButton(
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size.square(48),
+                      padding: EdgeInsets.zero,
+                      shape: const CircleBorder(),
+                    ),
+                    onPressed:
+                        _isSending ||
+                                _isQuoting ||
+                                _isActionBusy ||
+                                _isUploadingImage ||
+                                _activeRequestId != null
+                            ? null
+                            : () => _sendMessage(),
+                    child: const Icon(Icons.send_rounded),
+                  ),
+                ),
+              ],
+            ),
+            if (_draftImages.isNotEmpty || _isUploadingImage)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  _imageRequirements,
+                  style: AppTypography.caption(
+                    context,
+                  ).copyWith(color: theme.colorScheme.onSurfaceVariant),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMessage(
+    BuildContext context,
+    int index,
+    AssistantKnowledgeArticleScope? articleScope,
+  ) {
+    final theme = Theme.of(context);
+    if (_isSending && index == _messages.length) {
+      final history = _progressHistory(_progressSteps);
+      return Padding(
+        key: _latestMessageKey,
+        padding: const EdgeInsets.only(top: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          _progress ?? 'Запрос обрабатывается',
+                          style: AppTypography.bodyMedium(context),
+                        ),
+                      ),
+                      if (_elapsedSeconds != null)
+                        Text(
+                          'Прошло $_elapsedLabel',
+                          style: AppTypography.caption(context),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            if (history.isNotEmpty)
+              _AssistantProgressHistory(
+                key: PageStorageKey(_activeRequestId),
+                steps: history,
+              ),
+            if (_interimResult case final result?)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: _AssistantInterimCard(result: result),
+              ),
+          ],
+        ),
+      );
+    }
+
+    final message = _messages[index];
+    final isUser = message.isUser;
+    final publication = isUser ? null : message.publication;
+    final presentation = message.presentation;
+    final answer =
+        message.content.trim().isNotEmpty
+            ? message.content
+            : presentation?.leadingText ?? '';
+    final exportTask = publication?.exportTask;
+    final reportArtifacts =
+        isUser
+            ? const <AiAssistantArtifact>[]
+            : [
+              ...message.artifacts.where((artifact) => artifact.isReport),
+              if (exportTask != null &&
+                  !message.artifacts.any((artifact) => artifact.isReportTask))
+                exportTask,
+            ];
+    final actions =
+        isUser
+            ? const <AiAssistantActionModel>[]
+            : message.actions
+                .where(
+                  (action) => publication == null || action.type != 'navigate',
+                )
+                .toList(growable: false);
+    final presentedSources =
+        presentation == null
+            ? const <int, AiAssistantPublishedSource>{}
+            : message.presentationSources;
+    final sourceLinks =
+        isUser || publication != null
+            ? const <AiAssistantEvidenceModel>[]
+            : (presentation == null
+                    ? message.evidence
+                    : message.legacyPresentationLinks(presentedSources))
+                .where(_canOpenSource)
+                .toList();
+    final bubbleColor = Color.alphaBlend(
+      theme.colorScheme.primary.withValues(alpha: 0.13),
+      theme.colorScheme.surface,
+    );
+    final bubbleTextColor =
+        isUser
+            ? _readableForeground(bubbleColor, theme.colorScheme.onSurface)
+            : theme.colorScheme.onSurface;
+
+    return Align(
+      key:
+          !_isSending && index == _messages.length - 1
+              ? _latestMessageKey
+              : null,
+      alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
+      child: Container(
+        margin: EdgeInsets.only(bottom: isUser ? 16 : 24),
+        padding:
+            isUser
+                ? const EdgeInsets.symmetric(horizontal: 14, vertical: 10)
+                : EdgeInsets.zero,
+        constraints:
+            isUser
+                ? BoxConstraints(
+                  maxWidth: min(600, MediaQuery.sizeOf(context).width * 0.83),
+                )
+                : null,
+        decoration:
+            isUser
+                ? BoxDecoration(
+                  color: bubbleColor,
+                  borderRadius: const BorderRadius.only(
+                    topLeft: Radius.circular(18),
+                    topRight: Radius.circular(18),
+                    bottomLeft: Radius.circular(18),
+                    bottomRight: Radius.circular(5),
+                  ),
+                )
+                : null,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (message.attachments.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: message.attachments
+                      .map(
+                        (attachment) => _AuthenticatedAttachmentImage(
+                          key: ValueKey(attachment.id),
+                          attachment: attachment,
+                        ),
+                      )
+                      .toList(growable: false),
+                ),
+              ),
+            if (answer.isNotEmpty)
+              SelectionArea(
+                child: Text(
+                  answer,
+                  style: AppTypography.bodyLarge(context).copyWith(
+                    color: bubbleTextColor,
+                    height: isUser ? 1.4 : 1.5,
+                    fontWeight: isUser ? FontWeight.w500 : FontWeight.w400,
+                  ),
+                ),
+              ),
+            if (publication != null)
+              _PublishedAssistantDetails(
+                publication: publication,
+                showSources: presentation == null,
+                knowledgeSources:
+                    presentation == null && articleScope != null
+                        ? message.knowledgeSources
+                        : const [],
+                onOpenArticle:
+                    (source) => _openKnowledgeArticle(source, articleScope),
+              ),
+            if (presentation != null)
+              AiAssistantPresentationView(
+                presentation: presentation,
+                sources: presentedSources,
+                evidence: publication?.evidence ?? const [],
+                canOpenArticle: articleScope != null,
+                onOpenArticle:
+                    (source) => _openKnowledgeArticle(source, articleScope),
+                canOpenDocument:
+                    _conversationId != null &&
+                    message.id > 0 &&
+                    _sourceSession(ref.read(authProvider)) != null,
+                onOpenDocument:
+                    (index, source) =>
+                        _openDocumentSource(message.id, index, source),
+              ),
+            if (sourceLinks.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: _MessageLinks(
+                  evidence: sourceLinks,
+                  onOpen: _openAssistantSource,
+                ),
+              ),
+            if (!isUser && _progressByMessageId.containsKey(message.id)) ...[
+              const SizedBox(height: 10),
+              _AssistantProgressHistory(
+                key: PageStorageKey(message.id),
+                steps: _progressByMessageId[message.id]!,
+              ),
+            ],
+            if (reportArtifacts.isNotEmpty)
+              ...reportArtifacts.map(
+                (artifact) => Padding(
+                  padding: EdgeInsets.only(top: answer.isEmpty ? 0 : 12),
+                  child: _ReportArtifactCard(
+                    artifact: artifact,
+                    onOpen: () => _openReportArtifact(artifact),
+                  ),
+                ),
+              ),
+            if (actions.isNotEmpty)
+              ...actions.map(
+                (action) => Padding(
+                  padding: EdgeInsets.only(
+                    top: answer.isEmpty && reportArtifacts.isEmpty ? 0 : 12,
+                  ),
+                  child: _AssistantActionCard(
+                    action: action,
+                    isBusy:
+                        _isPreviewLoading ||
+                        _isActionBusy ||
+                        _isSending ||
+                        _isQuoting ||
+                        _activeRequestId != null,
+                    onPreview: () => _previewAction(action),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _messageList(BuildContext context, IndexedWidgetBuilder builder) {
+    final count = _messages.length + (_isSending ? 1 : 0);
+    return CustomScrollView(
+      controller: _scrollController,
+      center: _historyCenter,
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      slivers: [
+        if (_nextHistoryPage != null)
+          SliverToBoxAdapter(
+            child: TextButton.icon(
+              style: TextButton.styleFrom(
+                foregroundColor: Theme.of(context).colorScheme.onSurface,
+              ),
+              onPressed:
+                  () => _loadHistory(
+                    _conversationId!,
+                    _requestRevision,
+                    page: _nextHistoryPage!,
+                  ),
+              icon: const Icon(Icons.history_rounded),
+              label: const Text('Ранние сообщения'),
+            ),
+          ),
+        if (_olderMessages > 0)
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 18),
+            sliver: SliverList.builder(
+              itemCount: _olderMessages,
+              itemBuilder:
+                  (context, index) =>
+                      builder(context, _olderMessages - index - 1),
+            ),
+          ),
+        SliverPadding(
+          key: _historyCenter,
+          padding: const EdgeInsets.fromLTRB(18, 12, 18, 0),
+          sliver: SliverList.builder(
+            itemCount: count - _olderMessages,
+            itemBuilder:
+                (context, index) => builder(context, index + _olderMessages),
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final articleScope = ref.watch(assistantKnowledgeArticleScopeProvider);
 
+    final title =
+        _conversationId == null
+            ? 'Новый чат'
+            : _conversationTitle?.isNotEmpty == true
+            ? _conversationTitle!
+            : 'Диалог #$_conversationId';
     return Scaffold(
       appBar: AppBar(
+        titleSpacing: 4,
+        toolbarHeight: max(
+          kToolbarHeight,
+          MediaQuery.textScalerOf(context).scale(16) * 2.4 + 8,
+        ),
+        title: Tooltip(
+          message: title,
+          child: Text(
+            title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: AppTypography.bodyLarge(
+              context,
+            ).copyWith(fontWeight: FontWeight.w700, height: 1.15),
+          ),
+        ),
         actions: [
-          IconButton(
-            tooltip: 'Документы',
-            icon: const Icon(Icons.description_outlined),
-            onPressed:
-                () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => const AiAssistantDocumentsScreen(),
-                  ),
-                ),
-          ),
-
-          IconButton(
-            tooltip: 'Память',
-            icon: const Icon(Icons.psychology_outlined),
-            onPressed:
-                () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => const AiAssistantMemoryScreen(),
-                  ),
-                ),
-          ),
-          IconButton(
-            tooltip: 'Баланс',
-            icon: const Icon(Icons.account_balance_wallet_outlined),
-            onPressed:
-                () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => const AiAssistantCreditsScreen(),
-                  ),
-                ),
-          ),
           if (_conversationId != null && _canManageParticipants)
             IconButton(
               tooltip: 'Доступ к чату',
@@ -1758,532 +2225,168 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
                     ),
                   ),
             ),
+          const AiAssistantMenu(),
         ],
-        title: Text(
-          _conversationId == null ? 'Новый чат' : 'Диалог #$_conversationId',
-        ),
       ),
-      body: Column(
-        children: [
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-            color: theme.colorScheme.primary.withValues(alpha: 0.08),
-            child: Text(
-              'Ассистент помогает держать рабочий контекст по проектам, срокам и управленческим решениям.',
-              style: AppTypography.bodyMedium(
-                context,
-              ).copyWith(color: theme.colorScheme.onSurfaceVariant),
-            ),
-          ),
-          if (_error != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-              child: Material(
-                color: theme.colorScheme.errorContainer,
-                borderRadius: BorderRadius.circular(16),
-                child: Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.error_outline_rounded,
-                        color: theme.colorScheme.onErrorContainer,
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Text(
-                          _error!,
-                          style: AppTypography.bodyMedium(
-                            context,
-                          ).copyWith(color: theme.colorScheme.onErrorContainer),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          if (_error != null && _activeRequestId != null)
-            TextButton(
-              onPressed: _isSending ? null : _recoverRequest,
-              child: const Text('Проверить или возобновить запрос'),
-            ),
-          if (_activeRequestId != null)
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                onPressed: _cancelRequested ? null : _stopSending,
-                icon: const Icon(Icons.stop_circle_outlined),
-                label: const Text('Стоп'),
-              ),
-            ),
-          if (_nextHistoryPage != null)
-            TextButton(
-              onPressed:
-                  () => _loadHistory(
-                    _conversationId!,
-                    _requestRevision,
-                    page: _nextHistoryPage!,
-                  ),
-              child: const Text('Ранние сообщения'),
-            ),
-          Expanded(
-            child:
-                _isLoading
-                    ? const AppLoadingState(message: 'Загружаем диалог')
-                    : _messages.isEmpty && !_isSending
-                    ? ListView(
-                      padding: const EdgeInsets.all(16),
-                      children: [
-                        IndustrialCard(
-                          child: AppEmptyState(
-                            icon: Icons.smart_toy_outlined,
-                            title: 'Ассистент готов',
-                            description:
-                                'Начните диалог с вопроса по рискам, срокам, финансам или подрядчикам.',
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children:
-                              _quickPrompts.map((prompt) {
-                                return ActionChip(
-                                  label: Text(prompt),
-                                  onPressed: () {
-                                    _controller.text = prompt;
-                                    _sendMessage(prompt);
-                                  },
-                                );
-                              }).toList(),
-                        ),
-                      ],
-                    )
-                    : ListView.builder(
-                      controller: _scrollController,
-                      padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
-                      itemCount: _messages.length + (_isSending ? 1 : 0),
-                      itemBuilder: (context, index) {
-                        if (_isSending && index == _messages.length) {
-                          final history = _progressHistory(_progressSteps);
-                          return Padding(
-                            padding: const EdgeInsets.only(top: 8),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    const SizedBox(
-                                      width: 20,
-                                      height: 20,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 12),
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Semantics(
-                                            liveRegion: true,
-                                            child: Text(
-                                              _progress ??
-                                                  'Запрос обрабатывается',
-                                              style: AppTypography.bodyMedium(
-                                                context,
-                                              ),
-                                            ),
-                                          ),
-                                          if (_elapsedSeconds != null)
-                                            Text(
-                                              'Прошло $_elapsedLabel',
-                                              style: AppTypography.caption(
-                                                context,
-                                              ),
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                if (history.isNotEmpty)
-                                  _AssistantProgressHistory(
-                                    key: PageStorageKey(_activeRequestId),
-                                    steps: history,
-                                  ),
-                                if (_interimResult case final result?)
-                                  Padding(
-                                    padding: const EdgeInsets.only(top: 8),
-                                    child: _AssistantInterimCard(
-                                      result: result,
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          );
-                        }
-
-                        final message = _messages[index];
-                        final isUser = message.isUser;
-                        final publication = isUser ? null : message.publication;
-                        final presentation = message.presentation;
-                        final answer =
-                            message.content.trim().isNotEmpty
-                                ? message.content
-                                : presentation?.leadingText ?? '';
-                        final exportTask = publication?.exportTask;
-                        final reportArtifacts =
-                            isUser
-                                ? const <AiAssistantArtifact>[]
-                                : [
-                                  ...message.artifacts.where(
-                                    (artifact) => artifact.isReport,
-                                  ),
-                                  if (exportTask != null &&
-                                      !message.artifacts.any(
-                                        (artifact) => artifact.isReportTask,
-                                      ))
-                                    exportTask,
-                                ];
-                        final actions =
-                            isUser
-                                ? const <AiAssistantActionModel>[]
-                                : message.actions
-                                    .where(
-                                      (action) =>
-                                          publication == null ||
-                                          action.type != 'navigate',
-                                    )
-                                    .toList(growable: false);
-                        final presentedSources =
-                            presentation == null
-                                ? const <int, AiAssistantPublishedSource>{}
-                                : message.presentationSources;
-                        final sourceLinks =
-                            isUser || publication != null
-                                ? const <AiAssistantEvidenceModel>[]
-                                : (presentation == null
-                                        ? message.evidence
-                                        : message.legacyPresentationLinks(
-                                          presentedSources,
-                                        ))
-                                    .where(_canOpenSource)
-                                    .toList();
-                        final bubbleColor =
-                            isUser
-                                ? theme.colorScheme.primary
-                                : theme.colorScheme.surfaceContainerHighest;
-                        final bubbleTextColor =
-                            isUser
-                                ? _readableForeground(
-                                  bubbleColor,
-                                  theme.colorScheme.onPrimary,
-                                )
-                                : theme.colorScheme.onSurface;
-
-                        return Align(
-                          alignment:
-                              isUser
-                                  ? Alignment.centerRight
-                                  : Alignment.centerLeft,
-                          child: Container(
-                            margin: const EdgeInsets.only(bottom: 10),
-                            padding: const EdgeInsets.all(14),
-                            constraints: BoxConstraints(
-                              maxWidth:
-                                  MediaQuery.of(context).size.width * 0.84,
-                            ),
-                            decoration: BoxDecoration(
-                              color: bubbleColor,
-                              borderRadius: BorderRadius.circular(18),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (message.attachments.isNotEmpty)
-                                  Padding(
-                                    padding: const EdgeInsets.only(bottom: 10),
-                                    child: Wrap(
-                                      spacing: 8,
-                                      runSpacing: 8,
-                                      children: message.attachments
-                                          .map(
-                                            (attachment) =>
-                                                _AuthenticatedAttachmentImage(
-                                                  key: ValueKey(attachment.id),
-                                                  attachment: attachment,
-                                                ),
-                                          )
-                                          .toList(growable: false),
-                                    ),
-                                  ),
-                                if (answer.isNotEmpty)
-                                  Text(
-                                    answer,
-                                    style: AppTypography.bodyMedium(
-                                      context,
-                                    ).copyWith(color: bubbleTextColor),
-                                  ),
-                                if (publication != null)
-                                  _PublishedAssistantDetails(
-                                    publication: publication,
-                                    showSources: presentation == null,
-                                    knowledgeSources:
-                                        presentation == null &&
-                                                articleScope != null
-                                            ? message.knowledgeSources
-                                            : const [],
-                                    onOpenArticle:
-                                        (source) => _openKnowledgeArticle(
-                                          source,
-                                          articleScope,
-                                        ),
-                                  ),
-                                if (presentation != null)
-                                  AiAssistantPresentationView(
-                                    presentation: presentation,
-                                    sources: presentedSources,
-                                    evidence: publication?.evidence ?? const [],
-                                    canOpenArticle: articleScope != null,
-                                    onOpenArticle:
-                                        (source) => _openKnowledgeArticle(
-                                          source,
-                                          articleScope,
-                                        ),
-                                    canOpenDocument:
-                                        _conversationId != null &&
-                                        message.id > 0 &&
-                                        _sourceSession(
-                                              ref.read(authProvider),
-                                            ) !=
-                                            null,
-                                    onOpenDocument:
-                                        (index, source) => _openDocumentSource(
-                                          message.id,
-                                          index,
-                                          source,
-                                        ),
-                                  ),
-                                if (sourceLinks.isNotEmpty)
-                                  Padding(
-                                    padding: const EdgeInsets.only(top: 10),
-                                    child: _MessageLinks(
-                                      evidence: sourceLinks,
-                                      onOpen: _openAssistantSource,
-                                    ),
-                                  ),
-                                if (!isUser &&
-                                    _progressByMessageId.containsKey(
-                                      message.id,
-                                    )) ...[
-                                  const SizedBox(height: 10),
-                                  _AssistantProgressHistory(
-                                    key: PageStorageKey(message.id),
-                                    steps: _progressByMessageId[message.id]!,
-                                  ),
-                                ],
-                                if (reportArtifacts.isNotEmpty)
-                                  ...reportArtifacts.map(
-                                    (artifact) => Padding(
-                                      padding: EdgeInsets.only(
-                                        top: answer.isEmpty ? 0 : 12,
-                                      ),
-                                      child: _ReportArtifactCard(
-                                        artifact: artifact,
-                                        onOpen:
-                                            () => _openReportArtifact(artifact),
-                                      ),
-                                    ),
-                                  ),
-                                if (actions.isNotEmpty)
-                                  ...actions.map(
-                                    (action) => Padding(
-                                      padding: EdgeInsets.only(
-                                        top:
-                                            answer.isEmpty &&
-                                                    reportArtifacts.isEmpty
-                                                ? 0
-                                                : 12,
-                                      ),
-                                      child: _AssistantActionCard(
-                                        action: action,
-                                        isBusy:
-                                            _isPreviewLoading ||
-                                            _isActionBusy ||
-                                            _isSending ||
-                                            _isQuoting ||
-                                            _activeRequestId != null,
-                                        onPreview: () => _previewAction(action),
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-          ),
-          if (_actionError != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-              child: _ActionErrorPanel(message: _actionError!),
-            ),
-          if (_activePreview != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-              child: _ActionPreviewPanel(
-                preview: _activePreview!,
-                operation: _actionOperation,
-                onExecute: _executeActivePreview,
-                onClose: _closeActionPreview,
-                onCancel:
-                    _conversationId != null &&
-                            _activePreview!.action.id != null &&
-                            _canWrite
-                        ? _cancelActivePreview
-                        : null,
-              ),
-            ),
-          if (!_canWrite)
-            const Padding(
-              padding: EdgeInsets.all(12),
-              child: Text('Доступ только для просмотра.'),
-            )
-          else
-            SafeArea(
-              top: false,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (_draftImages.isNotEmpty || _isUploadingImage)
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
+      body: SafeArea(
+        top: false,
+        bottom: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 760),
+            child: Column(
+              children: [
+                if (_error != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                    child: Material(
+                      color: theme.colorScheme.errorContainer,
+                      borderRadius: BorderRadius.circular(16),
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: Row(
                           children: [
-                            ..._draftImages.map(
-                              (image) => Stack(
-                                clipBehavior: Clip.none,
-                                children: [
-                                  ClipRRect(
-                                    borderRadius: BorderRadius.circular(10),
-                                    child: Image.memory(
-                                      image.bytes,
-                                      width: 64,
-                                      height: 64,
-                                      fit: BoxFit.cover,
-                                    ),
-                                  ),
-                                  Positioned(
-                                    right: -6,
-                                    top: -6,
-                                    child: IconButton.filledTonal(
-                                      visualDensity: VisualDensity.compact,
-                                      constraints:
-                                          const BoxConstraints.tightFor(
-                                            width: 28,
-                                            height: 28,
-                                          ),
-                                      onPressed:
-                                          _isSending
-                                              ? null
-                                              : () => _removeDraftImage(image),
-                                      icon: const Icon(Icons.close, size: 16),
-                                    ),
-                                  ),
-                                ],
-                              ),
+                            Icon(
+                              Icons.error_outline_rounded,
+                              color: theme.colorScheme.onErrorContainer,
                             ),
-                            if (_isUploadingImage)
-                              SizedBox(
-                                width: 64,
-                                height: 64,
-                                child: Center(
-                                  child: CircularProgressIndicator(
-                                    value: _imageUploadProgress,
-                                  ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Text(
+                                _error!,
+                                style: AppTypography.bodyMedium(
+                                  context,
+                                ).copyWith(
+                                  color: theme.colorScheme.onErrorContainer,
                                 ),
                               ),
+                            ),
                           ],
                         ),
                       ),
-                    if (_imageError != null)
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: Text(
-                            _imageError!,
-                            style: TextStyle(color: theme.colorScheme.error),
-                          ),
-                        ),
-                      ),
-                    Row(
-                      children: [
-                        IconButton(
-                          tooltip: 'Прикрепить изображение',
-                          onPressed:
-                              _isSending ||
-                                      _isUploadingImage ||
-                                      _draftImages.length >= 2
-                                  ? null
-                                  : _pickImage,
-                          icon: const Icon(Icons.image_outlined),
-                        ),
-                        Expanded(
-                          child: TextField(
-                            controller: _controller,
-                            onChanged: (_) => _draftTextRevision++,
-                            minLines: 1,
-                            maxLines: 5,
-                            textInputAction: TextInputAction.newline,
-                            decoration: const InputDecoration(
-                              hintText: 'Введите вопрос для ассистента',
+                    ),
+                  ),
+                if (_error != null && _activeRequestId != null)
+                  TextButton(
+                    onPressed: _isSending ? null : _recoverRequest,
+                    child: const Text('Проверить или возобновить запрос'),
+                  ),
+                Expanded(
+                  child:
+                      _isLoading
+                          ? const AppLoadingState(message: 'Загружаем диалог')
+                          : _messages.isEmpty && !_isSending
+                          ? ListView(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 20,
+                              vertical: 32,
                             ),
+                            children: [
+                              Icon(
+                                Icons.auto_awesome_outlined,
+                                size: 36,
+                                color: theme.colorScheme.primary,
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                _canWrite
+                                    ? 'Что проверить?'
+                                    : 'Сообщений пока нет',
+                                textAlign: TextAlign.center,
+                                style: AppTypography.h2(context),
+                              ),
+                              if (_canWrite) ...[
+                                const SizedBox(height: 8),
+                                Text(
+                                  'Задайте вопрос о проекте или выберите пример.',
+                                  textAlign: TextAlign.center,
+                                  style: AppTypography.bodyMedium(
+                                    context,
+                                  ).copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                                const SizedBox(height: 22),
+                                AiAssistantPrompts(
+                                  prompts: _quickPrompts,
+                                  onTap: (prompt) {
+                                    _controller.text = prompt;
+                                    _sendMessage(prompt);
+                                  },
+                                ),
+                              ],
+                            ],
+                          )
+                          : _messageList(
+                            context,
+                            (context, index) =>
+                                _buildMessage(context, index, articleScope),
                           ),
-                        ),
-                        const SizedBox(width: 12),
-                        FilledButton(
-                          onPressed:
-                              _isSending ||
-                                      _isQuoting ||
-                                      _isActionBusy ||
-                                      _isUploadingImage ||
-                                      _activeRequestId != null
-                                  ? null
-                                  : () => _sendMessage(),
-                          child: const Icon(Icons.send_rounded),
-                        ),
-                      ],
+                ),
+                if (_activeRequestId != null)
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton.icon(
+                      style: TextButton.styleFrom(
+                        foregroundColor: theme.colorScheme.onSurface,
+                      ),
+                      onPressed: _cancelRequested ? null : _stopSending,
+                      icon: const Icon(Icons.stop_circle_outlined),
+                      label: const Text('Стоп'),
                     ),
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Text(
-                        'До 2 изображений · JPEG, PNG или WEBP · до 5 МБ каждое',
-                        style: AppTypography.caption(
-                          context,
-                        ).copyWith(color: theme.colorScheme.onSurfaceVariant),
+                  ),
+                if (_actionError != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                    child: _ActionErrorPanel(message: _actionError!),
+                  ),
+                if (_activePreview != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxHeight: max(
+                          80,
+                          (MediaQuery.sizeOf(context).height -
+                                  MediaQuery.viewInsetsOf(context).bottom -
+                                  kToolbarHeight) *
+                              0.5,
+                        ),
+                      ),
+                      child: SingleChildScrollView(
+                        child: _ActionPreviewPanel(
+                          preview: _activePreview!,
+                          operation: _actionOperation,
+                          onExecute: _executeActivePreview,
+                          onClose: _closeActionPreview,
+                          onCancel:
+                              _conversationId != null &&
+                                      _activePreview!.action.id != null &&
+                                      _canWrite
+                                  ? _cancelActivePreview
+                                  : null,
+                        ),
                       ),
                     ),
-                  ],
-                ),
-              ),
+                  ),
+                if (!_canWrite)
+                  const Padding(
+                    padding: EdgeInsets.all(12),
+                    child: Text('Доступ только для просмотра.'),
+                  )
+                else
+                  _buildComposer(context),
+              ],
             ),
-        ],
+          ),
+        ),
       ),
     );
   }
 }
+
+const _imageRequirements =
+    'До 2 изображений · JPEG, PNG или WEBP · до 5 МБ каждое';
 
 String _userContextSlug(UserContext context) {
   return switch (context) {
@@ -2339,22 +2442,54 @@ class _PublishedAssistantDetails extends StatelessWidget {
         unavailable.isEmpty) {
       return const SizedBox.shrink();
     }
-    final style = AppTypography.caption(
+    final colors = Theme.of(context).colorScheme;
+    final style = AppTypography.bodyMedium(
       context,
-    ).copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant);
+    ).copyWith(color: colors.onSurfaceVariant, height: 1.4);
     return Padding(
-      padding: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.only(top: 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (detail != null) Text(detail, style: style),
           if (publication.coverageStatus == 'partial')
-            Text('Проверена часть доступных данных.', style: style),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  Icons.info_outline_rounded,
+                  size: 19,
+                  color: colors.tertiary,
+                ),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    'Проверена часть доступных данных.',
+                    style: style.copyWith(color: colors.onSurface),
+                  ),
+                ),
+              ],
+            ),
           if (evidenceTitles.isNotEmpty || knowledgeSources.isNotEmpty) ...[
-            Text('Источники', style: style),
-            for (final title in evidenceTitles) Text(title, style: style),
+            const SizedBox(height: 10),
+            Text(
+              'Источники',
+              style: style.copyWith(
+                fontWeight: FontWeight.w700,
+                color: colors.onSurface,
+              ),
+            ),
+            for (final title in evidenceTitles)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(title, style: style),
+              ),
             for (final source in knowledgeSources)
               TextButton.icon(
+                style: TextButton.styleFrom(
+                  foregroundColor: colors.onSurface,
+                  alignment: Alignment.centerLeft,
+                ),
                 onPressed: () => onOpenArticle(source),
                 icon: const Icon(Icons.menu_book_outlined, size: 16),
                 label: Text(source.title ?? 'Открыть статью'),
@@ -2386,13 +2521,17 @@ class _MessageLinks extends StatelessWidget {
           evidence
               .map(
                 (item) => TextButton.icon(
+                  style: TextButton.styleFrom(
+                    foregroundColor: theme.colorScheme.onSurface,
+                    alignment: Alignment.centerLeft,
+                  ),
                   onPressed: () => onOpen(item),
-                  icon: const Icon(Icons.open_in_new, size: 16),
+                  icon: const Icon(Icons.open_in_new, size: 18),
                   label: Text(
                     item.title,
-                    style: AppTypography.caption(
+                    style: AppTypography.bodyMedium(
                       context,
-                    ).copyWith(color: theme.colorScheme.primary),
+                    ).copyWith(decoration: TextDecoration.underline),
                   ),
                 ),
               )
@@ -2476,15 +2615,16 @@ class _AssistantActionCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 12),
-            Row(
+            Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 if (action.requiresConfirmation)
-                  Chip(
-                    label: const Text('Требует подтверждения'),
-                    visualDensity: VisualDensity.compact,
-                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  Text(
+                    'Требует подтверждения',
+                    style: AppTypography.bodyMedium(context),
                   ),
-                const Spacer(),
                 if (available)
                   FilledButton.icon(
                     onPressed: isBusy ? null : onPreview,
@@ -2568,19 +2708,14 @@ class _ActionPreviewPanel extends StatelessWidget {
           ),
           if (preview.summaryItems.isNotEmpty) ...[
             const SizedBox(height: 12),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children:
-                  preview.summaryItems
-                      .map(
-                        (item) => Chip(
-                          label: Text('${item.label}: ${item.value}'),
-                          visualDensity: VisualDensity.compact,
-                        ),
-                      )
-                      .toList(),
-            ),
+            for (final item in preview.summaryItems)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text(
+                  '${item.label}: ${item.value}',
+                  style: AppTypography.bodyMedium(context),
+                ),
+              ),
           ],
           if (preview.warnings.isNotEmpty) ...[
             const SizedBox(height: 12),
@@ -2709,13 +2844,17 @@ class _ReportArtifactCard extends StatelessWidget {
       _ => 'Отчёт готовится. Статус доступен в админке.',
     };
 
+    final details = {
+      if (artifact.reportType != null) _reportTypeLabel(artifact.reportType),
+      _artifactTypeLabel(artifact),
+    };
     return Material(
       color: theme.colorScheme.surface,
-      borderRadius: BorderRadius.circular(16),
+      borderRadius: BorderRadius.circular(14),
       child: Padding(
         padding: const EdgeInsets.all(14),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           children: [
             Row(
@@ -2727,64 +2866,41 @@ class _ReportArtifactCard extends StatelessWidget {
                 ),
                 const SizedBox(width: 10),
                 Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        artifact.displayTitle,
-                        style: AppTypography.bodyMedium(
-                          context,
-                        ).copyWith(fontWeight: FontWeight.w700),
-                      ),
-                      const SizedBox(height: 6),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: [
-                          Chip(
-                            label: Text(_reportTypeLabel(artifact.reportType)),
-                            visualDensity: VisualDensity.compact,
-                          ),
-                          Chip(
-                            label: Text(_artifactTypeLabel(artifact)),
-                            visualDensity: VisualDensity.compact,
-                          ),
-                        ],
-                      ),
-                    ],
+                  child: Text(
+                    artifact.displayTitle,
+                    style: AppTypography.bodyLarge(
+                      context,
+                    ).copyWith(height: 1.35),
                   ),
                 ),
               ],
             ),
-            if (rows.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children:
-                    rows
-                        .map(
-                          (row) => Chip(
-                            label: Text('${row.label}: ${row.value}'),
-                            visualDensity: VisualDensity.compact,
-                          ),
-                        )
-                        .toList(),
-              ),
-            ],
-            const SizedBox(height: 12),
-            if (artifact.isReportTask)
-              Text(taskLabel, style: AppTypography.bodyMedium(context))
-            else
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton.icon(
-                  onPressed: url == null ? null : onOpen,
-                  icon: const Icon(Icons.download_rounded),
-                  label: Text(
-                    url == null ? 'Файл недоступен' : 'Открыть отчет',
-                  ),
+            const SizedBox(height: 8),
+            Text(
+              details.join(' · '),
+              style: AppTypography.bodyMedium(
+                context,
+              ).copyWith(color: theme.colorScheme.onSurfaceVariant),
+            ),
+            for (final row in rows)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  '${row.label}: ${row.value}',
+                  style: AppTypography.bodyMedium(context),
                 ),
+              ),
+            const SizedBox(height: 10),
+            if (artifact.isReportTask)
+              Text(
+                taskLabel,
+                style: AppTypography.bodyMedium(context).copyWith(height: 1.4),
+              )
+            else
+              FilledButton.icon(
+                onPressed: url == null ? null : onOpen,
+                icon: const Icon(Icons.download_rounded),
+                label: Text(url == null ? 'Файл недоступен' : 'Открыть отчёт'),
               ),
           ],
         ),
@@ -2886,10 +3002,10 @@ String? _dateLabel(Object? value) {
 }
 
 const _quickPrompts = [
-  'Что в зоне риска по срокам',
-  'Собери краткую управленческую сводку',
-  'Какие вопросы требуют внимания сегодня',
-  'Есть ли перекос по финансам',
+  'Какие работы могут сорвать сроки?',
+  'Что изменилось на проекте за неделю?',
+  'Какие задачи требуют внимания сегодня?',
+  'На что потратили больше, чем планировали?',
 ];
 
 class _PendingChat {

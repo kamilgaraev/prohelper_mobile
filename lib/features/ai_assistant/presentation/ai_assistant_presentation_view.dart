@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 
 import '../../../core/theme/app_typography.dart';
-import '../../../core/widgets/industrial_card.dart';
 import '../data/ai_assistant_models.dart';
 import '../data/ai_assistant_presentation.dart';
 
@@ -43,9 +42,16 @@ class AiAssistantPresentationView extends StatelessWidget {
             .map((item) => item.title)
             .where((title) => !sourceLabels.contains(title))
             .toSet();
-    final style = AppTypography.caption(
+    final colors = Theme.of(context).colorScheme;
+    final style = AppTypography.bodyMedium(
       context,
-    ).copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant);
+    ).copyWith(color: colors.onSurfaceVariant, height: 1.4);
+    final valueStyle = AppTypography.bodyLarge(context).copyWith(height: 1.4);
+    final linkStyle = TextButton.styleFrom(
+      foregroundColor: colors.onSurface,
+      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 10),
+      alignment: Alignment.centerLeft,
+    );
 
     Iterable<int> refs(List<int> indices, [List<int> fallback = const []]) =>
         (indices.isEmpty ? fallback : indices)
@@ -53,19 +59,28 @@ class AiAssistantPresentationView extends StatelessWidget {
             .whereType<int>()
             .toSet();
 
-    Widget sourceMarker(Iterable<int> refs) =>
-        Text('[${refs.join(', ')}]', style: style);
+    Widget sourceMarker(Iterable<int> refs) => Text(
+      '[${refs.join(', ')}]',
+      style: style,
+      semanticsLabel: 'Номера источников: ${refs.join(', ')}',
+    );
 
     Widget field(AiAssistantField field, [List<int> fallback = const []]) {
       final fieldRefs = refs(field.sourceRefs, fallback);
       return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
+        padding: const EdgeInsets.symmetric(vertical: 6),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(field.label, style: style),
-            Text(field.value),
-            if (fieldRefs.isNotEmpty) sourceMarker(fieldRefs),
+            Wrap(
+              spacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(field.value, style: valueStyle),
+                if (fieldRefs.isNotEmpty) sourceMarker(fieldRefs),
+              ],
+            ),
           ],
         ),
       );
@@ -78,7 +93,7 @@ class AiAssistantPresentationView extends StatelessWidget {
       );
       Widget cell(String text) => ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 200),
-        child: Text(text),
+        child: Text(text, style: AppTypography.bodyMedium(context)),
       );
       return SingleChildScrollView(
         scrollDirection: Axis.horizontal,
@@ -124,11 +139,18 @@ class AiAssistantPresentationView extends StatelessWidget {
         children: [
           for (final (index, item) in block.items.indexed) ...[
             if (index > 0) const Divider(),
-            Text(item.title, style: Theme.of(context).textTheme.titleSmall),
+            Wrap(
+              spacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(item.title, style: valueStyle),
+                if (refs(item.sourceRefs, block.sourceRefs).isNotEmpty)
+                  sourceMarker(refs(item.sourceRefs, block.sourceRefs)),
+              ],
+            ),
             if (item.status case final status?) Text(status, style: style),
-            if (item.details case final details?) Text(details),
-            if (refs(item.sourceRefs, block.sourceRefs).isNotEmpty)
-              sourceMarker(refs(item.sourceRefs, block.sourceRefs)),
+            if (item.details case final details?)
+              Text(details, style: AppTypography.bodyMedium(context)),
             for (final itemField in item.fields) field(itemField),
           ],
         ],
@@ -145,12 +167,14 @@ class AiAssistantPresentationView extends StatelessWidget {
         children: [
           if (article != null && canOpenArticle)
             TextButton.icon(
+              style: linkStyle,
               onPressed: () => onOpenArticle(article),
               icon: const Icon(Icons.menu_book_outlined, size: 16),
               label: Text(label),
             )
           else if (source.documentPreview && canOpenDocument)
             TextButton.icon(
+              style: linkStyle,
               onPressed: () => onOpenDocument(index, source),
               icon: const Icon(Icons.description_outlined, size: 16),
               label: Text(label),
@@ -173,8 +197,13 @@ class AiAssistantPresentationView extends StatelessWidget {
           Padding(
             key: ValueKey(block.id),
             padding: const EdgeInsets.only(top: 10),
-            child: IndustrialCard(
-              padding: const EdgeInsets.all(12),
+            child: Container(
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: colors.surface,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
               child: visual(block),
             ),
           ),
@@ -184,7 +213,14 @@ class AiAssistantPresentationView extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('Источники', style: style),
+                Text(
+                  'Источники',
+                  style: style.copyWith(
+                    color: colors.onSurface,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 4),
                 for (final (index, item) in sourceItems) source(index, item),
                 for (final title in extraTitles) Text(title, style: style),
               ],
