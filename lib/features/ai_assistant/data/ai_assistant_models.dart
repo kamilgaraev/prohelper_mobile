@@ -157,13 +157,33 @@ class AiMessageModel {
     return sources.values.toList(growable: false);
   }
 
-  List<AiAssistantEvidenceModel> get evidence => [
-        ..._asList(metadata?['source_refs']),
-        ..._asList(_nullableMap(metadata?['rag_context'])?['sources']),
-      ]
+  List<dynamic> get _sourceReferences => [
+    ..._asList(metadata?['source_refs']),
+    ..._asList(_nullableMap(metadata?['rag_context'])?['sources']),
+  ];
+
+  List<AiAssistantEvidenceModel> get evidence => _sourceReferences
       .map(AiAssistantEvidenceModel.fromJson)
       .whereType<AiAssistantEvidenceModel>()
       .toList(growable: false);
+
+  Iterable<AiAssistantEvidenceModel> legacyPresentationLinks(
+    Map<int, AiAssistantPublishedSource> presented,
+  ) sync* {
+    for (final (index, value) in _sourceReferences.indexed) {
+      if (presented.containsKey(index) ||
+          value is! Map ||
+          value.containsKey('preview_kind') ||
+          const {
+            'assistant_document',
+            'knowledge_article',
+          }.contains(value['entity_type'])) {
+        continue;
+      }
+      final item = AiAssistantEvidenceModel.fromJson(value);
+      if (item != null && item.url != null) yield item;
+    }
+  }
 
   List<AiAssistantSelectedEntity> get selectedEntities =>
       _asList(metadata?['entity_references'])
@@ -1256,6 +1276,7 @@ class AiAssistantChatRequest {
     this.errorCode,
     this.canonicalStatus,
     this.acceptedAt,
+    this.quoteExpiresAt,
     this.elapsedSeconds,
     this.interimResult,
   });
@@ -1269,6 +1290,7 @@ class AiAssistantChatRequest {
   final String? errorCode;
   final String? canonicalStatus;
   final DateTime? acceptedAt;
+  final DateTime? quoteExpiresAt;
   final int? elapsedSeconds;
   final AiAssistantInterimResult? interimResult;
 
@@ -1317,6 +1339,7 @@ class AiAssistantChatRequest {
       errorCode: _stringValue(json['error_code']),
       canonicalStatus: canonicalStatus,
       acceptedAt: _dateTimeValue(json['accepted_at']),
+      quoteExpiresAt: _dateTimeValue(json['quote_expires_at']),
       elapsedSeconds: switch (json['elapsed_seconds']) {
         final num elapsed when elapsed.isFinite && elapsed >= 0 =>
           elapsed.floor(),
@@ -1443,6 +1466,12 @@ class AiCreditQuoteModel {
   final String amount;
   final String unit;
   final DateTime? expiresAt;
+
+  bool hasExpired({DateTime? serverExpiry}) {
+    final now = DateTime.now();
+    return expiresAt?.isAfter(now) == false ||
+        serverExpiry?.isAfter(now) == false;
+  }
 
   factory AiCreditQuoteModel.fromJson(Map<String, dynamic> json) {
     return AiCreditQuoteModel(

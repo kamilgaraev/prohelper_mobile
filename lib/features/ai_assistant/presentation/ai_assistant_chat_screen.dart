@@ -213,6 +213,8 @@ class AiAssistantChatScreen extends ConsumerStatefulWidget {
 enum _ActionOperation { execute, cancel }
 
 class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
+  static const _expiredQuoteMessage =
+      'Оценка истекла. Рассчитайте стоимость снова.';
   static const _sourceBaseUrl = String.fromEnvironment(
     'ASSISTANT_SOURCE_BASE_URL',
     defaultValue: 'https://lk.xn--1-xtbgmf.xn--p1ai',
@@ -509,6 +511,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       return;
     }
     _pollingRevision = revision;
+    var checkingStatus = true;
     try {
       final repository =
           _activeRequestRepository ??
@@ -523,28 +526,18 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
           conversationId != _conversationId) {
         return;
       }
-      if (progress.status == 'not_submitted' && !_cancelRequested) {
+      if (progress.runStatus == 'not_submitted' && !_cancelRequested) {
         final pending = _failedRequest;
         if (pending == null) {
           _failRequest('Запрос не отправлен. Введите вопрос снова.');
           return;
         }
-        try {
-          progress = await _resubmitRequest(repository, pending);
-        } on ApiException catch (error) {
-          if (error.statusCode != 409) rethrow;
-          if (mounted &&
-              revision == _requestRevision &&
-              requestId == _activeRequestId &&
-              conversationId == _conversationId) {
-            _failRequest(
-              _resolveError(error),
-              restoreQuotedDraft:
-                  error is AiAssistantQuoteExecutionChangedException,
-            );
-          }
+        if (pending.quote.hasExpired(serverExpiry: progress.quoteExpiresAt)) {
+          _failRequest(_expiredQuoteMessage, restoreQuotedDraft: true);
           return;
         }
+        checkingStatus = false;
+        progress = await _submitRequest(repository, pending);
         if (!mounted ||
             revision != _requestRevision ||
             requestId != _activeRequestId) {
@@ -565,8 +558,8 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
         return;
       }
       if (error is ApiException &&
-          const {401, 403, 404, 422}.contains(error.statusCode)) {
-        _failRequest(_resolveError(error));
+          const {401, 403, 404, 409, 422}.contains(error.statusCode)) {
+        _rejectRequest(error, checkingStatus: checkingStatus);
         return;
       }
       if (mounted && revision == _requestRevision && _isSending) {
@@ -775,6 +768,19 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     }
   }
 
+  void _rejectRequest(ApiException error, {bool checkingStatus = false}) {
+    final checkHistory =
+        checkingStatus &&
+        _failedRequest != null &&
+        const {404, 422}.contains(error.statusCode);
+    _failRequest(
+      checkHistory
+          ? 'Проверьте историю диалога. Если запрос не принят, рассчитайте стоимость снова.'
+          : _resolveError(error),
+      restoreQuotedDraft: const {404, 409, 422}.contains(error.statusCode),
+    );
+  }
+
   void _failRequest(String message, {bool restoreQuotedDraft = false}) {
     final pending = _failedRequest;
     final requestId = _activeRequestId;
@@ -897,6 +903,10 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
         textRevision != _draftTextRevision) {
       return;
     }
+    if (quote.hasExpired()) {
+      setState(() => _error = _expiredQuoteMessage);
+      return;
+    }
     _resetTurnProgress();
     final optimistic = AiMessageModel(
       id: DateTime.now().millisecondsSinceEpoch,
@@ -949,17 +959,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
         ref.read(aiAssistantDraftTurnStoreProvider).track(scope, requestId);
       }
       _requestStartedAt = DateTime.now();
-      _sendCancelToken = CancelToken();
-      final request = await _activeRequestRepository!.sendMessageRequest(
-        message: message,
-        requestId: requestId,
-        quoteId: quote.id,
-        conversationId: conversationAtSend,
-        context: assistantContext,
-        attachmentIds: attachmentIds,
-        supportedSourcePreviews: pending.supportedSourcePreviews,
-        cancelToken: _sendCancelToken,
-      );
+      final request = await _submitRequest(_activeRequestRepository!, pending);
 
       if (!mounted ||
           requestRevision != _requestRevision ||
@@ -979,11 +979,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       }
       if (error is ApiException &&
           {400, 401, 403, 404, 409, 422, 429}.contains(error.statusCode)) {
-        _failRequest(
-          _resolveError(error),
-          restoreQuotedDraft:
-              error is AiAssistantQuoteExecutionChangedException,
-        );
+        _rejectRequest(error);
         return;
       }
       setState(() {
@@ -1193,17 +1189,10 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
     }
   }
 
-  Future<AiAssistantChatRequest> _resubmitRequest(
+  Future<AiAssistantChatRequest> _submitRequest(
     AiAssistantRepository repository,
     _PendingChat pending,
   ) {
-    if (pending.quote.expiresAt != null &&
-        !pending.quote.expiresAt!.isAfter(DateTime.now())) {
-      throw const ApiException(
-        'Оценка истекла. Рассчитайте стоимость снова.',
-        statusCode: 422,
-      );
-    }
     return repository.sendMessageRequest(
       message: pending.message,
       requestId: pending.requestId,
@@ -1363,10 +1352,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
         return;
       }
 
-      setState(() {
-        _actionError = _resolveError(error);
-        _actionOperation = null;
-      });
+      _failPreviewOperation(error);
     }
 
     _scrollToBottom();
@@ -1412,11 +1398,19 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
       _showSnackBar('Действие отменено.');
     } catch (error) {
       if (!stillActive()) return;
-      setState(() {
-        _actionOperation = null;
-        _actionError = _resolveError(error);
-      });
+      _failPreviewOperation(error);
     }
+  }
+
+  void _failPreviewOperation(Object error) {
+    setState(() {
+      _actionOperation = null;
+      if (error is ApiException &&
+          const {403, 409, 422}.contains(error.statusCode)) {
+        _activePreview = null;
+      }
+      _actionError = _resolveError(error);
+    });
   }
 
   String _resolveError(Object error) {
@@ -1966,12 +1960,18 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
                                           action.type != 'navigate',
                                     )
                                     .toList(growable: false);
+                        final presentedSources =
+                            presentation == null
+                                ? const <int, AiAssistantPublishedSource>{}
+                                : message.presentationSources;
                         final sourceLinks =
-                            isUser ||
-                                    publication != null ||
-                                    presentation != null
+                            isUser || publication != null
                                 ? const <AiAssistantEvidenceModel>[]
-                                : message.evidence
+                                : (presentation == null
+                                        ? message.evidence
+                                        : message.legacyPresentationLinks(
+                                          presentedSources,
+                                        ))
                                     .where(_canOpenSource)
                                     .toList();
                         final bubbleColor =
@@ -2048,7 +2048,7 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
                                 if (presentation != null)
                                   AiAssistantPresentationView(
                                     presentation: presentation,
-                                    sources: message.presentationSources,
+                                    sources: presentedSources,
                                     evidence: publication?.evidence ?? const [],
                                     canOpenArticle: articleScope != null,
                                     onOpenArticle:
