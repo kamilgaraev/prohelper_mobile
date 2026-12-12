@@ -367,6 +367,23 @@ def verify_upload(args: argparse.Namespace) -> None:
     print(verified_upload_source(args))
 
 
+def inspect_draft(client: "RuStoreClient", version_id: int) -> None:
+    record = client.version_record(version_id)
+    details = client.version_details(version_id)
+    report = {
+        "version": {key: record.get(key) for key in (
+            "versionId", "versionStatus", "versionName", "versionCode", "publishType",
+        )},
+        "detail_fields": sorted(details),
+        "packages": [{key: package.get(key) for key in (
+            "apkUid", "verName", "verCode", "size", "fileName", "servicesType", "isMainApk",
+        )} for package in (details.get("packages") or []) if isinstance(package, dict)],
+        "fileUids": [{key: file.get(key) for key in ("fileUid", "type", "ordinal")}
+                     for file in (details.get("fileUids") or []) if isinstance(file, dict)],
+    }
+    print(json.dumps(report, ensure_ascii=False), flush=True)
+
+
 class RuStoreClient:
     def __init__(self, package_name: str, key_id: str, private_key: str):
         self.package_name = package_name
@@ -542,7 +559,8 @@ def write_github_output(name: str, value: str) -> None:
 def submit_release(args: argparse.Namespace) -> None:
     version = parse_release_tag(args.tag)
     resume_uploaded = getattr(args, "resume_uploaded", False)
-    if resume_uploaded and (type(args.version_id) is not int or args.version_id <= 0):
+    inspect_only = getattr(args, "inspect_only", False)
+    if (resume_uploaded or inspect_only) and (type(args.version_id) is not int or args.version_id <= 0):
         raise RuStoreError("Для продолжения загруженного AAB нужен положительный ID черновика")
     if resume_uploaded:
         verified_upload_source(args)
@@ -556,6 +574,9 @@ def submit_release(args: argparse.Namespace) -> None:
     client = create_client()
     client.authenticate()
     version_id = args.version_id
+    if inspect_only:
+        inspect_draft(client, version_id)
+        return
     if version_id is None:
         version_id = client.create_draft(
             build_draft_payload(args.whats_new, args.min_android_version)
@@ -608,6 +629,7 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument("--priority-update", type=int, choices=range(0, 6), default=0)
     submit.add_argument("--version-id", type=int)
     submit.add_argument("--resume-uploaded", action="store_true")
+    submit.add_argument("--inspect-only", action="store_true")
     submit.add_argument("--upload-run-id")
     submit.add_argument("--upload-run-metadata", type=Path)
     submit.add_argument("--upload-log", type=Path)

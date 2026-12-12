@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -159,6 +160,36 @@ class AuthenticationTest(unittest.TestCase):
 
 
 class ApiContractTest(unittest.TestCase):
+    @patch("rustore_release.create_client")
+    def test_inspection_is_read_only_and_omits_urls_and_unrelated_fields(self, create_client):
+        client = create_client.return_value
+        client.version_record.return_value = {
+            "versionId": 734, "versionStatus": "DRAFT", "versionName": "1.0.1",
+            "versionCode": 5, "publishType": "MANUAL", "secret": "private-value",
+        }
+        client.version_details.return_value = {
+            "packages": [{"apkUid": "apk-id", "isMainApk": True, "verCode": 5}],
+            "fileUids": [{"fileUid": "file-id", "type": "AAB", "fileUrl": "private-url"}],
+            "unrelated": "private-value",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            artifact = Path(temp_dir) / "app-release.aab"
+            artifact.write_bytes(b"test signed bundle")
+            args = SimpleNamespace(
+                tag="android-v1.0.1+5", aab=artifact,
+                expected_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                whats_new="Исправили ошибки", min_android_version=5,
+                priority_update=0, version_id=734, inspect_only=True,
+            )
+            with patch("sys.stdout", new_callable=io.StringIO) as output:
+                rustore_release.submit_release(args)
+            report = json.loads(output.getvalue())
+        self.assertEqual(report["version"]["versionStatus"], "DRAFT")
+        self.assertEqual(report["fileUids"][0]["fileUid"], "file-id")
+        self.assertNotIn("private", output.getvalue())
+        self.assertEqual(client.method_calls, [call.authenticate(), call.version_record(734),
+                                              call.version_details(734)])
+
     def test_extracts_successful_body(self):
         self.assertEqual(
             rustore_release.require_ok({"code": "OK", "body": 734}),
