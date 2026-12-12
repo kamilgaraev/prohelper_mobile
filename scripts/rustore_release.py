@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 
-API_ORIGIN = "https://public-api.rustore.ru"
+API_ORIGIN = "https://public-api-m.rustore.ru"
 TAG_PATTERN = re.compile(
     r"^android-v(?P<name>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\+(?P<code>[0-9]+)$"
 )
@@ -251,6 +251,29 @@ def publication_action(status: str) -> str:
     )
 
 
+def verify_uploaded_draft(
+    details: dict[str, Any], version_id: int, version: ReleaseVersion
+) -> None:
+    if type(details.get("versionId")) is not int or details["versionId"] != version_id:
+        raise RuStoreError("ID черновика RuStore не совпадает")
+    if details.get("versionStatus") != "DRAFT":
+        raise RuStoreError("Продолжение загрузки допускается только для DRAFT")
+    if details.get("publishType") != "MANUAL":
+        raise RuStoreError("Черновик должен сохранять ручную публикацию")
+    packages = details.get("packages")
+    if not isinstance(packages, list) or len(packages) != 1:
+        raise RuStoreError("В черновике должен быть ровно один проверяемый пакет")
+    package = packages[0]
+    if (
+        not isinstance(package, dict)
+        or package.get("isMainApk") is not True
+        or package.get("verName") != version.name
+        or type(package.get("verCode")) is not int
+        or package["verCode"] != version.code
+    ):
+        raise RuStoreError("Основной пакет черновика не совпадает с версией проверенного AAB")
+
+
 class RuStoreClient:
     def __init__(self, package_name: str, key_id: str, private_key: str):
         self.package_name = package_name
@@ -294,7 +317,7 @@ class RuStoreClient:
         ).encode()
         suffix = f"\r\n--{boundary}--\r\n".encode()
         content_length = len(prefix) + file_path.stat().st_size + len(suffix)
-        connection = http.client.HTTPSConnection("public-api.rustore.ru", timeout=600)
+        connection = http.client.HTTPSConnection(urllib.parse.urlsplit(API_ORIGIN).netloc, timeout=600)
         try:
             path = f"{self.application_path}/version/{version_id}/aab"
             connection.putrequest("POST", path)
@@ -332,6 +355,15 @@ class RuStoreClient:
         if not isinstance(status, str) or not status:
             raise RuStoreError("RuStore не вернул статус версии")
         return status
+
+    def version_details(self, version_id: int) -> dict[str, Any]:
+        package = urllib.parse.quote(self.package_name, safe="")
+        body = self._json_request(
+            "GET", f"/public/v2/application/{package}/version/{version_id}"
+        )
+        if not isinstance(body, dict):
+            raise RuStoreError("RuStore не вернул данные черновика")
+        return body
 
     def publish(self, version_id: int) -> None:
         self._json_request(
@@ -409,6 +441,9 @@ def write_github_output(name: str, value: str) -> None:
 
 def submit_release(args: argparse.Namespace) -> None:
     version = parse_release_tag(args.tag)
+    resume_uploaded = getattr(args, "resume_uploaded", False)
+    if resume_uploaded and (type(args.version_id) is not int or args.version_id <= 0):
+        raise RuStoreError("Для продолжения загруженного AAB нужен положительный ID черновика")
     if not SHA256_PATTERN.fullmatch(args.expected_sha256):
         raise RuStoreError("Ожидаемый SHA-256 должен содержать ровно 64 шестнадцатеричных символа")
     if not args.aab.is_file() or args.aab.suffix.lower() != ".aab":
@@ -423,11 +458,20 @@ def submit_release(args: argparse.Namespace) -> None:
         version_id = client.create_draft(
             build_draft_payload(args.whats_new, args.min_android_version)
         )
-        print(f"Создана версия RuStore: {version_id}")
+        print(f"Создана версия RuStore: {version_id}", flush=True)
     else:
-        print(f"Продолжается существующая версия RuStore: {version_id}")
+        print(f"Продолжается существующая версия RuStore: {version_id}", flush=True)
     write_github_output("version_id", str(version_id))
-    client.upload_aab(version_id, args.aab)
+    if resume_uploaded:
+        verify_uploaded_draft(client.version_details(version_id), version_id, version)
+        print(
+            f"Проверен DRAFT {version_id}: основной пакет {version.name} ({version.code}), "
+            "ручная публикация; повторная загрузка не выполняется",
+            flush=True,
+        )
+    else:
+        client.upload_aab(version_id, args.aab)
+    client.authenticate()
     client.commit_draft(version_id, args.priority_update)
     print(
         f"Версия {version.name} ({version.code}) отправлена на модерацию, "
@@ -458,6 +502,7 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument("--min-android-version", type=int, default=5)
     submit.add_argument("--priority-update", type=int, choices=range(0, 6), default=0)
     submit.add_argument("--version-id", type=int)
+    submit.add_argument("--resume-uploaded", action="store_true")
     submit.add_argument("--expected-sha256", required=True)
     submit.set_defaults(handler=submit_release)
 

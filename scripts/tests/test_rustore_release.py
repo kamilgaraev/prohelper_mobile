@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
@@ -195,6 +195,115 @@ class ApiContractTest(unittest.TestCase):
             rustore_release.publication_action("MODERATION")
 
     @patch("rustore_release.create_client")
+    def test_resumes_uploaded_bundle_without_uploading_again(self, create_client):
+        client = create_client.return_value
+        client.version_details.return_value = {
+            "versionId": 2064757837,
+            "versionStatus": "DRAFT",
+            "publishType": "MANUAL",
+            "packages": [{"isMainApk": True, "verName": "1.0.1", "verCode": 5}],
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            artifact = Path(temp_dir) / "app-release.aab"
+            artifact.write_bytes(b"test signed bundle")
+            args = SimpleNamespace(
+                tag="android-v1.0.1+5", aab=artifact,
+                expected_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                whats_new="Исправили ошибки", min_android_version=5,
+                priority_update=0, version_id=2064757837, resume_uploaded=True,
+            )
+            rustore_release.submit_release(args)
+
+        client.create_draft.assert_not_called()
+        client.upload_aab.assert_not_called()
+        client.version_details.assert_called_once_with(2064757837)
+        client.commit_draft.assert_called_once_with(2064757837, 0)
+        self.assertEqual(client.method_calls, [
+            call.authenticate(), call.version_details(2064757837),
+            call.authenticate(), call.commit_draft(2064757837, 0),
+        ])
+
+    @patch("rustore_release.create_client")
+    def test_refuses_unverified_uploaded_draft_before_commit(self, create_client):
+        valid = {
+            "versionId": 734, "versionStatus": "DRAFT", "publishType": "MANUAL",
+            "packages": [{"isMainApk": True, "verName": "1.0.1", "verCode": 5}],
+        }
+        invalid_details = [
+            dict(valid, versionId=735), dict(valid, versionId="734"),
+            dict(valid, versionStatus="MODERATION"),
+            dict(valid, versionStatus="READY_FOR_PUBLICATION"),
+            dict(valid, publishType="INSTANTLY"), dict(valid, packages=[]),
+            dict(valid, packages=None), dict(valid, packages=[{}, {}]),
+            dict(valid, packages=[None]), dict(valid, packages=[{}]),
+            dict(valid, packages=[{"isMainApk": False, "verName": "1.0.1", "verCode": 5}]),
+            dict(valid, packages=[{"isMainApk": True, "verName": "1.0.0", "verCode": 5}]),
+            dict(valid, packages=[{"isMainApk": True, "verName": "1.0.1", "verCode": 4}]),
+            dict(valid, packages=[{"isMainApk": True, "verName": "1.0.1", "verCode": "5"}]),
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            artifact = Path(temp_dir) / "app-release.aab"
+            artifact.write_bytes(b"test signed bundle")
+            args = SimpleNamespace(
+                tag="android-v1.0.1+5", aab=artifact,
+                expected_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                whats_new="Исправили ошибки", min_android_version=5,
+                priority_update=0, version_id=734, resume_uploaded=True,
+            )
+            for details in invalid_details:
+                with self.subTest(details=details):
+                    create_client.reset_mock()
+                    client = create_client.return_value
+                    client.version_details.return_value = details
+                    with self.assertRaises(rustore_release.RuStoreError):
+                        rustore_release.submit_release(args)
+                    client.create_draft.assert_not_called()
+                    client.upload_aab.assert_not_called()
+                    client.commit_draft.assert_not_called()
+
+    @patch("rustore_release.create_client")
+    def test_requires_existing_id_for_uploaded_bundle_recovery(self, create_client):
+        for version_id in (None, 0, -1, True, "734"):
+            with self.subTest(version_id=version_id):
+                args = SimpleNamespace(tag="android-v1.0.1+5", version_id=version_id,
+                                       resume_uploaded=True)
+                with self.assertRaises(rustore_release.RuStoreError):
+                    rustore_release.submit_release(args)
+        create_client.assert_not_called()
+
+    @patch("rustore_release.urllib.request.urlopen")
+    def test_gets_draft_details_for_selected_application_and_id(self, urlopen):
+        details = {"versionId": 734, "versionStatus": "DRAFT", "packages": []}
+        response = urlopen.return_value.__enter__.return_value
+        response.read.return_value = json.dumps({"code": "OK", "body": details}).encode()
+        response.status = 200
+        client = rustore_release.RuStoreClient("ru.example.app", "test-key", "test-private-key")
+        client.token = "test-token"
+        self.assertEqual(client.version_details(734), details)
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.method, "GET")
+        self.assertEqual(request.full_url,
+                         "https://public-api-m.rustore.ru/public/v2/application/ru.example.app/version/734")
+
+    @patch("rustore_release.create_client")
+    def test_refreshes_authentication_after_upload_before_commit(self, create_client):
+        client = create_client.return_value
+        with tempfile.TemporaryDirectory() as temp_dir:
+            artifact = Path(temp_dir) / "app-release.aab"
+            artifact.write_bytes(b"test signed bundle")
+            args = SimpleNamespace(
+                tag="android-v1.0.1+5", aab=artifact,
+                expected_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                whats_new="Исправили ошибки", min_android_version=5,
+                priority_update=0, version_id=734, resume_uploaded=False,
+            )
+            rustore_release.submit_release(args)
+        self.assertEqual(client.method_calls, [
+            call.authenticate(), call.upload_aab(734, artifact),
+            call.authenticate(), call.commit_draft(734, 0),
+        ])
+
+    @patch("rustore_release.create_client")
     def test_resumes_existing_draft_without_creating_another(self, create_client):
         client = MagicMock()
         create_client.return_value = client
@@ -261,6 +370,10 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("release_tag:", workflow)
         self.assertIn("VERSION_ID: ${{ inputs.version_id }}", workflow)
         self.assertIn('draft_args+=(--version-id "$VERSION_ID")', workflow)
+        self.assertIn("resume_uploaded:", workflow)
+        self.assertIn("RESUME_UPLOADED: ${{ inputs.resume_uploaded }}", workflow)
+        self.assertIn('draft_args+=(--resume-uploaded)', workflow)
+        self.assertIn('"$RESUME_UPLOADED" == "true" && -z "$VERSION_ID"', workflow)
         self.assertIn("actions: read", workflow)
         self.assertIn("run-id: ${{ inputs.build_run_id }}", workflow)
         self.assertIn("name: rustore-aab-${{ inputs.build_run_id }}", workflow)
