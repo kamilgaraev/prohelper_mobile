@@ -34,6 +34,11 @@ on:
         required: false
         default: ""
         type: string
+      inspect_only:
+        description: Только прочитать статус и состав существующего черновика, без изменений и отправки
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -71,6 +76,7 @@ jobs:
           VERSION_ID: ${{ inputs.version_id }}
           RESUME_UPLOADED: ${{ inputs.resume_uploaded }}
           UPLOAD_RUN_ID: ${{ inputs.upload_run_id }}
+          INSPECT_ONLY: ${{ inputs.inspect_only }}
         run: |
           set -euo pipefail
           if [[ ! "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
@@ -91,6 +97,10 @@ jobs:
           fi
           if [[ "$RESUME_UPLOADED" == "true" && -z "$VERSION_ID" ]]; then
             echo "Для продолжения загруженного AAB укажите существующий черновик" >&2
+            exit 1
+          fi
+          if [[ "$INSPECT_ONLY" == "true" && -z "$VERSION_ID" ]]; then
+            echo "Для чтения черновика укажите его ID" >&2
             exit 1
           fi
           if [[ "$RESUME_UPLOADED" == "true" && ! "$UPLOAD_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
@@ -186,6 +196,7 @@ jobs:
           RESUME_UPLOADED: ${{ inputs.resume_uploaded }}
           UPLOAD_RUN_ID: ${{ inputs.upload_run_id }}
           RUSTORE_KEY_ID: ${{ secrets.RUSTORE_KEY_ID }}
+          INSPECT_ONLY: ${{ inputs.inspect_only }}
           RUSTORE_PRIVATE_KEY: ${{ secrets.RUSTORE_PRIVATE_KEY }}
           RUSTORE_PACKAGE_NAME: ${{ vars.RUSTORE_PACKAGE_NAME }}
           RUSTORE_WHATS_NEW: ${{ vars.RUSTORE_WHATS_NEW || 'Повысили стабильность и исправили ошибки.' }}
@@ -193,6 +204,9 @@ jobs:
         run: |
           set -euo pipefail
           draft_args=()
+          if [[ "$INSPECT_ONLY" == "true" ]]; then
+            draft_args+=(--inspect-only)
+          fi
           if [[ -n "$VERSION_ID" ]]; then
             draft_args+=(--version-id "$VERSION_ID")
           fi
@@ -207,6 +221,7 @@ jobs:
             --priority-update 0 --expected-sha256 "$EXPECTED_SHA256" "${draft_args[@]}"
 
       - name: Итог отправки на модерацию
+        if: ${{ !inputs.inspect_only }}
         shell: bash
         env:
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
