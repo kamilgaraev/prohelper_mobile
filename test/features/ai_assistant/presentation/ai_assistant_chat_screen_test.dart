@@ -83,7 +83,7 @@ void main() {
     );
   }
 
-  testWidgets('keeps user message readable on primary bubble', (tester) async {
+  testWidgets('keeps user message readable on tinted bubble', (tester) async {
     final repository = _AiAssistantRepository(
       messages: [
         AiMessageModel(
@@ -105,7 +105,178 @@ void main() {
 
     final text = tester.widget<Text>(find.text('Запрос по проекту'));
 
-    expect(text.style?.color, Colors.white);
+    final container = tester.widget<Container>(
+      find
+          .ancestor(
+            of: find.text('Запрос по проекту'),
+            matching: find.byType(Container),
+          )
+          .first,
+    );
+    final background = (container.decoration! as BoxDecoration).color!;
+    expect(background, isNot(theme.colorScheme.primary));
+    final first = background.computeLuminance();
+    final second = text.style!.color!.computeLuminance();
+    final brighter = first > second ? first : second;
+    final darker = first > second ? second : first;
+    expect((brighter + 0.05) / (darker + 0.05), greaterThanOrEqualTo(4.5));
+  });
+
+  testWidgets('starts a long answer at its beginning on a narrow phone', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final answer = List.filled(
+      14,
+      'Монтаж каркаса отстаёт на четыре дня.',
+    ).join('\n\n');
+    await tester.pumpWidget(
+      buildScreen(
+        _AiAssistantRepository(
+          messages: [
+            AiMessageModel(
+              id: 1,
+              role: 'user',
+              content: 'Покажи график',
+              createdAt: null,
+            ),
+            AiMessageModel(
+              id: 2,
+              role: 'assistant',
+              content: answer,
+              createdAt: null,
+            ),
+          ],
+        ),
+        theme: ThemeData.dark(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final text = find.text(answer);
+    expect(
+      tester.getTopLeft(text).dy,
+      greaterThanOrEqualTo(tester.getBottomLeft(find.byType(AppBar)).dy),
+    );
+    expect(tester.getSize(text).width, greaterThanOrEqualTo(280));
+    expect(tester.widget<Text>(text).style!.fontSize, greaterThanOrEqualTo(16));
+    expect(find.textContaining('До 2 изображений'), findsNothing);
+    expect(find.byTooltip('Отправить сообщение'), findsOneWidget);
+    expect(
+      tester.getSize(find.byType(FilledButton)).height,
+      greaterThanOrEqualTo(48),
+    );
+    expect(
+      tester.getBottomLeft(find.byIcon(Icons.send_rounded)).dy,
+      lessThan(640),
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('loading an earlier page keeps the current message in place', (
+    tester,
+  ) async {
+    final repository = _ReadingRepository();
+    await tester.pumpWidget(buildScreen(repository));
+    await tester.pumpAndSettle();
+    final position =
+        tester
+            .widget<CustomScrollView>(find.byType(CustomScrollView))
+            .controller!
+            .position;
+    position.jumpTo(position.minScrollExtent);
+    await tester.pumpAndSettle();
+    final anchor = find.text('Сообщение 1');
+    final top = tester.getTopLeft(anchor).dy;
+    await tester.tap(find.text('Ранние сообщения'));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(anchor).dy, closeTo(top, 1));
+    expect(find.text('Ранние сообщения'), findsNothing);
+    position.jumpTo(position.minScrollExtent);
+    await tester.pumpAndSettle();
+    expect(find.text('Ранее 1'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a fresh long answer starts below the conversation title', (
+    tester,
+  ) async {
+    final repository = _RaceRepository(freeQuote: true);
+    await tester.pumpWidget(buildScreen(repository));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'Покажи график');
+    await tester.tap(find.byIcon(Icons.send_rounded));
+    await tester.pump();
+    final answer = 'График строительства по корпусу 2. ' * 60;
+    repository.answer.complete(
+      AiAssistantChatRequest(
+        requestId: repository.requestId!,
+        status: 'completed',
+        result: AiAssistantChatResult(
+          requestId: repository.requestId!,
+          conversationId: 1,
+          message: AiMessageModel(
+            id: 99,
+            role: 'assistant',
+            content: answer,
+            createdAt: null,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Чат 1'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text(answer)).dy,
+      closeTo(tester.getBottomLeft(find.byType(AppBar)).dy, 1),
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a completed answer does not interrupt reading older messages', (
+    tester,
+  ) async {
+    final repository = _ReadingRepository();
+    await tester.pumpWidget(buildScreen(repository));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'Покажи график');
+    await tester.tap(find.byIcon(Icons.send_rounded));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    final position =
+        tester
+            .widget<CustomScrollView>(find.byType(CustomScrollView))
+            .controller!
+            .position;
+    position.jumpTo(0);
+    await tester.pump();
+    final first = find.text('Сообщение 1');
+    final top = tester.getTopLeft(first).dy;
+    repository.answer.complete(
+      AiAssistantChatRequest(
+        requestId: repository.requestId!,
+        status: 'completed',
+        result: AiAssistantChatResult(
+          requestId: repository.requestId!,
+          conversationId: 1,
+          message: AiMessageModel(
+            id: 99,
+            role: 'assistant',
+            content: 'Проверка завершена. ' * 60,
+            createdAt: null,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(first).dy, closeTo(top, 1));
+    expect(position.extentAfter, greaterThan(300));
+    expect(find.text('Стоп'), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('shows answer and navigable record without validation metadata', (
@@ -142,6 +313,55 @@ void main() {
     expect(find.text('Проект Север'), findsNothing);
     expect(find.text('Служебные сведения'), findsNothing);
     expect(find.text('Внутренний текст'), findsNothing);
+  });
+
+  testWidgets('keeps safe legacy links when presentation has no citations', (
+    tester,
+  ) async {
+    final repository = _AiAssistantRepository(
+      messages: [
+        AiMessageModel.fromJson({
+          'id': 42,
+          'role': 'assistant',
+          'content': 'Проект найден.',
+          'source_refs': [
+            {'title': 'Карточка проекта', 'url': '/dashboard/projects/77'},
+            {
+              'entity_type': 'schedule_task',
+              'content_scope': 'structured',
+              'display_label': 'Рабочий график',
+              'url': '/dashboard/projects/77',
+            },
+            {
+              'entity_type': 'assistant_document',
+              'preview_kind': 'source_document_cell_preview',
+              'title': 'Непроверенный документ',
+              'url': '/dashboard/projects/77',
+            },
+            {'title': 'Чужой сайт', 'url': 'https://other.example/projects/77'},
+          ],
+          'presentation': {
+            'version': 1,
+            'blocks': [
+              {
+                'id': 'lead',
+                'type': 'text',
+                'source_refs': [],
+                'data': {'text': 'Проект найден.'},
+              },
+            ],
+          },
+        }),
+      ],
+    );
+    await tester.pumpWidget(buildScreen(repository));
+    await tester.pumpAndSettle();
+
+    expect(find.widgetWithText(TextButton, 'Карточка проекта'), findsOneWidget);
+    expect(find.text('[1] Рабочий график'), findsOneWidget);
+    expect(find.text('Рабочий график'), findsNothing);
+    expect(find.text('Непроверенный документ'), findsNothing);
+    expect(find.text('Чужой сайт'), findsNothing);
   });
 
   testWidgets('renders v1 limitations, selected blocks, and one source entry', (
@@ -567,6 +787,95 @@ void main() {
     expect(find.text('Выполнить'), findsOneWidget);
   });
 
+  for (final status in [409, 422]) {
+    testWidgets('requires a new preview after execution returns $status', (
+      tester,
+    ) async {
+      final tokens = <String>[];
+      final repository = _AiAssistantRepository(
+        messages: [
+          _assistantMessage(actions: [_allowedAction()]),
+        ],
+        onExecuteAction: (preview) {
+          tokens.add(preview.previewToken);
+          if (tokens.length == 1) {
+            throw ApiException(
+              'Данные изменились. Подготовьте действие заново.',
+              statusCode: status,
+            );
+          }
+        },
+      );
+      await tester.pumpWidget(buildScreen(repository));
+      await tester.pumpAndSettle();
+
+      final prepare = find.text('Подготовить');
+      final execute = find.text('Выполнить');
+      await tester.tap(prepare);
+      await tester.pumpAndSettle();
+      await tester.tap(execute);
+      await tester.pumpAndSettle();
+
+      expect(execute, findsNothing);
+      expect(
+        find.textContaining('Подготовьте действие заново'),
+        findsOneWidget,
+      );
+      expect(tokens, ['signed-preview-token-1']);
+      await tester.tap(prepare);
+      await tester.pumpAndSettle();
+      expect(repository.previewCalls, 2);
+      expect(tokens, hasLength(1));
+      await tester.tap(execute);
+      await tester.pumpAndSettle();
+      expect(tokens, ['signed-preview-token-1', 'signed-preview-token-2']);
+    });
+  }
+
+  testWidgets('does not suggest repeating an already confirmed action', (
+    tester,
+  ) async {
+    const message = 'Подтверждение этого действия уже обработано.';
+    final repository = _AiAssistantRepository(
+      messages: [
+        _assistantMessage(actions: [_allowedAction()]),
+      ],
+      onExecuteAction:
+          (_) => throw const ApiException(message, statusCode: 409),
+    );
+    await tester.pumpWidget(buildScreen(repository));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Подготовить'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Выполнить'));
+    await tester.pumpAndSettle();
+    expect(find.text('Выполнить'), findsNothing);
+    expect(find.text(message), findsOneWidget);
+    expect(repository.executeCalls, 1);
+  });
+
+  testWidgets('cannot execute a preview rejected as stale on cancellation', (
+    tester,
+  ) async {
+    final repository = _AiAssistantRepository(
+      messages: [
+        _assistantMessage(actions: [_allowedAction()]),
+      ],
+      onCancelAction: () async {
+        throw const ApiException('Подтверждение устарело.', statusCode: 409);
+      },
+    );
+    await tester.pumpWidget(buildScreen(repository));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Подготовить'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Отменить действие'));
+    await tester.pumpAndSettle();
+    expect(find.text('Выполнить'), findsNothing);
+    expect(find.text('Подготовить'), findsOneWidget);
+    expect(repository.executeCalls, 0);
+  });
+
   testWidgets('closing preview does not execute or cancel the action', (
     tester,
   ) async {
@@ -714,7 +1023,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('Late answer'), findsNothing);
-    expect(find.text('Диалог #2'), findsOneWidget);
+    expect(find.text('Чат 2'), findsOneWidget);
     expect(repository.cancelledRequestId, isNull);
   });
 
@@ -747,6 +1056,7 @@ void main() {
         AiAssistantChatRequest(
           requestId: firstId!,
           status: 'completed',
+          quoteExpiresAt: DateTime(2020),
           result: AiAssistantChatResult(
             requestId: firstId,
             conversationId: 1,
@@ -785,6 +1095,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Recovered'), findsOneWidget);
       expect(find.text('Данные получены'), findsOneWidget);
+      expect(repository.sentIds, [firstId]);
+      expect(repository.quoteCalls, 1);
     },
   );
 
@@ -957,30 +1269,27 @@ void main() {
     );
   });
 
-  testWidgets(
-    'keeps the question and stops resubmitting after quote expiration',
-    (tester) async {
-      final repository = _RaceRepository(
-        failFirst: true,
-        notSubmittedOnce: true,
-        quoteExpiresAt: DateTime(2020),
-      );
-      await tester.pumpWidget(buildScreen(repository));
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField), 'Question');
-      await tester.tap(find.byIcon(Icons.send_rounded));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Продолжить'));
-      await tester.pumpAndSettle();
-      expect(repository.sentIds, hasLength(1));
-      expect(repository.quoteCalls, 1);
-      expect(
-        tester.widget<TextField>(find.byType(TextField)).controller?.text,
-        'Question',
-      );
-      expect(find.text('Стоп'), findsNothing);
-    },
-  );
+  testWidgets('does not submit a quote that expired while awaiting consent', (
+    tester,
+  ) async {
+    final repository = _RaceRepository(quoteExpiresAt: DateTime(2020));
+    await tester.pumpWidget(buildScreen(repository));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'Question');
+    await tester.tap(find.byIcon(Icons.send_rounded));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Продолжить'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(repository.sentIds, isEmpty);
+    expect(repository.polledIds, isEmpty);
+    expect(repository.quoteCalls, 1);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller?.text,
+      'Question',
+    );
+    expect(find.text('Стоп'), findsNothing);
+  });
 
   testWidgets('requires new consent when a recovered quote is retired', (
     tester,
@@ -1029,6 +1338,8 @@ void main() {
   Future<void> checkImageDraftAfterQuoteChange(
     WidgetTester tester, {
     required bool editDraft,
+    int? recoveryStatus,
+    int? rejectedPostStatus,
   }) async {
     const attachmentId = '9727bd82-32cc-414d-ba3a-04be660d08d1';
     const question = 'Проверь изображение';
@@ -1053,6 +1364,7 @@ void main() {
     final uploads = <FormData>[];
     final quotes = <Map<String, dynamic>>[];
     final posts = <Map<String, dynamic>>[];
+    final polls = <String>[];
     final allowFirstResponse = Completer<void>();
     final dio = Dio(BaseOptions(baseUrl: 'https://mobile.example.test'));
     addTearDown(dio.close);
@@ -1062,6 +1374,32 @@ void main() {
           void success(Object data) => handler.resolve(
             Response(requestOptions: request, statusCode: 200, data: data),
           );
+          if (request.path.startsWith('/ai-assistant/requests/')) {
+            final id = request.path.split('/').last;
+            polls.add(id);
+            if (recoveryStatus == 200) {
+              success({
+                'success': true,
+                'data': {
+                  'request_id': id,
+                  'status': 'not_submitted',
+                  'quote_expires_at': '2020-01-01T00:00:00Z',
+                },
+              });
+            } else {
+              handler.reject(
+                DioException.badResponse(
+                  statusCode: recoveryStatus!,
+                  requestOptions: request,
+                  response: Response(
+                    requestOptions: request,
+                    statusCode: recoveryStatus,
+                  ),
+                ),
+              );
+            }
+            return;
+          }
           switch (request.path) {
             case '/ai-assistant/conversations/1/history':
               success({'success': true, 'data': []});
@@ -1083,17 +1421,28 @@ void main() {
               final post = request.data as Map<String, dynamic>;
               posts.add(post);
               if (posts.length == 1) {
+                if (recoveryStatus != null) {
+                  handler.reject(
+                    DioException(
+                      requestOptions: request,
+                      type: DioExceptionType.connectionError,
+                    ),
+                  );
+                  return;
+                }
                 if (editDraft) await allowFirstResponse.future;
+                final status = rejectedPostStatus ?? 409;
                 handler.reject(
                   DioException.badResponse(
-                    statusCode: 409,
+                    statusCode: status,
                     requestOptions: request,
                     response: Response(
                       requestOptions: request,
-                      statusCode: 409,
+                      statusCode: status,
                       data: {
                         'success': false,
-                        'code': 'quote_execution_changed',
+                        if (rejectedPostStatus == null)
+                          'code': 'quote_execution_changed',
                         'message':
                             'Способ обработки изменился. Обновите оценку и отправьте запрос снова.',
                       },
@@ -1129,7 +1478,7 @@ void main() {
     );
     await tester.enterText(composer, question);
     await tester.runAsync(
-      () => tester.tap(find.byTooltip('Прикрепить изображение')),
+      () => tester.tap(find.byTooltip(RegExp('^Прикрепить изображение'))),
     );
     final deadline = Stopwatch()..start();
     while (draftPhoto.evaluate().isEmpty &&
@@ -1183,13 +1532,38 @@ void main() {
       expect(posts.last['conversation_id'], 1);
       expect(posts.last['message'], question);
       if (attempt == 1) {
+        if (recoveryStatus != null) {
+          expect(polls, [quote['request_id']]);
+        }
         expect(tester.widget<TextField>(composer).controller?.text, question);
-        expect(draftPhoto, findsOneWidget, reason: 'Photo restored after 409');
+        expect(draftPhoto, findsOneWidget);
       }
     }
 
     expect(uploads, hasLength(1));
     expect(find.text('Готово.'), findsOneWidget);
+  }
+
+  for (final status in [200, 404, 409, 422]) {
+    testWidgets(
+      'keeps the image and requires fresh consent after recovery GET $status',
+      (tester) => checkImageDraftAfterQuoteChange(
+        tester,
+        editDraft: false,
+        recoveryStatus: status,
+      ),
+    );
+  }
+
+  for (final status in [404, 409, 422]) {
+    testWidgets(
+      'keeps the image and requires fresh consent after rejected POST $status',
+      (tester) => checkImageDraftAfterQuoteChange(
+        tester,
+        editDraft: false,
+        rejectedPostStatus: status,
+      ),
+    );
   }
 
   testWidgets(
@@ -1650,7 +2024,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('Поздний ответ'), findsNothing);
-    expect(find.text('Диалог #2'), findsOneWidget);
+    expect(find.text('Чат 2'), findsOneWidget);
     expect(find.textContaining('Прошло '), findsNothing);
     final pollCount = repository.polledIds.length;
     await tester.pump(const Duration(seconds: 3));
@@ -1931,6 +2305,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Рабочий график'), findsOneWidget);
+    expect(find.text('Проверена часть доступных данных.'), findsOneWidget);
     expect(find.text('Показать работу'), findsOneWidget);
     expect(find.text('Эти действия недоступны в приложении.'), findsOneWidget);
     expect(find.text('Непроверенная ссылка'), findsNothing);
@@ -2226,7 +2601,7 @@ void main() {
       await tester.pump(const Duration(seconds: 5));
 
       expect(find.text(notice), findsOneWidget);
-      expect(find.text('Ассистент готов'), findsOneWidget);
+      expect(find.text('Что проверить?'), findsOneWidget);
       expect(find.text('Стоп'), findsNothing);
       expect(
         tester.widget<TextField>(find.byType(TextField)).controller?.text,
@@ -2348,6 +2723,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('Доступ только для просмотра.'), findsOneWidget);
+    expect(find.text('Какие работы могут сорвать сроки?'), findsNothing);
     expect(find.byType(TextField), findsNothing);
     expect(find.byTooltip('Доступ к чату'), findsNothing);
   });
@@ -2455,10 +2831,12 @@ class _AiAssistantRepository extends AiAssistantRepository {
   _AiAssistantRepository({
     required this.messages,
     Dio? dio,
+    this.onExecuteAction,
     this.onCancelAction,
   }) : super(dio ?? Dio());
 
   final List<AiMessageModel> messages;
+  final void Function(AiActionPreviewModel preview)? onExecuteAction;
   final Future<void> Function()? onCancelAction;
   int previewCalls = 0;
   int executeCalls = 0;
@@ -2493,7 +2871,7 @@ class _AiAssistantRepository extends AiAssistantRepository {
       warnings: const [],
       summaryItems: const [AiActionSummaryItem(label: 'Проект', value: '77')],
       executable: true,
-      previewToken: 'signed-preview-token',
+      previewToken: 'signed-preview-token-$previewCalls',
     );
   }
 
@@ -2503,6 +2881,7 @@ class _AiAssistantRepository extends AiAssistantRepository {
     int? conversationId,
   }) async {
     executeCalls += 1;
+    onExecuteAction?.call(preview);
 
     return const AiActionExecutionModel(messageText: 'Действие выполнено.');
   }
@@ -2574,6 +2953,27 @@ Map<String, dynamic> _interimResult(
   'published_at': '2026-11-19T08:01:00Z',
 };
 
+class _ReadingRepository extends _RaceRepository {
+  _ReadingRepository() : super(freeQuote: true);
+
+  @override
+  Future<AiAssistantPage<AiMessageModel>> fetchMessages(
+    int conversationId, {
+    int page = 1,
+  }) async => AiAssistantPage(
+    items: [
+      for (int i = 1; i <= 25; i++)
+        AiMessageModel(
+          id: page == 1 ? i + 25 : i,
+          role: 'assistant',
+          content: page == 1 ? 'Сообщение $i' : 'Ранее $i',
+          createdAt: null,
+        ),
+    ],
+    nextPage: page == 1 ? 2 : null,
+  );
+}
+
 class _RaceRepository extends AiAssistantRepository {
   _RaceRepository({
     this.canWrite = true,
@@ -2629,7 +3029,7 @@ class _RaceRepository extends AiAssistantRepository {
     return AiConversationDetailsModel(
       conversation: AiConversationModel(
         id: id,
-        title: 'Chat',
+        title: 'Чат $id',
         createdAt: null,
         updatedAt: null,
         canWrite: canWrite,

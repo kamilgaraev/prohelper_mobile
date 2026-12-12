@@ -1,467 +1,423 @@
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:intl/intl.dart';
 
 import '../../../core/theme/app_typography.dart';
-import '../../../core/widgets/app_empty_state.dart';
 import '../../../core/widgets/app_error_state.dart';
 import '../../../core/widgets/app_loading_state.dart';
-import '../../../core/widgets/industrial_card.dart';
 import '../data/ai_assistant_models.dart';
 import '../domain/ai_assistant_provider.dart';
 import 'ai_assistant_chat_screen.dart';
-import 'ai_assistant_memory_screen.dart';
-import 'ai_assistant_credits_screen.dart';
-import 'ai_assistant_documents_screen.dart';
+import 'ai_assistant_menu.dart';
 
-class AiAssistantHomeScreen extends ConsumerWidget {
+class AiAssistantHomeScreen extends ConsumerStatefulWidget {
   const AiAssistantHomeScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(aiAssistantHomeProvider);
-    final theme = Theme.of(context);
+  ConsumerState<AiAssistantHomeScreen> createState() =>
+      _AiAssistantHomeScreenState();
+}
 
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Помощник МОСТ'),
-        actions: [
-          IconButton(
-            tooltip: 'Документы',
-            icon: const Icon(Icons.description_outlined),
-            onPressed:
-                () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => const AiAssistantDocumentsScreen(),
-                  ),
-                ),
-          ),
-          IconButton(
-            tooltip: 'Память',
-            icon: const Icon(Icons.psychology_outlined),
-            onPressed:
-                () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => const AiAssistantMemoryScreen(),
-                  ),
-                ),
-          ),
-          IconButton(
-            tooltip: 'Баланс',
-            icon: const Icon(Icons.account_balance_wallet_outlined),
-            onPressed:
-                () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => const AiAssistantCreditsScreen(),
-                  ),
-                ),
-          ),
-        ],
-      ),
-      body: RefreshIndicator(
-        onRefresh: () => ref.read(aiAssistantHomeProvider.notifier).load(),
-        child: CustomScrollView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          slivers: [
-            SliverPadding(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-              sliver: SliverToBoxAdapter(
-                child: IndustrialCard(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'МОСТ AI',
-                        style: AppTypography.caption(context).copyWith(
-                          letterSpacing: 0,
-                          fontWeight: FontWeight.w900,
-                          color: theme.colorScheme.primary,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'Рабочий помощник по проектам, срокам, контрактам и финансам.',
-                        style: AppTypography.bodyLarge(
-                          context,
-                        ).copyWith(fontWeight: FontWeight.w700),
-                      ),
-                      const SizedBox(height: 10),
-                      Text(
-                        'Используйте историю диалогов как рабочий контекст и быстро возвращайтесь к прошлым разборам.',
-                        style: AppTypography.bodyMedium(
-                          context,
-                        ).copyWith(color: theme.colorScheme.onSurfaceVariant),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
+class _AiAssistantHomeScreenState extends ConsumerState<AiAssistantHomeScreen> {
+  String? _query;
+
+  Future<void> _openChat({int? conversationId, String? prompt}) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder:
+            (_) => AiAssistantChatScreen(
+              conversationId: conversationId,
+              initialPrompt: prompt,
             ),
-            SliverPadding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-              sliver: SliverToBoxAdapter(
-                child: FilledButton.icon(
-                  onPressed:
-                      () => Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => const AiAssistantChatScreen(),
-                        ),
-                      ),
-                  icon: const Icon(Icons.add_comment_outlined),
-                  label: const Text('Новый чат'),
-                ),
-              ),
-            ),
-            if (state.isLoading && state.home == null)
-              const SliverPadding(
-                padding: EdgeInsets.all(16),
-                sliver: SliverToBoxAdapter(
-                  child: AppLoadingState(message: 'Загружаем AI-ассистента'),
-                ),
-              )
-            else if (state.error != null && state.home == null)
-              SliverPadding(
-                padding: const EdgeInsets.all(16),
-                sliver: SliverToBoxAdapter(
-                  child: AppErrorState(
-                    title: 'Не удалось загрузить AI-ассистента',
-                    description: state.error,
-                    onRetry:
-                        () => ref.read(aiAssistantHomeProvider.notifier).load(),
-                  ),
-                ),
-              )
-            else ...[
-              SliverPadding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                sliver: SliverToBoxAdapter(
-                  child: _UsageCard(usage: state.home?.usage),
-                ),
-              ),
-              SliverPadding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                sliver: SliverToBoxAdapter(
-                  child: _CreditsCard(balance: state.home?.balance),
-                ),
-              ),
-              SliverPadding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                sliver: SliverToBoxAdapter(
-                  child: _QuickPromptsCard(
-                    onPromptTap: (prompt) {
-                      Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder:
-                              (_) =>
-                                  AiAssistantChatScreen(initialPrompt: prompt),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ),
-              SliverPadding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-                sliver: SliverList(
-                  delegate: SliverChildBuilderDelegate((context, index) {
-                    final conversation = state.home!.conversations[index];
-                    return Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child: _ConversationCard(
-                        conversation: conversation,
-                        onOpen: () {
-                          Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder:
-                                  (_) => AiAssistantChatScreen(
-                                    conversationId: conversation.id,
-                                  ),
-                            ),
-                          );
-                        },
-                      ),
-                    );
-                  }, childCount: state.home?.conversations.length ?? 0),
-                ),
-              ),
-              if (state.home?.nextPage != null)
-                SliverToBoxAdapter(
-                  child: TextButton(
-                    onPressed:
-                        state.isLoading
-                            ? null
-                            : () =>
-                                ref
-                                    .read(aiAssistantHomeProvider.notifier)
-                                    .loadMore(),
-                    child: const Text('Ещё диалоги'),
-                  ),
-                ),
-              if (state.error != null)
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Text(state.error!),
-                  ),
-                ),
-              if ((state.home?.conversations.isEmpty ?? true))
-                const SliverPadding(
-                  padding: EdgeInsets.fromLTRB(16, 8, 16, 24),
-                  sliver: SliverToBoxAdapter(child: _EmptyHistoryCard()),
-                ),
-            ],
-          ],
-        ),
       ),
     );
   }
-}
 
-class _UsageCard extends StatelessWidget {
-  const _UsageCard({required this.usage});
+  Future<void> _choosePrompt() async {
+    final prompt = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      isScrollControlled: true,
+      builder:
+          (context) => _Sheet(
+            title: 'Быстрый старт',
+            child: AiAssistantPrompts(
+              prompts: const [
+                'Какие риски сейчас есть на проекте?',
+                'Сколько денег осталось в бюджете?',
+                'Какие работы отстают от графика?',
+                'Какие подрядчики требуют внимания?',
+              ],
+              onTap: (value) => Navigator.pop(context, value),
+            ),
+          ),
+    );
+    if (mounted && prompt != null) await _openChat(prompt: prompt);
+  }
 
-  final AiUsageModel? usage;
+  void _showStatistics(AiAssistantHomeModel home) {
+    final usage = home.usage;
+    final balance = home.balance;
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      isScrollControlled: true,
+      builder:
+          (context) => _Sheet(
+            title: 'Статистика помощника',
+            child: DefaultTextStyle(
+              style: AppTypography.bodyLarge(context).copyWith(height: 1.65),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Запросов: ${usage.used}'),
+                  if (usage.tokensUsed != null)
+                    Text('Токенов: ${usage.tokensUsed}'),
+                  if (usage.costRub != null)
+                    Text('Стоимость: ${usage.costRub!.toStringAsFixed(2)} ₽'),
+                  const Divider(height: 24),
+                  Text(
+                    balance == null
+                        ? 'Баланс не загружен'
+                        : 'Доступно ${balance.available} ед. МОСТ',
+                  ),
+                  if (balance?.billingMode == 'shadow')
+                    Text(
+                      'Списания выключены. Показана оценка расхода, фактическое списание — 0.',
+                      style: AppTypography.bodyMedium(context),
+                    ),
+                ],
+              ),
+            ),
+          ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final state = ref.watch(aiAssistantHomeProvider);
+    final home = state.home;
+    final colors = Theme.of(context).colorScheme;
+    final all = home?.conversations ?? const <AiConversationModel>[];
+    final query = _query?.trim().toLowerCase() ?? '';
+    final conversations =
+        query.isEmpty
+            ? all
+            : all
+                .where(
+                  (item) =>
+                      item.title.toLowerCase().contains(query) ||
+                      (item.lastMessagePreview?.toLowerCase().contains(query) ??
+                          false),
+                )
+                .toList(growable: false);
+    final compact =
+        MediaQuery.sizeOf(context).width < 360 ||
+        MediaQuery.textScalerOf(context).scale(16) > 19;
 
-    return IndustrialCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'Статистика помощника',
-            style: AppTypography.caption(
-              context,
-            ).copyWith(fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  usage == null ? '—' : '${usage!.used} запросов',
-                  style: AppTypography.h2(
-                    context,
-                  ).copyWith(fontSize: 26, fontWeight: FontWeight.w900),
-                ),
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
-                ),
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.primary.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: Text(
-                  usage?.tokensUsed == null
-                      ? 'Запросы'
-                      : '${usage!.tokensUsed} токенов',
-                  style: AppTypography.bodyLarge(context).copyWith(
-                    color: theme.colorScheme.primary,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Text(
-            usage == null
-                ? 'Статистика не загружена'
-                : usage!.costRub == null
-                ? 'Зафиксировано обращений к помощнику'
-                : 'Стоимость: ${usage!.costRub!.toStringAsFixed(2)} ₽',
-            style: AppTypography.bodyMedium(
-              context,
-            ).copyWith(color: theme.colorScheme.onSurfaceVariant),
+    return Scaffold(
+      appBar: AppBar(
+        titleSpacing: 4,
+        title: Text(
+          'Помощник МОСТ',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style:
+              compact
+                  ? AppTypography.bodyLarge(context)
+                  : AppTypography.h2(context),
+        ),
+        actions: [
+          AiAssistantMenu(
+            onStatistics: home == null ? null : () => _showStatistics(home),
           ),
         ],
+      ),
+      body: SafeArea(
+        top: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 760),
+            child: RefreshIndicator(
+              onRefresh:
+                  () => ref.read(aiAssistantHomeProvider.notifier).load(),
+              child: CustomScrollView(
+                keyboardDismissBehavior:
+                    ScrollViewKeyboardDismissBehavior.onDrag,
+                physics: const AlwaysScrollableScrollPhysics(),
+                slivers: [
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(18, 12, 18, 10),
+                    sliver: SliverToBoxAdapter(
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: FilledButton.icon(
+                              onPressed: () => _openChat(),
+                              icon: const Icon(Icons.add_rounded),
+                              label: const Text('Новый чат'),
+                            ),
+                          ),
+                          if (home != null) ...[
+                            const SizedBox(width: 10),
+                            if (compact)
+                              IconButton(
+                                tooltip: 'Быстрый старт',
+                                onPressed: _choosePrompt,
+                                icon: const Icon(
+                                  Icons.tips_and_updates_outlined,
+                                ),
+                              )
+                            else
+                              OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: colors.onSurface,
+                                ),
+                                onPressed: _choosePrompt,
+                                icon: const Icon(
+                                  Icons.tips_and_updates_outlined,
+                                ),
+                                label: const Text('Примеры'),
+                              ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (state.isLoading && home == null)
+                    const SliverToBoxAdapter(
+                      child: AppLoadingState(message: 'Загружаем диалоги'),
+                    )
+                  else if (state.error != null && home == null)
+                    SliverPadding(
+                      padding: const EdgeInsets.all(16),
+                      sliver: SliverToBoxAdapter(
+                        child: AppErrorState(
+                          title: 'Не удалось загрузить диалоги',
+                          description: state.error,
+                          onRetry:
+                              () =>
+                                  ref
+                                      .read(aiAssistantHomeProvider.notifier)
+                                      .load(),
+                        ),
+                      ),
+                    )
+                  else ...[
+                    if (home?.balance?.billingMode == 'shadow')
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 18),
+                          child: Text(
+                            'Списания выключены. Показана оценка расхода, фактическое списание — 0.',
+                            style: AppTypography.bodyMedium(context),
+                          ),
+                        ),
+                      ),
+                    SliverPadding(
+                      padding: const EdgeInsets.fromLTRB(18, 8, 10, 4),
+                      sliver: SliverToBoxAdapter(
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child:
+                                  _query == null
+                                      ? Semantics(
+                                        header: true,
+                                        child: Text(
+                                          'Диалоги',
+                                          style: AppTypography.h2(context),
+                                        ),
+                                      )
+                                      : TextField(
+                                        autofocus: true,
+                                        decoration: const InputDecoration(
+                                          hintText: 'Поиск по диалогам',
+                                          hintMaxLines: 1,
+                                        ),
+                                        onChanged:
+                                            (value) =>
+                                                setState(() => _query = value),
+                                      ),
+                            ),
+                            if (all.isNotEmpty || _query != null)
+                              IconButton(
+                                tooltip:
+                                    _query == null
+                                        ? 'Найти диалог'
+                                        : 'Закрыть поиск',
+                                icon: Icon(
+                                  _query == null
+                                      ? Icons.search_rounded
+                                      : Icons.close_rounded,
+                                ),
+                                onPressed:
+                                    () => setState(
+                                      () => _query = _query == null ? '' : null,
+                                    ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    SliverList.builder(
+                      itemCount: conversations.length,
+                      itemBuilder: (_, index) {
+                        final item = conversations[index];
+                        return _ConversationRow(
+                          key: ValueKey(item.stableId),
+                          conversation: item,
+                          onOpen: () => _openChat(conversationId: item.id),
+                        );
+                      },
+                    ),
+                    if (conversations.isEmpty)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
+                          child: Text(
+                            all.isEmpty
+                                ? 'История пока пуста. Начните новый чат или выберите пример вопроса.'
+                                : 'В загруженных диалогах совпадений нет.',
+                            style: AppTypography.bodyMedium(
+                              context,
+                            ).copyWith(color: colors.onSurfaceVariant),
+                          ),
+                        ),
+                      ),
+                    if (home?.nextPage != null)
+                      SliverToBoxAdapter(
+                        child: TextButton(
+                          style: TextButton.styleFrom(
+                            foregroundColor: colors.onSurface,
+                          ),
+                          onPressed:
+                              state.isLoading
+                                  ? null
+                                  : () =>
+                                      ref
+                                          .read(
+                                            aiAssistantHomeProvider.notifier,
+                                          )
+                                          .loadMore(),
+                          child: const Text('Ещё диалоги'),
+                        ),
+                      ),
+                    if (state.error != null)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Text(
+                            state.error!,
+                            style: AppTypography.bodyMedium(
+                              context,
+                            ).copyWith(color: colors.error),
+                          ),
+                        ),
+                      ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
 }
 
-class _CreditsCard extends StatelessWidget {
-  const _CreditsCard({required this.balance});
-
-  final AiCreditsBalanceModel? balance;
+class _Sheet extends StatelessWidget {
+  const _Sheet({required this.title, required this.child});
+  final String title;
+  final Widget child;
 
   @override
-  Widget build(BuildContext context) => IndustrialCard(
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text('Единицы МОСТ', style: AppTypography.caption(context)),
-        const SizedBox(height: 8),
-        Text(
-          balance == null
-              ? 'Баланс не загружен'
-              : 'Доступно ${balance!.available} ед. МОСТ',
-          style: AppTypography.bodyLarge(
-            context,
-          ).copyWith(fontWeight: FontWeight.w800),
-        ),
-        if (balance?.billingMode == 'shadow') ...[
-          const SizedBox(height: 6),
-          Text(
-            'Списания выключены. Показана оценка расхода, фактическое списание — 0.',
-            style: AppTypography.bodyMedium(
-              context,
-            ).copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
-          ),
+  Widget build(BuildContext context) => SafeArea(
+    top: false,
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(title, style: AppTypography.h2(context)),
+          const SizedBox(height: 12),
+          child,
         ],
-      ],
+      ),
     ),
   );
 }
 
-class _QuickPromptsCard extends StatelessWidget {
-  const _QuickPromptsCard({required this.onPromptTap});
-
-  final ValueChanged<String> onPromptTap;
-
-  static const _prompts = [
-    'Покажи главные риски по проекту',
-    'Собери короткую сводку по финансам',
-    'Какие работы отстают от графика',
-    'Какие подрядчики требуют внимания',
-  ];
-
-  @override
-  Widget build(BuildContext context) {
-    return IndustrialCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'Быстрый старт',
-            style: AppTypography.bodyLarge(
-              context,
-            ).copyWith(fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children:
-                _prompts.map((prompt) {
-                  return ActionChip(
-                    label: Text(prompt),
-                    onPressed: () => onPromptTap(prompt),
-                  );
-                }).toList(),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ConversationCard extends StatelessWidget {
-  const _ConversationCard({required this.conversation, required this.onOpen});
-
+class _ConversationRow extends StatelessWidget {
+  const _ConversationRow({
+    super.key,
+    required this.conversation,
+    required this.onOpen,
+  });
   final AiConversationModel conversation;
   final VoidCallback onOpen;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-
-    return IndustrialCard(
-      onTap: onOpen,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: theme.colorScheme.primary.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Icon(
-              Icons.chat_bubble_outline_rounded,
-              color: theme.colorScheme.primary,
-            ),
+    final colors = Theme.of(context).colorScheme;
+    final last =
+        (conversation.lastMessageAt ?? conversation.updatedAt)?.toLocal();
+    final preview = conversation.lastMessagePreview?.trim().replaceAll(
+      RegExp(r'\s+'),
+      ' ',
+    );
+    final meta = [
+      if (last != null) DateFormat('dd.MM.yyyy · HH:mm').format(last),
+      'Сообщений: ${conversation.messagesCount}',
+      if (!conversation.canWrite) 'Только просмотр',
+    ];
+    return Material(
+      type: MaterialType.transparency,
+      child: InkWell(
+        onTap: onOpen,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SizedBox(height: 12),
+              Text(
+                conversation.title.isEmpty
+                    ? 'Диалог #${conversation.id}'
+                    : conversation.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: AppTypography.bodyLarge(
+                  context,
+                ).copyWith(height: 1.3, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                preview == null || preview.isEmpty
+                    ? 'Сообщений пока нет'
+                    : preview,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: AppTypography.bodyMedium(
+                  context,
+                ).copyWith(height: 1.4, fontWeight: FontWeight.w400),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                meta.join('  ·  '),
+                style: AppTypography.caption(
+                  context,
+                ).copyWith(fontSize: 13, color: colors.onSurfaceVariant),
+              ),
+              const SizedBox(height: 14),
+              Divider(height: 1, color: colors.outlineVariant),
+            ],
           ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  conversation.title.isEmpty
-                      ? 'Диалог #${conversation.id}'
-                      : conversation.title,
-                  style: AppTypography.bodyLarge(
-                    context,
-                  ).copyWith(fontWeight: FontWeight.w800),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  conversation.lastMessagePreview ?? 'Сообщений пока нет',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: AppTypography.bodyMedium(
-                    context,
-                  ).copyWith(color: theme.colorScheme.onSurfaceVariant),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  '${conversation.messagesCount} сообщений • ${_formatDate(conversation.lastMessageAt ?? conversation.updatedAt)}',
-                  style: AppTypography.caption(
-                    context,
-                  ).copyWith(color: theme.colorScheme.onSurfaceVariant),
-                ),
-              ],
-            ),
-          ),
-          const Icon(Icons.chevron_right_rounded),
-        ],
+        ),
       ),
     );
   }
-}
-
-class _EmptyHistoryCard extends StatelessWidget {
-  const _EmptyHistoryCard();
-
-  @override
-  Widget build(BuildContext context) {
-    return IndustrialCard(
-      child: AppEmptyState(
-        icon: Icons.history_toggle_off_rounded,
-        title: 'История пока пуста',
-        description:
-            'Откройте новый чат и используйте ассистента как рабочий контекст по проекту, а не как одноразовый запрос.',
-      ),
-    );
-  }
-}
-
-String _formatDate(DateTime? value) {
-  if (value == null) {
-    return 'нет даты';
-  }
-
-  final day = value.day.toString().padLeft(2, '0');
-  final month = value.month.toString().padLeft(2, '0');
-  final hour = value.hour.toString().padLeft(2, '0');
-  final minute = value.minute.toString().padLeft(2, '0');
-
-  return '$day.$month $hour:$minute';
 }
