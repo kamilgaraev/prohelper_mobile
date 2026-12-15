@@ -279,6 +279,110 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  for (final origin in ['chat', 'history']) {
+    testWidgets('labels general information separately in $origin', (
+      tester,
+    ) async {
+      const answer =
+          '  Бетон набирает прочность.\n\nСрок зависит от температуры.\n';
+      const message = {
+        'id': 42,
+        'role': 'assistant',
+        'content': answer,
+        'metadata': {
+          'contract_version': 1,
+          'response_kind': 'general_information',
+          'validation_status': 'unverified',
+          'outcome': 'ok',
+          'coverage': {'status': 'not_applicable', 'complete': false},
+          'source_refs': [],
+          'evidence': [],
+          'ui_actions': [],
+        },
+      };
+      if (origin == 'history') {
+        final repository = _AiAssistantRepository(
+          messages: [AiMessageModel.fromJson(message)],
+        );
+        await tester.pumpWidget(buildScreen(repository));
+      } else {
+        final repository = _RaceRepository(freeQuote: true);
+        await tester.pumpWidget(buildScreen(repository));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byType(TextField),
+          'Как бетон набирает прочность?',
+        );
+        await tester.tap(find.byIcon(Icons.send_rounded));
+        await tester.pump();
+        repository.answer.complete(
+          AiAssistantChatRequest(
+            requestId: repository.requestId!,
+            status: 'completed',
+            result: AiAssistantChatResult.fromJson({
+              'request_id': repository.requestId!,
+              'conversation_id': 1,
+              'message': message,
+            }),
+          ),
+        );
+      }
+      await tester.pumpAndSettle();
+      expect(find.text(answer), findsOneWidget);
+      expect(
+        find.text('Общая информация · данные МОСТ не проверялись'),
+        findsOneWidget,
+      );
+      expect(find.text('Источники'), findsNothing);
+      expect(find.text('Проверена часть доступных данных.'), findsNothing);
+    });
+  }
+
+  testWidgets(
+    'shows partial limitations once with a fallback for unknown codes',
+    (tester) async {
+      AiMessageModel message(int id, List<String> limitations) =>
+          AiMessageModel.fromJson({
+            'id': id,
+            'role': 'assistant',
+            'content': 'Найденные сведения',
+            'metadata': {
+              'contract_version': 1,
+              'coverage': {
+                'status': 'partial',
+                'complete': false,
+                'limitations': limitations,
+              },
+            },
+          });
+      final repository = _AiAssistantRepository(
+        messages: [
+          message(41, [
+            'document_search',
+            'schedule_window',
+            'knowledge_search',
+            'document_search',
+          ]),
+          message(42, ['unknown_code']),
+        ],
+      );
+      await tester.pumpWidget(buildScreen(repository));
+      await tester.pumpAndSettle();
+      expect(find.text('Проверена только часть документов'), findsOneWidget);
+      expect(
+        find.text('Проверена только часть статей базы знаний'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Задачи проверены за ограниченный период'),
+        findsOneWidget,
+      );
+      expect(find.text('Проверена часть доступных данных.'), findsOneWidget);
+      expect(find.textContaining('unknown_code'), findsNothing);
+      expect(find.textContaining('Общая информация'), findsNothing);
+    },
+  );
+
   testWidgets('shows answer and navigable record without validation metadata', (
     tester,
   ) async {
