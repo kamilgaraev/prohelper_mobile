@@ -109,6 +109,15 @@ class AiMessageModel {
   String get validationStatus =>
       _stringValue(metadata?['validation_status']) ?? 'unverified';
 
+  bool get isGeneralInformation => _isGeneralInformation(role, metadata);
+
+  static bool _isGeneralInformation(
+    String role,
+    Map<String, dynamic>? metadata,
+  ) =>
+      role == 'assistant' &&
+      metadata?['response_kind'] == 'general_information';
+
   AiAssistantPublication? get publication =>
       AiAssistantPublication.fromJson(metadata);
 
@@ -204,10 +213,12 @@ class AiMessageModel {
       ...?_nullableMap(json['metadata']),
     };
 
+    final role = (json['role'] as String? ?? '').trim();
+    final content = json['content'] as String? ?? '';
     return AiMessageModel(
       id: _intValue(json['id']),
-      role: (json['role'] as String? ?? '').trim(),
-      content: (json['content'] as String? ?? '').trim(),
+      role: role,
+      content: _isGeneralInformation(role, metadata) ? content : content.trim(),
       createdAt: _dateTimeValue(json['created_at']),
       metadata: metadata.isEmpty ? null : metadata,
       structuredPayload: AiAssistantStructuredPayload.fromMetadata(metadata),
@@ -903,6 +914,7 @@ class AiAssistantPublication {
     required this.version,
     this.outcome,
     this.coverageStatus,
+    this.coverageLimitations = const {},
     this.evidence = const [],
     this.uiActions = const [],
     this.chargedMinor,
@@ -912,6 +924,7 @@ class AiAssistantPublication {
   final int version;
   final String? outcome;
   final String? coverageStatus;
+  final Set<String> coverageLimitations;
   final List<AiAssistantEvidenceModel> evidence;
   final List<AiAssistantUiAction> uiActions;
   final int? chargedMinor;
@@ -921,10 +934,13 @@ class AiAssistantPublication {
     final version = _nullableInt(json?['contract_version']);
     if (json == null || version == null || version < 1) return null;
     final task = _nullableMap(json['export_task']);
+    final coverage = _nullableMap(json['coverage']);
     return AiAssistantPublication(
       version: version,
       outcome: _stringValue(json['outcome']),
-      coverageStatus: _stringValue(_nullableMap(json['coverage'])?['status']),
+      coverageStatus: _stringValue(coverage?['status']),
+      coverageLimitations:
+          _asList(coverage?['limitations']).whereType<String>().toSet(),
       evidence: _asList(json['evidence'])
           .map(AiAssistantEvidenceModel.fromJson)
           .whereType<AiAssistantEvidenceModel>()

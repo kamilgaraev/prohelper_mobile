@@ -2047,6 +2047,17 @@ class _AiAssistantChatScreenState extends ConsumerState<AiAssistantChatScreen> {
                       .toList(growable: false),
                 ),
               ),
+            if (message.isGeneralInformation)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  'Общая информация · данные МОСТ не проверялись',
+                  style: AppTypography.bodyMedium(context).copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
             if (answer.isNotEmpty)
               SelectionArea(
                 child: Text(
@@ -2407,6 +2418,12 @@ Color _readableForeground(Color background, Color preferred) {
 }
 
 class _PublishedAssistantDetails extends StatelessWidget {
+  static const _limitationLabels = {
+    'document_search': 'Проверена только часть документов',
+    'knowledge_search': 'Проверена только часть статей базы знаний',
+    'schedule_window': 'Задачи проверены за ограниченный период',
+  };
+
   const _PublishedAssistantDetails({
     required this.publication,
     required this.showSources,
@@ -2435,8 +2452,14 @@ class _PublishedAssistantDetails extends StatelessWidget {
             : const <String>{};
     final unavailable =
         publication.uiActions.map((action) => action.label).toSet();
+    final partial = publication.coverageStatus == 'partial';
+    final limitations = [
+      if (partial)
+        for (final entry in _limitationLabels.entries)
+          if (publication.coverageLimitations.contains(entry.key)) entry.value,
+    ];
     if (detail == null &&
-        publication.coverageStatus != 'partial' &&
+        !partial &&
         evidenceTitles.isEmpty &&
         knowledgeSources.isEmpty &&
         unavailable.isEmpty) {
@@ -2452,7 +2475,7 @@ class _PublishedAssistantDetails extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (detail != null) Text(detail, style: style),
-          if (publication.coverageStatus == 'partial')
+          if (partial)
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -2463,9 +2486,18 @@ class _PublishedAssistantDetails extends StatelessWidget {
                 ),
                 const SizedBox(width: 7),
                 Expanded(
-                  child: Text(
-                    'Проверена часть доступных данных.',
-                    style: style.copyWith(color: colors.onSurface),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (final label
+                          in limitations.isEmpty
+                              ? const ['Проверена часть доступных данных.']
+                              : limitations)
+                        Text(
+                          label,
+                          style: style.copyWith(color: colors.onSurface),
+                        ),
+                    ],
                   ),
                 ),
               ],
