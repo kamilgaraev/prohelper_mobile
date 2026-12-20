@@ -1,10 +1,8 @@
 import 'dart:convert';
-import 'dart:io';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:prohelpers_mobile/features/ai_assistant/data/ai_assistant_document_models.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/ai_assistant_models.dart';
 import 'package:prohelpers_mobile/features/ai_assistant/data/ai_assistant_repository.dart';
 
 void main() {
@@ -100,97 +98,6 @@ void main() {
       expect(unavailable.documentCoverage['total'], 0);
       expect(unavailable.coverageComplete, isFalse);
       expect(legacy.statusAvailable, isTrue);
-    },
-  );
-  test(
-    'downloads reports with authorization and cleans temporary file',
-    () async {
-      final root = await Directory.systemTemp.createTemp(
-        'most-assistant-test-',
-      );
-      addTearDown(() async {
-        if (await root.exists()) await root.delete(recursive: true);
-      });
-      final dio = Dio(
-        BaseOptions(
-          baseUrl: 'https://api.example.test/api/v1/mobile',
-          headers: {'Authorization': 'Bearer test-secret'},
-        ),
-      );
-      dio.httpClientAdapter = _Adapter((request) {
-        expect(request.headers['Authorization'], 'Bearer test-secret');
-        expect(request.uri.toString(), isNot(contains('test-secret')));
-        expect(request.followRedirects, false);
-        return ResponseBody.fromBytes(
-          [37, 80, 68, 70],
-          200,
-          headers: {
-            Headers.contentTypeHeader: ['application/pdf'],
-          },
-        );
-      });
-      final report = await AiAssistantRepository(dio).downloadReport(
-        const AiAssistantArtifact(
-          filename: 'report.pdf',
-          downloadUrl: 'https://api.example.test/api/reports/12/download',
-        ),
-        temporaryDirectory: root,
-      );
-      expect(await File(report.path).readAsBytes(), [37, 80, 68, 70]);
-      await report.dispose();
-      expect(await Directory(report.directory.path).exists(), false);
-    },
-  );
-  test(
-    'does not send authorization to external report hosts or redirects',
-    () async {
-      final root = await Directory.systemTemp.createTemp(
-        'most-assistant-test-',
-      );
-      addTearDown(() async {
-        if (await root.exists()) await root.delete(recursive: true);
-      });
-      var calls = 0;
-      final dio = Dio(
-        BaseOptions(
-          baseUrl: 'https://api.example.test/api/v1/mobile',
-          headers: {'Authorization': 'Bearer test-secret'},
-        ),
-      );
-      dio.httpClientAdapter = _Adapter((request) {
-        calls++;
-        return ResponseBody.fromString(
-          '',
-          302,
-          headers: {
-            'location': ['https://evil.example.test/report.pdf'],
-          },
-        );
-      });
-      final repository = AiAssistantRepository(dio);
-      await expectLater(
-        repository.downloadReport(
-          const AiAssistantArtifact(
-            filename: 'report.pdf',
-            downloadUrl: 'https://evil.example.test/report.pdf',
-          ),
-          temporaryDirectory: root,
-        ),
-        throwsException,
-      );
-      expect(calls, 0);
-      await expectLater(
-        repository.downloadReport(
-          const AiAssistantArtifact(
-            filename: 'report.pdf',
-            downloadUrl: 'https://api.example.test/report.pdf',
-          ),
-          temporaryDirectory: root,
-        ),
-        throwsException,
-      );
-      expect(calls, 1);
-      expect(await root.list().toList(), isEmpty);
     },
   );
 }

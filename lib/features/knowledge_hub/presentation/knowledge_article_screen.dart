@@ -4,7 +4,6 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import 'package:prohelpers_mobile/core/design/pro_design_tokens.dart';
 import 'package:prohelpers_mobile/core/design/pro_status.dart';
-import 'package:prohelpers_mobile/core/error/user_message.dart';
 import 'package:prohelpers_mobile/core/theme/app_typography.dart';
 import 'package:prohelpers_mobile/core/widgets/app_error_state.dart';
 import 'package:prohelpers_mobile/core/widgets/app_loading_state.dart';
@@ -15,26 +14,13 @@ import 'package:prohelpers_mobile/features/knowledge_hub/data/knowledge_hub_repo
 import 'package:prohelpers_mobile/features/knowledge_hub/domain/knowledge_hub_provider.dart';
 
 class KnowledgeArticleScreen extends ConsumerWidget {
-  const KnowledgeArticleScreen({super.key, required this.slug, this.title})
-    : assistantScope = null;
-
-  const KnowledgeArticleScreen.fromAssistant({
-    super.key,
-    required this.slug,
-    required AssistantKnowledgeArticleScope scope,
-  }) : assistantScope = scope,
-       title = null;
+  const KnowledgeArticleScreen({super.key, required this.slug, this.title});
 
   final String slug;
   final String? title;
-  final AssistantKnowledgeArticleScope? assistantScope;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final scope = assistantScope;
-    if (scope != null) {
-      return _AssistantKnowledgeArticleView(slug: slug, scope: scope);
-    }
     final state = ref.watch(knowledgeArticleDetailProvider(slug));
     final notifier = ref.read(knowledgeArticleDetailProvider(slug).notifier);
     final article = state.article;
@@ -104,91 +90,6 @@ class KnowledgeArticleScreen extends ConsumerWidget {
                     ),
                   );
                 },
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _AssistantKnowledgeArticleView extends ConsumerStatefulWidget {
-  const _AssistantKnowledgeArticleView({
-    required this.slug,
-    required this.scope,
-  });
-
-  final String slug;
-  final AssistantKnowledgeArticleScope scope;
-
-  @override
-  ConsumerState<_AssistantKnowledgeArticleView> createState() =>
-      _AssistantKnowledgeArticleViewState();
-}
-
-class _AssistantKnowledgeArticleViewState
-    extends ConsumerState<_AssistantKnowledgeArticleView> {
-  bool _scopeChanged = false;
-
-  @override
-  void initState() {
-    super.initState();
-    ref.listenManual(assistantKnowledgeArticleScopeProvider, (_, scope) {
-      if (!_scopeChanged && scope != widget.scope) {
-        setState(() => _scopeChanged = true);
-      }
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (_scopeChanged ||
-        ref.watch(assistantKnowledgeArticleScopeProvider) != widget.scope) {
-      return Scaffold(
-        appBar: AppBar(title: const Text('Статья')),
-        body: const AppErrorState(title: 'Статья недоступна.'),
-      );
-    }
-
-    final provider = assistantKnowledgeArticleProvider((
-      slug: widget.slug,
-      scope: widget.scope,
-    ));
-    final result = ref.watch(provider);
-    final article = result.isLoading || result.hasError ? null : result.value;
-    final error = result.error;
-    return Scaffold(
-      appBar: AppBar(
-        centerTitle: false,
-        title: Text(article?.title ?? 'Статья'),
-      ),
-      body: RefreshIndicator(
-        onRefresh: () async {
-          final loading = ref.refresh(provider.future);
-          try {
-            await loading;
-          } catch (_) {}
-        },
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
-          children: [
-            if (article != null)
-              _ArticleBody(article: article)
-            else if (result.isLoading)
-              const Padding(
-                padding: EdgeInsets.only(top: 120),
-                child: AppLoadingState(message: 'Открываем статью'),
-              )
-            else
-              Padding(
-                padding: const EdgeInsets.only(top: 80),
-                child: AppErrorState(
-                  title: 'Не удалось открыть статью',
-                  description:
-                      error == null ? null : UserMessage.fromError(error),
-                  onRetry: () => ref.invalidate(provider),
-                ),
               ),
           ],
         ),

@@ -2,146 +2,69 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/ai_assistant_models.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/ai_assistant_repository.dart';
+import 'package:prohelpers_mobile/features/ai_assistant/data/most_chat_models.dart';
+import 'package:prohelpers_mobile/features/ai_assistant/data/most_chat_repository.dart';
+import 'package:prohelpers_mobile/features/ai_assistant/domain/most_chat_provider.dart';
+import 'package:prohelpers_mobile/features/ai_assistant/presentation/ai_assistant_chat_screen.dart';
 import 'package:prohelpers_mobile/features/ai_assistant/presentation/ai_assistant_home_screen.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/presentation/ai_assistant_credits_screen.dart';
+
+const scope = (user: 1, organization: 2, session: 'session', version: 1);
+const conversation = '01930000-0000-7000-8000-000000000001';
+
+class _Repository extends MostChatRepository {
+  _Repository() : super(Dio());
+  int creates = 0;
+  final item = MostConversation(conversation, DateTime.utc(2026, 12, 20));
+  @override
+  Future<List<MostConversation>> conversations(CancelToken cancel) async => [
+    item,
+  ];
+  @override
+  Future<MostConversation> create(CancelToken cancel) async {
+    creates++;
+    return item;
+  }
+
+  @override
+  Future<List<MostTurn>> turns(String conversation, CancelToken cancel) async =>
+      [];
+  @override
+  Future<List<MostMessage>> messages(
+    String conversation,
+    CancelToken cancel,
+  ) async => [];
+}
+
+class _Store extends MostPendingStore {
+  @override
+  Future<MostPendingInput?> read(String owner, String conversation) async =>
+      null;
+}
 
 void main() {
-  testWidgets('shows shadow billing as estimate and does not offer purchase', (
-    tester,
-  ) async {
+  testWidgets('opens new conversation using the server UUID', (tester) async {
+    final repository = _Repository();
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          aiAssistantRepositoryProvider.overrideWithValue(
-            _ShadowCreditsRepository(),
-          ),
+          mostChatScopeProvider.overrideWithValue(scope),
+          mostChatRepositoryProvider.overrideWithValue(repository),
+          mostPendingStoreProvider.overrideWithValue(_Store()),
         ],
-        child: const MaterialApp(home: AiAssistantCreditsScreen()),
+        child: const MaterialApp(home: AiAssistantHomeScreen()),
       ),
     );
     await tester.pumpAndSettle();
-
+    expect(find.byKey(const ValueKey(conversation)), findsOneWidget);
+    await tester.tap(find.text('Новый чат'));
+    await tester.pumpAndSettle();
+    expect(repository.creates, 1);
     expect(
-      find.text(
-        'Списания выключены. Показана оценка расхода, фактическое списание — 0.',
-      ),
-      findsOneWidget,
+      tester
+          .widget<AiAssistantChatScreen>(find.byType(AiAssistantChatScreen))
+          .conversationId,
+      conversation,
     );
-    expect(find.byType(OutlinedButton), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
-
-  testWidgets('shows new chat and the latest conversation before statistics', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(720, 1280);
-    tester.view.devicePixelRatio = 2;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          aiAssistantRepositoryProvider.overrideWithValue(_Repository()),
-        ],
-        child: MaterialApp(
-          builder:
-              (context, child) => MediaQuery(
-                data: MediaQuery.of(
-                  context,
-                ).copyWith(textScaler: const TextScaler.linear(1.3)),
-                child: child!,
-              ),
-          home: const AiAssistantHomeScreen(),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    final button = find.widgetWithText(FilledButton, 'Новый чат');
-    final title = find.text('Сроки по корпусу 2');
-    expect(button.hitTestable(), findsOneWidget);
-    expect(title.hitTestable(), findsOneWidget);
-    expect(
-      tester.getTopLeft(title).dy,
-      greaterThanOrEqualTo(tester.getBottomLeft(button).dy),
-    );
-    expect(find.text('Статистика помощника'), findsNothing);
-    await tester.tap(find.byTooltip('Найти диалог'));
-    await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), 'Поставка');
-    await tester.pumpAndSettle();
-    expect(title, findsNothing);
-    expect(find.text('Остатки материалов'), findsOneWidget);
-    await tester.tap(find.byTooltip('Закрыть поиск'));
-    await tester.pumpAndSettle();
-    expect(title, findsOneWidget);
-    expect(tester.takeException(), isNull);
-    await tester.tap(find.byTooltip('Меню помощника'));
-    await tester.pumpAndSettle();
-    for (final item in ['Документы', 'Память', 'Баланс', 'Статистика']) {
-      expect(find.text(item), findsOneWidget);
-    }
-    await tester.tap(find.text('Статистика'));
-    await tester.pumpAndSettle();
-    expect(find.text('Статистика помощника'), findsOneWidget);
-    expect(find.text('Запросов: 0'), findsOneWidget);
-  });
-}
-
-class _Repository extends AiAssistantRepository {
-  _Repository() : super(Dio());
-
-  @override
-  Future<AiAssistantHomeModel> fetchHome() async => const AiAssistantHomeModel(
-    usage: AiUsageModel(
-      monthlyLimit: null,
-      used: 0,
-      remaining: null,
-      percentageUsed: null,
-    ),
-    conversations: [
-      AiConversationModel(
-        id: 1,
-        title: 'Сроки по корпусу 2',
-        createdAt: null,
-        updatedAt: null,
-        lastMessagePreview: 'Монтаж каркаса отстаёт на четыре дня.',
-      ),
-      AiConversationModel(
-        id: 2,
-        title: 'Остатки материалов',
-        createdAt: null,
-        updatedAt: null,
-        lastMessagePreview: 'Следующая поставка запланирована на завтра.',
-      ),
-    ],
-  );
-}
-
-class _ShadowCreditsRepository extends AiAssistantRepository {
-  _ShadowCreditsRepository() : super(Dio());
-
-  @override
-  Future<AiCreditsBalanceModel> fetchCreditsBalance() async =>
-      const AiCreditsBalanceModel(
-        organizationName: 'Организация',
-        unit: 'ед. МОСТ',
-        base: '5000.00',
-        purchased: '0.00',
-        reserved: '0.00',
-        available: '5000.00',
-        chargingEnabled: false,
-        billingMode: 'shadow',
-        canPurchase: false,
-        packPurchaseEnabled: false,
-        packs: [
-          AiCreditPack(
-            id: 'ai-credits-1000',
-            unitsMinor: 100000,
-            amountMinor: 50000,
-          ),
-        ],
-      );
 }

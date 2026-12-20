@@ -63,9 +63,12 @@ class AuthRepository {
 
       final data = MobileApiResponse.dataMap(response.data);
       final token = _requiredString(data, 'token');
+      final user = await getMe(token: token);
+      if (user.currentOrganizationId != organizationId) {
+        throw const ApiException('Не удалось переключить организацию.');
+      }
       await _storage.mutateAuth(() => _storage.saveToken(token));
-
-      return await getMe();
+      return user;
     } on DioException catch (error) {
       throw ApiException.fromDio(
         error,
