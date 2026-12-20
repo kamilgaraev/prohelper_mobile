@@ -143,6 +143,11 @@ authProvider = StateNotifierProvider<AuthNotifier, AuthState>((ref) {
     },
     beforeLogout:
         () => ref.read(mobilePushServiceProvider).setAuthenticated(false),
+    onOrganizationSwitching: (switching) {
+      ref
+          .read(authOrganizationSwitchCountProvider.notifier)
+          .update((count) => switching ? count + 1 : count - 1);
+    },
     onSessionInvalidated: () {
       ref.read(authSessionVersionProvider.notifier).state++;
     },
@@ -164,6 +169,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
     bool autoCheckAuth = true,
     Future<void> Function()? beforeLogout,
     Future<void> Function()? beforeContextChange,
+    void Function(bool)? onOrganizationSwitching,
     Future<void> Function(AuthSessionIdentity identity)? discardLockedSession,
     void Function()? onSessionInvalidated,
     Future<bool> Function()? isDefinitelyOffline,
@@ -171,6 +177,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
        _quickUnlock = quickUnlock ?? QuickUnlockService(_storage),
        _biometric = biometricUnlock ?? const UnavailableBiometricUnlock(),
        _beforeContextChange = beforeContextChange,
+       _onOrganizationSwitching = onOrganizationSwitching,
        _onSessionInvalidated = onSessionInvalidated,
        _beforeLogout = beforeLogout,
        _isDefinitelyOffline = isDefinitelyOffline ?? _hasNoActiveNetwork,
@@ -186,6 +193,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
   final void Function()? _onSessionInvalidated;
   final Future<void> Function()? _beforeLogout;
   final Future<void> Function()? _beforeContextChange;
+  final void Function(bool)? _onOrganizationSwitching;
   final Future<void> Function(AuthSessionIdentity identity)?
   _discardLockedSession;
   final Future<bool> Function() _isDefinitelyOffline;
@@ -319,6 +327,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
       return;
     }
     final operation = ++_operation;
+    _onOrganizationSwitching?.call(true);
     try {
       final updatedUser = await _repository.switchOrganization(organizationId);
       if (!_isCurrent(operation)) return;
@@ -334,6 +343,8 @@ class AuthNotifier extends StateNotifier<AuthState> {
         state = auth;
       }
       rethrow;
+    } finally {
+      if (mounted) _onOrganizationSwitching?.call(false);
     }
   }
 

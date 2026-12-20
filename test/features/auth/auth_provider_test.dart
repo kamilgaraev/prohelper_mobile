@@ -2,6 +2,9 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:prohelpers_mobile/features/auth/domain/auth_session_provider.dart';
+import 'package:prohelpers_mobile/features/knowledge_hub/domain/knowledge_hub_provider.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
 import 'package:prohelpers_mobile/core/storage/secure_storage_service.dart';
 import 'package:prohelpers_mobile/features/auth/data/auth_repository.dart';
@@ -47,6 +50,22 @@ class _FakeAuthRepository extends AuthRepository {
       ..roles = <String>[]
       ..organizationsJson = '[]'
       ..permissionsJson = '{}';
+  }
+}
+
+class _SwitchingRepository extends _FakeAuthRepository {
+  final started = Completer<void>();
+  final finish = Completer<void>();
+
+  @override
+  Future<User> getMe({String? token}) async =>
+      (await super.getMe(token: token))..currentOrganizationId = 2;
+
+  @override
+  Future<User> switchOrganization(int organizationId) async {
+    started.complete();
+    await finish.future;
+    return (await super.getMe())..currentOrganizationId = organizationId;
   }
 }
 
@@ -220,6 +239,42 @@ class _BlockingClearStorage extends _MemoryStorage {
 }
 
 void main() {
+  test(
+    'knowledge scope is absent throughout organization token transition',
+    () async {
+      final repository = _SwitchingRepository();
+      final storage = _MemoryStorage();
+      final container = ProviderContainer(
+        overrides: [
+          authProvider.overrideWith(
+            (ref) => AuthNotifier(
+              repository,
+              storage,
+              autoCheckAuth: false,
+              isDefinitelyOffline: () async => false,
+              onOrganizationSwitching: (switching) {
+                ref
+                    .read(authOrganizationSwitchCountProvider.notifier)
+                    .update((count) => switching ? count + 1 : count - 1);
+              },
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final auth = container.read(authProvider.notifier);
+      await auth.checkAuth();
+      expect(container.read(knowledgeAccessScopeProvider)?.organizationId, 2);
+      final operation = auth.switchOrganization(3);
+      await repository.started.future;
+      expect(container.read(authProvider).user?.currentOrganizationId, 2);
+      expect(container.read(knowledgeAccessScopeProvider), isNull);
+      repository.finish.complete();
+      await operation;
+      expect(container.read(knowledgeAccessScopeProvider)?.organizationId, 3);
+    },
+  );
+
   test('refreshed startup session restores after an offline restart', () async {
     final storage = _MemoryStorage();
     final notifier = AuthNotifier(

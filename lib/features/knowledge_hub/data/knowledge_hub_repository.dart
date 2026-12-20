@@ -74,6 +74,7 @@ class KnowledgeHubRepository {
     String? moduleSlug,
     String? contextKey,
     String? permissionKey,
+    CancelToken? cancelToken,
   }) async {
     final normalizedQuery = query?.trim();
     final hasQuery = normalizedQuery != null && normalizedQuery.length >= 2;
@@ -81,6 +82,7 @@ class KnowledgeHubRepository {
     try {
       final response = await _dio.get(
         hasQuery ? '/knowledge-hub/search' : '/knowledge-hub/articles',
+        cancelToken: cancelToken,
         queryParameters: _queryParameters({
           'page': page,
           'per_page': perPage,
@@ -91,11 +93,25 @@ class KnowledgeHubRepository {
         }),
       );
       final payload = MobileApiResponse.list(response.data);
-
+      final rows = MobileApiResponse.payload(response.data);
+      if (!payload.success ||
+          rows is! List ||
+          rows.length != payload.data.length) {
+        throw const ApiException('Не удалось загрузить базу знаний.');
+      }
+      final articles = payload.data
+          .map(KnowledgeArticleModel.fromJson)
+          .toList(growable: false);
+      if (articles.any(
+        (article) =>
+            article.id <= 0 ||
+            canonicalKnowledgeArticleSlugSegment(article.slug) == null ||
+            article.title.trim().isEmpty,
+      )) {
+        throw const ApiException('Не удалось загрузить базу знаний.');
+      }
       return KnowledgeArticlePage(
-        items: payload.data
-            .map(KnowledgeArticleModel.fromJson)
-            .toList(growable: false),
+        items: articles,
         currentPage: _intValue(payload.meta['current_page'], fallback: page),
         lastPage: _intValue(payload.meta['last_page'], fallback: page),
         perPage: _intValue(payload.meta['per_page'], fallback: perPage),
@@ -161,13 +177,27 @@ class KnowledgeHubRepository {
     }
   }
 
-  Future<KnowledgeArticleModel> fetchArticle(String slug) async {
+  Future<KnowledgeArticleModel> fetchArticle(
+    String slug, {
+    CancelToken? cancelToken,
+  }) async {
+    final segment = canonicalKnowledgeArticleSlugSegment(slug);
+    if (segment == null) throw const ApiException('Статья недоступна.');
     try {
-      final response = await _dio.get('/knowledge-hub/articles/$slug');
-
-      return KnowledgeArticleModel.fromJson(
-        MobileApiResponse.dataMap(response.data),
+      final response = await _dio.get(
+        '/knowledge-hub/articles/$segment',
+        cancelToken: cancelToken,
       );
+
+      final payload = MobileApiResponse.map(response.data);
+      final article = KnowledgeArticleModel.fromJson(payload.data);
+      if (!payload.success ||
+          article.id <= 0 ||
+          article.slug != slug ||
+          article.title.trim().isEmpty) {
+        throw const ApiException('Статья недоступна.');
+      }
+      return article;
     } on DioException catch (error) {
       throw ApiException.fromDio(
         error,
@@ -221,10 +251,12 @@ class KnowledgeHubRepository {
     String? contextKey,
     String? permissionKey,
     String? comment,
+    CancelToken? cancelToken,
   }) async {
     try {
       await _dio.post(
         '/knowledge-hub/feedback',
+        cancelToken: cancelToken,
         data: _queryParameters({
           'article_id': articleId,
           'reaction': reaction.value,

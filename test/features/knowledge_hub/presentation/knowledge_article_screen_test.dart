@@ -1,4 +1,4 @@
-﻿import 'package:dio/dio.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -7,6 +7,7 @@ import 'package:prohelpers_mobile/core/widgets/pro_surface.dart';
 import 'package:prohelpers_mobile/features/knowledge_hub/data/knowledge_article_model.dart';
 import 'package:prohelpers_mobile/features/knowledge_hub/data/knowledge_hub_repository.dart';
 import 'package:prohelpers_mobile/features/knowledge_hub/presentation/knowledge_article_screen.dart';
+import 'package:prohelpers_mobile/features/knowledge_hub/domain/knowledge_hub_provider.dart';
 
 class _FakeKnowledgeHubRepository extends KnowledgeHubRepository {
   _FakeKnowledgeHubRepository() : super(Dio());
@@ -52,7 +53,10 @@ class _FakeKnowledgeHubRepository extends KnowledgeHubRepository {
   );
 
   @override
-  Future<KnowledgeArticleModel> fetchArticle(String slug) async => article;
+  Future<KnowledgeArticleModel> fetchArticle(
+    String slug, {
+    CancelToken? cancelToken,
+  }) async => article;
 }
 
 void main() {
@@ -66,6 +70,12 @@ void main() {
   Widget buildScreen() {
     return ProviderScope(
       overrides: [
+        knowledgeAccessScopeProvider.overrideWithValue((
+          userId: 1,
+          organizationId: 2,
+          sessionId: 'fixture',
+          sessionVersion: 0,
+        )),
         knowledgeHubRepositoryProvider.overrideWithValue(
           _FakeKnowledgeHubRepository(),
         ),

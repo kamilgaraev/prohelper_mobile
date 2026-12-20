@@ -13,10 +13,13 @@ import 'package:prohelpers_mobile/features/design_management/offline/bim_offline
 import 'package:prohelpers_mobile/features/design_management/offline/bim_offline_service.dart';
 import 'package:prohelpers_mobile/features/modules/data/mobile_module_model.dart';
 import 'package:prohelpers_mobile/features/modules/data/modules_repository.dart';
+import 'package:prohelpers_mobile/features/knowledge_hub/data/knowledge_hub_repository.dart';
 import 'package:prohelpers_mobile/features/projects/data/project_model.dart';
 import 'package:prohelpers_mobile/features/projects/data/projects_repository.dart';
 import 'package:prohelpers_mobile/features/projects/domain/projects_provider.dart';
 import 'package:prohelpers_mobile/features/navigation/presentation/mobile_more_screen.dart';
+
+import '../../helpers/mobile_integration_test_helpers.dart';
 
 class _TestSecureStorageService extends SecureStorageService {
   @override
@@ -119,6 +122,7 @@ void main() {
   Widget buildScreen({
     String? avatarUrl,
     List<MobileModuleModel> modules = const [],
+    KnowledgeHubRepository? knowledgeRepository,
   }) {
     final user =
         User()
@@ -150,6 +154,8 @@ void main() {
         ),
         projectsProvider.overrideWith((ref) => projectsNotifier),
         modulesProvider.overrideWith((ref) => _TestModulesNotifier(modules)),
+        if (knowledgeRepository != null)
+          knowledgeHubRepositoryProvider.overrideWithValue(knowledgeRepository),
       ],
       child: MaterialApp(
         theme: MostTheme.lightTheme,
@@ -272,6 +278,33 @@ void main() {
     );
     expect(find.text('Тема'), findsOneWidget);
     expect(find.text('Операции'), findsOneWidget);
+  });
+
+  testWidgets('обычная База знаний открывается из вкладки Я без генерации', (
+    tester,
+  ) async {
+    usePhoneViewport(tester);
+    final queue =
+        TestDioResponseQueue()..respond('GET', '/knowledge-hub/articles', {
+          'success': true,
+          'data': [
+            {'id': 1, 'slug': 'fixture', 'title': 'Инструкция МОСТ'},
+          ],
+        });
+    await tester.pumpWidget(
+      buildScreen(
+        knowledgeRepository: KnowledgeHubRepository(queue.buildDio()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('База знаний'));
+    await tester.tap(find.text('База знаний'));
+    await tester.pumpAndSettle();
+    expect(find.text('Инструкция МОСТ'), findsOneWidget);
+    expect(find.text('Поиск статей'), findsOneWidget);
+    expect(queue.requests, hasLength(1));
+    expect(queue.requests.single.method, 'GET');
+    expect(queue.requests.single.path, '/knowledge-hub/articles');
   });
 
   testWidgets('подтверждает выход перед завершением сессии', (tester) async {

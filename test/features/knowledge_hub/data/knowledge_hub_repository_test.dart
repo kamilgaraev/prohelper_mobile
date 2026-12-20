@@ -1,9 +1,10 @@
-﻿import 'dart:async';
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:prohelpers_mobile/core/network/api_exception.dart';
 import 'package:prohelpers_mobile/features/knowledge_hub/data/knowledge_hub_repository.dart';
 
 void main() {
@@ -31,12 +32,7 @@ void main() {
               'context_keys': ['site_requests.index'],
             },
           ],
-          meta: {
-            'current_page': 1,
-            'last_page': 2,
-            'per_page': 1,
-            'total': 2,
-          },
+          meta: {'current_page': 1, 'last_page': 2, 'per_page': 1, 'total': 2},
         );
       }),
     );
@@ -92,7 +88,10 @@ void main() {
     final article = await repository.fetchArticle('site-request-flow');
 
     expect(requests.first.path, '/knowledge-hub/context');
-    expect(requests.first.queryParameters['context_key'], 'site_requests.index');
+    expect(
+      requests.first.queryParameters['context_key'],
+      'site_requests.index',
+    );
     expect(help.primary?.slug, 'site-request-flow');
     expect(help.suggested.single.slug, 'request-statuses');
     expect(requests.last.path, '/knowledge-hub/articles/site-request-flow');
@@ -100,6 +99,45 @@ void main() {
     expect(article.children.single.slug, 'request-statuses');
     expect(article.related.single.slug, 'warehouse-acceptance');
   });
+
+  test(
+    'rejects invalid article paths and mismatched article identity',
+    () async {
+      var calls = 0;
+      final repository = KnowledgeHubRepository(
+        _dio(
+          _JsonAdapter((request) {
+            calls++;
+            expect(request.path, '/knowledge-hub/articles/request');
+            return _responseData(_articleJson(slug: 'another'));
+          }),
+        ),
+      );
+      await expectLater(
+        repository.fetchArticle('../request'),
+        throwsA(isA<ApiException>()),
+      );
+      expect(calls, 0);
+      await expectLater(
+        repository.fetchArticle('request'),
+        throwsA(isA<ApiException>()),
+      );
+      expect(calls, 1);
+    },
+  );
+
+  test(
+    'does not present malformed article data as empty search results',
+    () async {
+      final repository = KnowledgeHubRepository(
+        _dio(_JsonAdapter((request) => _responseData({'unexpected': true}))),
+      );
+      await expectLater(
+        repository.fetchArticles(query: 'request'),
+        throwsA(isA<ApiException>()),
+      );
+    },
+  );
 
   test('sends article feedback with mobile context', () async {
     late RequestOptions request;

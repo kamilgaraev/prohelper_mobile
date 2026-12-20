@@ -35,14 +35,60 @@ class KnowledgeArticleScreen extends ConsumerWidget {
     if (scope != null) {
       return _AssistantKnowledgeArticleView(slug: slug, scope: scope);
     }
-    final state = ref.watch(knowledgeArticleDetailProvider(slug));
-    final notifier = ref.read(knowledgeArticleDetailProvider(slug).notifier);
+    return _OrdinaryKnowledgeArticleView(slug: slug, title: title);
+  }
+}
+
+class _OrdinaryKnowledgeArticleView extends ConsumerStatefulWidget {
+  const _OrdinaryKnowledgeArticleView({required this.slug, this.title});
+  final String slug;
+  final String? title;
+  @override
+  ConsumerState<_OrdinaryKnowledgeArticleView> createState() =>
+      _OrdinaryKnowledgeArticleViewState();
+}
+
+class _OrdinaryKnowledgeArticleViewState
+    extends ConsumerState<_OrdinaryKnowledgeArticleView> {
+  late final KnowledgeAccessScope? _scope;
+  bool _scopeChanged = false;
+  @override
+  void initState() {
+    super.initState();
+    _scope = ref.read(knowledgeAccessScopeProvider);
+    ref.listenManual(knowledgeAccessScopeProvider, (_, next) {
+      if (!_scopeChanged && next != _scope) {
+        setState(() => _scopeChanged = true);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_scope == null ||
+        _scopeChanged ||
+        ref.watch(knowledgeAccessScopeProvider) != _scope) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Статья')),
+        body: const AppErrorState(title: 'Статья недоступна.'),
+      );
+    }
+    final provider = knowledgeArticleDetailProvider((
+      slug: widget.slug,
+      scope: _scope,
+    ));
+    final state = ref.watch(provider);
+    final notifier = ref.read(provider.notifier);
     final article = state.article;
 
     return Scaffold(
       appBar: AppBar(
         centerTitle: false,
-        title: Text(article?.title ?? title ?? 'Статья'),
+        title: Text(
+          article?.title ??
+              (state.error == null ? widget.title : null) ??
+              'Статья',
+        ),
       ),
       body: RefreshIndicator(
         onRefresh: notifier.load,
@@ -70,7 +116,7 @@ class KnowledgeArticleScreen extends ConsumerWidget {
                 onFeedback: (reaction) async {
                   try {
                     await notifier.submitFeedback(reaction);
-                    if (!context.mounted) {
+                    if (!context.mounted || _scopeChanged) {
                       return;
                     }
 
@@ -80,7 +126,7 @@ class KnowledgeArticleScreen extends ConsumerWidget {
                       ),
                     );
                   } catch (_) {
-                    if (!context.mounted) {
+                    if (!context.mounted || _scopeChanged) {
                       return;
                     }
 
