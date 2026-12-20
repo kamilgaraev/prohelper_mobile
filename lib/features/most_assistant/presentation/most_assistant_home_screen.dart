@@ -54,7 +54,9 @@ class MostAssistantHomeScreen extends ConsumerWidget {
       return Scaffold(
         appBar: AppBar(title: const Text('Помощник МОСТ')),
         body: const Center(
-          child: Text('Войдите в систему и выберите организацию.'),
+          child: Text(
+            'Помощник недоступен. Проверьте доступ и выбранную организацию.',
+          ),
         ),
       );
     }

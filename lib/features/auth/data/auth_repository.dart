@@ -54,7 +54,10 @@ class AuthRepository {
     }
   }
 
-  Future<User> switchOrganization(int organizationId) async {
+  Future<User> switchOrganization(
+    int organizationId, {
+    bool Function()? canCommit,
+  }) async {
     try {
       final response = await _dio.post(
         '/auth/switch-organization',
@@ -63,11 +66,14 @@ class AuthRepository {
 
       final data = MobileApiResponse.dataMap(response.data);
       final token = _requiredString(data, 'token');
-      final user = await getMe(token: token);
+      final user = await _fetchProfile(token: token, fixedToken: true);
       if (user.currentOrganizationId != organizationId) {
         throw const ApiException('Не удалось переключить организацию.');
       }
-      await _storage.mutateAuth(() => _storage.saveToken(token));
+      await _storage.mutateAuth(() async {
+        if (canCommit?.call() == false) return;
+        await _storage.saveToken(token);
+      });
       return user;
     } on DioException catch (error) {
       throw ApiException.fromDio(
@@ -79,14 +85,19 @@ class AuthRepository {
     }
   }
 
-  Future<User> getMe({String? token}) async {
+  Future<User> getMe({String? token}) => _fetchProfile(token: token);
+
+  Future<User> _fetchProfile({String? token, bool fixedToken = false}) async {
     try {
       final response = await _dio.get(
         '/auth/me',
         options:
             token == null || token.isEmpty
                 ? null
-                : Options(headers: {'Authorization': 'Bearer $token'}),
+                : Options(
+                  headers: {'Authorization': 'Bearer $token'},
+                  extra: fixedToken ? const {'skip_auth': true} : null,
+                ),
       );
       return _mapJsonToUser(MobileApiResponse.dataMap(response.data));
     } on DioException catch (error) {

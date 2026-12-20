@@ -293,10 +293,17 @@ void main() {
             '/most-assistant/conversations',
             {'success': true, 'data': []},
           );
-      final widgets =
-          MostTestData.dashboardWidgets()
-              .where((widget) => widget.route == 'ai_assistant')
-              .toList();
+      final widgets = [
+        DashboardWidgetModel.fromJson({
+          'slug': 'ai_assistant',
+          'title': 'Ассистент',
+          'status': 'active',
+          'primary_metric': {'label': 'Диалогов', 'value': 7},
+          'secondary_metric': {'label': 'За 7 дней', 'value': 2},
+          'route': 'ai_assistant',
+          'updated_at': '2026-12-20T22:00:00Z',
+        }),
+      ];
       await pumpMostWidget(
         tester,
         const DashboardScreen(),
@@ -304,10 +311,15 @@ void main() {
           selectedProject: MostTestData.project(),
           dashboardWidgets: widgets,
           dio: responses.buildDio(),
+          grantedPermissions: {'ai_assistant.chat'},
         ),
       );
-      final card = find.text('Module ai_assistant');
+      final card = find.text('Ассистент');
       expect(card, findsOneWidget);
+      expect(find.text('Диалогов'), findsOneWidget);
+      expect(find.text('За 7 дней'), findsOneWidget);
+      expect(find.text('7'), findsOneWidget);
+      expect(find.text('2'), findsOneWidget);
       await tester.ensureVisible(card);
       await tester.tap(card);
       await tester.pumpAndSettle();

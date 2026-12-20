@@ -8,14 +8,39 @@ import '../domain/knowledge_hub_provider.dart';
 import 'knowledge_article_screen.dart';
 
 class KnowledgeHubScreen extends ConsumerStatefulWidget {
-  const KnowledgeHubScreen({super.key, this.contextKey});
+  const KnowledgeHubScreen({
+    super.key,
+    this.contextKey,
+    this.moduleSlug,
+    this.permissionKey,
+  });
   final String? contextKey;
+  final String? moduleSlug;
+  final String? permissionKey;
   @override
   ConsumerState<KnowledgeHubScreen> createState() => _KnowledgeHubScreenState();
 }
 
 class _KnowledgeHubScreenState extends ConsumerState<KnowledgeHubScreen> {
   final _query = TextEditingController();
+  @override
+  void initState() {
+    super.initState();
+    ref.listenManual(knowledgeAccessScopeProvider, (previous, next) {
+      if (previous != next) _query.clear();
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant KnowledgeHubScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.contextKey != widget.contextKey ||
+        oldWidget.moduleSlug != widget.moduleSlug ||
+        oldWidget.permissionKey != widget.permissionKey) {
+      _query.clear();
+    }
+  }
+
   @override
   void dispose() {
     _query.dispose();
@@ -24,7 +49,22 @@ class _KnowledgeHubScreenState extends ConsumerState<KnowledgeHubScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final provider = knowledgeHubProvider(widget.contextKey);
+    final scope = ref.watch(knowledgeAccessScopeProvider);
+    if (scope == null) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('База знаний')),
+        body: const Center(
+          child: Text(
+            'База знаний недоступна. Войдите в систему и выберите организацию.',
+          ),
+        ),
+      );
+    }
+    final provider = knowledgeHubProvider((
+      contextKey: widget.contextKey,
+      moduleSlug: widget.moduleSlug,
+      permissionKey: widget.permissionKey,
+    ));
     final state = ref.watch(provider);
     final notifier = ref.read(provider.notifier);
     final permissions = ref.watch(permissionServiceProvider);
@@ -80,7 +120,7 @@ class _KnowledgeHubScreenState extends ConsumerState<KnowledgeHubScreen> {
                 padding: const EdgeInsets.all(12),
                 child: Column(
                   children: [
-                    Text(state.error!),
+                    Semantics(liveRegion: true, child: Text(state.error!)),
                     TextButton(
                       onPressed: () => notifier.load(refresh: true),
                       child: const Text('Повторить'),

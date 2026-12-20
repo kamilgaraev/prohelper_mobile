@@ -166,7 +166,10 @@ class TestAuthRepository extends AuthRepository {
   }
 
   @override
-  Future<User> switchOrganization(int organizationId) async => _user;
+  Future<User> switchOrganization(
+    int organizationId, {
+    bool Function()? canCommit,
+  }) async => _user;
 
   @override
   Future<void> logout({String? installationId}) async {
@@ -337,6 +340,7 @@ List<Override> mostCoreOverrides({
   List<NotificationModel>? notifications,
   Dio? dio,
   UserContext userContext = UserContext.field,
+  Set<String> grantedPermissions = const {},
 }) {
   final resolvedStorage =
       storage ??
@@ -379,6 +383,7 @@ List<Override> mostCoreOverrides({
       (ref) => PermissionService(
         context: userContext,
         activeModules: resolvedModules,
+        grantedPermissions: grantedPermissions,
       ),
     ),
     dashboardControllerProvider.overrideWith(

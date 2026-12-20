@@ -13,22 +13,57 @@ import 'package:prohelpers_mobile/features/knowledge_hub/data/knowledge_article_
 import 'package:prohelpers_mobile/features/knowledge_hub/data/knowledge_hub_repository.dart';
 import 'package:prohelpers_mobile/features/knowledge_hub/domain/knowledge_hub_provider.dart';
 
-class KnowledgeArticleScreen extends ConsumerWidget {
+class KnowledgeArticleScreen extends ConsumerStatefulWidget {
   const KnowledgeArticleScreen({super.key, required this.slug, this.title});
-
   final String slug;
   final String? title;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(knowledgeArticleDetailProvider(slug));
-    final notifier = ref.read(knowledgeArticleDetailProvider(slug).notifier);
+  ConsumerState<KnowledgeArticleScreen> createState() =>
+      _KnowledgeArticleScreenState();
+}
+
+class _KnowledgeArticleScreenState
+    extends ConsumerState<KnowledgeArticleScreen> {
+  late final KnowledgeAccessScope? _scope;
+  bool _scopeChanged = false;
+  @override
+  void initState() {
+    super.initState();
+    _scope = ref.read(knowledgeAccessScopeProvider);
+    ref.listenManual(knowledgeAccessScopeProvider, (_, next) {
+      if (!_scopeChanged && next != _scope) {
+        setState(() => _scopeChanged = true);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_scope == null ||
+        _scopeChanged ||
+        ref.watch(knowledgeAccessScopeProvider) != _scope) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Статья')),
+        body: const AppErrorState(title: 'Статья недоступна.'),
+      );
+    }
+    final provider = knowledgeArticleDetailProvider((
+      slug: widget.slug,
+      scope: _scope,
+    ));
+    final state = ref.watch(provider);
+    final notifier = ref.read(provider.notifier);
     final article = state.article;
 
     return Scaffold(
       appBar: AppBar(
         centerTitle: false,
-        title: Text(article?.title ?? title ?? 'Статья'),
+        title: Text(
+          article?.title ??
+              (state.error == null ? widget.title : null) ??
+              'Статья',
+        ),
       ),
       body: RefreshIndicator(
         onRefresh: notifier.load,
@@ -56,7 +91,7 @@ class KnowledgeArticleScreen extends ConsumerWidget {
                 onFeedback: (reaction) async {
                   try {
                     await notifier.submitFeedback(reaction);
-                    if (!context.mounted) {
+                    if (!context.mounted || _scopeChanged) {
                       return;
                     }
 
@@ -66,7 +101,7 @@ class KnowledgeArticleScreen extends ConsumerWidget {
                       ),
                     );
                   } catch (_) {
-                    if (!context.mounted) {
+                    if (!context.mounted || _scopeChanged) {
                       return;
                     }
 
@@ -101,15 +136,15 @@ class KnowledgeArticleScreen extends ConsumerWidget {
 class _ArticleBody extends StatelessWidget {
   const _ArticleBody({
     required this.article,
-    this.state = const KnowledgeArticleDetailState(),
-    this.onFeedback,
-    this.onOpenArticle,
+    required this.state,
+    required this.onFeedback,
+    required this.onOpenArticle,
   });
 
   final KnowledgeArticleModel article;
   final KnowledgeArticleDetailState state;
-  final ValueChanged<KnowledgeFeedbackReaction>? onFeedback;
-  final ValueChanged<KnowledgeArticleModel>? onOpenArticle;
+  final ValueChanged<KnowledgeFeedbackReaction> onFeedback;
+  final ValueChanged<KnowledgeArticleModel> onOpenArticle;
 
   @override
   Widget build(BuildContext context) {
@@ -160,11 +195,9 @@ class _ArticleBody extends StatelessWidget {
             style: AppTypography.bodyLarge(context).copyWith(height: 1.45),
           ),
         ),
-        if (feedback != null) ...[
-          const SizedBox(height: 16),
-          _FeedbackBlock(state: state, onFeedback: feedback),
-        ],
-        if (openArticle != null && article.children.isNotEmpty) ...[
+        const SizedBox(height: 16),
+        _FeedbackBlock(state: state, onFeedback: feedback),
+        if (article.children.isNotEmpty) ...[
           const SizedBox(height: 20),
           _ArticleLinksSection(
             title: 'Вложенные статьи',
@@ -172,7 +205,7 @@ class _ArticleBody extends StatelessWidget {
             onOpenArticle: openArticle,
           ),
         ],
-        if (openArticle != null && article.related.isNotEmpty) ...[
+        if (article.related.isNotEmpty) ...[
           const SizedBox(height: 20),
           _ArticleLinksSection(
             title: 'Похожие материалы',

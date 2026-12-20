@@ -329,7 +329,10 @@ class AuthNotifier extends StateNotifier<AuthState> {
     final operation = ++_operation;
     _onOrganizationSwitching?.call(true);
     try {
-      final updatedUser = await _repository.switchOrganization(organizationId);
+      final updatedUser = await _repository.switchOrganization(
+        organizationId,
+        canCommit: () => _isCurrent(operation),
+      );
       if (!_isCurrent(operation)) return;
       final identity = _identity(updatedUser, currentIdentity.sessionId);
       state = AuthAuthenticated(
@@ -541,7 +544,10 @@ class AuthNotifier extends StateNotifier<AuthState> {
           user.currentOrganizationId != lockedOrganizationId) {
         Object? switchError;
         try {
-          user = await _repository.switchOrganization(lockedOrganizationId);
+          user = await _repository.switchOrganization(
+            lockedOrganizationId,
+            canCommit: () => _isCurrent(operation),
+          );
         } catch (error) {
           switchError = error;
         }

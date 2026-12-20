@@ -107,6 +107,25 @@ class KnowledgeArticleModel {
   }
 }
 
+final _unsafeArticleSlugCharacter = RegExp(
+  r'[/\\?#%\p{Cc}\p{Cf}]',
+  unicode: true,
+);
+final _nonRfc3986SlugCharacter = RegExp(r"[!'()*]");
+
+String? canonicalKnowledgeArticleSlugSegment(String slug) {
+  if (slug.isEmpty ||
+      slug == '.' ||
+      slug == '..' ||
+      _unsafeArticleSlugCharacter.hasMatch(slug)) {
+    return null;
+  }
+  return Uri.encodeComponent(slug).replaceAllMapped(
+    _nonRfc3986SlugCharacter,
+    (match) => '%${match[0]!.codeUnitAt(0).toRadixString(16).toUpperCase()}',
+  );
+}
+
 class KnowledgeArticleTocItem {
   const KnowledgeArticleTocItem({
     required this.level,

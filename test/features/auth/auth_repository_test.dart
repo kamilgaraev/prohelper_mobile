@@ -219,6 +219,7 @@ void main() {
         adapter.requests[1].headers['Authorization'],
         'Bearer organization-token',
       );
+      expect(adapter.requests[1].extra['skip_auth'], isTrue);
       expect(adapter.requests.map((request) => request.path), [
         '/auth/switch-organization',
         '/auth/me',

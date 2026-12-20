@@ -110,7 +110,10 @@ class _Repository extends AuthRepository {
   }
 
   @override
-  Future<User> switchOrganization(int organizationId) async {
+  Future<User> switchOrganization(
+    int organizationId, {
+    bool Function()? canCommit,
+  }) async {
     switchedTo.add(organizationId);
     final error = switchError;
     if (error != null) throw error;

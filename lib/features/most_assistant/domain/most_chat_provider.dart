@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
+import '../../../core/providers/module_provider.dart';
+import '../../../core/services/permission_service.dart';
 import '../../auth/domain/auth_provider.dart';
 import '../../auth/domain/auth_session_provider.dart';
 import '../data/most_chat_models.dart';
@@ -19,6 +21,11 @@ final mostChatScopeProvider = Provider<MostChatScope?>((ref) {
   if (auth is! AuthAuthenticated || auth.needsReauthentication) return null;
   final organization = auth.user.currentOrganizationId;
   if (organization == null || organization <= 0 || auth.user.serverId <= 0) {
+    return null;
+  }
+  final permissions = ref.watch(permissionServiceProvider);
+  if (!permissions.canAccessModule(AppModule.aiAssistant) ||
+      !permissions.hasPermission('ai_assistant.chat')) {
     return null;
   }
   return (

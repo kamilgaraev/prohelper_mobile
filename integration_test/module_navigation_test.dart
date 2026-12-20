@@ -47,6 +47,7 @@ void main() {
       overrides: mostCoreOverrides(
         selectedProject: MostTestData.project(),
         dio: responses.buildDio(),
+        grantedPermissions: {'ai_assistant.chat'},
       ),
     );
 
