@@ -1,5 +1,5 @@
-class AiAssistantPage<T> {
-  const AiAssistantPage({required this.items, this.nextPage, this.total});
+class ServiceCreditsPage<T> {
+  const ServiceCreditsPage({required this.items, this.nextPage, this.total});
 
   final List<T> items;
   final int? nextPage;
@@ -8,8 +8,8 @@ class AiAssistantPage<T> {
   bool get hasNextPage => nextPage != null;
 }
 
-class AiCreditsBalanceModel {
-  const AiCreditsBalanceModel({
+class ServiceCreditsBalance {
+  const ServiceCreditsBalance({
     required this.organizationName,
     required this.unit,
     required this.base,
@@ -36,18 +36,18 @@ class AiCreditsBalanceModel {
   final String? billingMode;
   final bool canManageBilling;
   final bool packPurchaseEnabled;
-  final List<AiCreditPack> packs;
+  final List<ServiceCreditPack> packs;
   final DateTime? basePeriodExpiresAt;
 
-  factory AiCreditsBalanceModel.fromJson(Map<String, dynamic>? json) {
+  factory ServiceCreditsBalance.fromJson(Map<String, dynamic>? json) {
     final value = json ?? const <String, dynamic>{};
-    return AiCreditsBalanceModel(
+    return ServiceCreditsBalance(
       organizationName: _stringValue(value['organization_name']) ?? '',
       unit: _stringValue(value['unit']) ?? 'ед. МОСТ',
-      base: formatAiMinor(_intValue(value['included_minor'])),
-      purchased: formatAiMinor(_intValue(value['purchased_minor'])),
-      reserved: formatAiMinor(_intValue(value['reserved_minor'])),
-      available: formatAiMinor(_intValue(value['available_minor'])),
+      base: formatServiceUnits(_intValue(value['included_minor'])),
+      purchased: formatServiceUnits(_intValue(value['purchased_minor'])),
+      reserved: formatServiceUnits(_intValue(value['reserved_minor'])),
+      available: formatServiceUnits(_intValue(value['available_minor'])),
       canPurchase: _boolValue(value['can_purchase']),
       chargingEnabled: _boolValue(value['charging_enabled']),
       billingMode: _stringValue(value['billing_mode']),
@@ -59,7 +59,9 @@ class AiCreditsBalanceModel {
       basePeriodExpiresAt: _dateTimeValue(value['base_period_expires_at']),
       packs:
           _asList(value['packs'])
-              .map((item) => AiCreditPack.fromJson(_nullableMap(item) ?? {}))
+              .map(
+                (item) => ServiceCreditPack.fromJson(_nullableMap(item) ?? {}),
+              )
               .where((item) => item.id.isNotEmpty)
               .toList(),
     );
@@ -134,11 +136,11 @@ bool _boolValue(dynamic value) {
   return raw == 'true' || raw == '1' || raw == 'yes';
 }
 
-String formatAiMinor(int minor) =>
+String formatServiceUnits(int minor) =>
     '${minor < 0 ? '-' : ''}${minor.abs() ~/ 100}.${(minor.abs() % 100).toString().padLeft(2, '0')}';
 
-class AiCreditPack {
-  const AiCreditPack({
+class ServiceCreditPack {
+  const ServiceCreditPack({
     required this.id,
     required this.unitsMinor,
     required this.amountMinor,
@@ -146,9 +148,10 @@ class AiCreditPack {
   final String id;
   final int unitsMinor;
   final int amountMinor;
-  factory AiCreditPack.fromJson(Map<String, dynamic> json) => AiCreditPack(
-    id: _stringValue(json['id']) ?? '',
-    unitsMinor: _intValue(json['units_minor']),
-    amountMinor: _intValue(json['amount_minor']),
-  );
+  factory ServiceCreditPack.fromJson(Map<String, dynamic> json) =>
+      ServiceCreditPack(
+        id: _stringValue(json['id']) ?? '',
+        unitsMinor: _intValue(json['units_minor']),
+        amountMinor: _intValue(json['amount_minor']),
+      );
 }

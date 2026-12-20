@@ -5,6 +5,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import 'package:prohelpers_mobile/core/design/pro_design_tokens.dart';
 import 'package:prohelpers_mobile/core/design/pro_status.dart';
+import 'package:prohelpers_mobile/core/providers/module_provider.dart';
 import 'package:prohelpers_mobile/core/theme/app_typography.dart';
 import 'package:prohelpers_mobile/core/theme/theme_mode_provider.dart';
 import 'package:prohelpers_mobile/core/widgets/pro_page_scaffold.dart';
@@ -12,9 +13,12 @@ import 'package:prohelpers_mobile/core/widgets/pro_section.dart';
 import 'package:prohelpers_mobile/core/widgets/pro_surface.dart';
 import 'package:prohelpers_mobile/features/auth/data/user_model.dart';
 import 'package:prohelpers_mobile/features/auth/domain/auth_provider.dart';
+import 'package:prohelpers_mobile/features/auth/domain/auth_session_provider.dart';
 import 'package:prohelpers_mobile/features/auth/presentation/widgets/logout_confirmation_dialog.dart';
 import 'package:prohelpers_mobile/features/auth/presentation/widgets/user_profile_bottom_sheet.dart';
 import 'package:prohelpers_mobile/features/knowledge_hub/presentation/knowledge_hub_screen.dart';
+import 'package:prohelpers_mobile/features/organization_services/presentation/document_processing_screen.dart';
+import 'package:prohelpers_mobile/features/organization_services/presentation/service_credit_balance_screen.dart';
 import 'package:prohelpers_mobile/features/projects/domain/projects_provider.dart';
 import 'package:prohelpers_mobile/features/projects/presentation/project_selection_screen.dart';
 import 'package:prohelpers_mobile/features/sync/presentation/pending_sync_screen.dart';
@@ -29,6 +33,14 @@ class MobileMoreScreen extends ConsumerWidget {
     final themeMode = ref.watch(themeModeProvider);
 
     final user = authState is AuthAuthenticated ? authState.user : null;
+    final showOrganizationServices =
+        authState is AuthAuthenticated &&
+        !authState.needsReauthentication &&
+        user != null &&
+        user.serverId > 0 &&
+        (user.currentOrganizationId ?? 0) > 0 &&
+        ref.watch(authOrganizationSwitchCountProvider) == 0 &&
+        ref.watch(activeModulesProvider).contains(AppModule.aiAssistant);
     final projectTitle = project?.name ?? 'Объект не выбран';
     final projectDescription =
         project?.address ?? 'Выберите объект для рабочих разделов.';
@@ -98,8 +110,8 @@ class MobileMoreScreen extends ConsumerWidget {
             subtitle: 'Подсказки по работе в системе.',
             items: [
               _MoreActionItem(
-                title: 'Помощник МОСТ',
-                subtitle: 'Задайте вопрос и получите короткий ответ',
+                title: 'База знаний',
+                subtitle: 'Инструкции по работе в системе',
                 icon: Icons.menu_book_outlined,
                 onTap:
                     () => Navigator.of(context).push(
@@ -110,6 +122,36 @@ class MobileMoreScreen extends ConsumerWidget {
               ),
             ],
           ),
+          if (showOrganizationServices) ...[
+            const SizedBox(height: 20),
+            _MoreActionPanel(
+              title: 'Сервисы организации',
+              items: [
+                _MoreActionItem(
+                  title: 'Обработка документов',
+                  subtitle: 'Статистика и лимит распознавания',
+                  icon: Icons.description_outlined,
+                  onTap:
+                      () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => const DocumentProcessingScreen(),
+                        ),
+                      ),
+                ),
+                _MoreActionItem(
+                  title: 'Баланс сервисов',
+                  subtitle: 'Единицы сервисов и журнал операций',
+                  icon: Icons.account_balance_wallet_outlined,
+                  onTap:
+                      () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => const ServiceCreditBalanceScreen(),
+                        ),
+                      ),
+                ),
+              ],
+            ),
+          ],
           if (user != null) ...[
             const SizedBox(height: 20),
             _MoreActionPanel(

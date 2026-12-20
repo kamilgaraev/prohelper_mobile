@@ -5,9 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../../../core/error/user_message.dart';
 import '../../auth/domain/auth_provider.dart';
-import '../data/ai_assistant_models.dart';
-import '../data/ai_assistant_document_models.dart';
-import '../data/ai_assistant_repository.dart';
+import '../data/service_credit_models.dart';
+import '../data/document_processing_models.dart';
+import '../data/organization_services_repository.dart';
 
 const _statusRetryDelays = [
   Duration(milliseconds: 1500),
@@ -16,15 +16,15 @@ const _statusRetryDelays = [
 ];
 const _statusRetryWindow = Duration(seconds: 90);
 
-class AiAssistantDocumentsScreen extends ConsumerStatefulWidget {
-  const AiAssistantDocumentsScreen({super.key});
+class DocumentProcessingScreen extends ConsumerStatefulWidget {
+  const DocumentProcessingScreen({super.key});
   @override
-  ConsumerState<AiAssistantDocumentsScreen> createState() => _DocumentsState();
+  ConsumerState<DocumentProcessingScreen> createState() => _DocumentsState();
 }
 
-class _DocumentsState extends ConsumerState<AiAssistantDocumentsScreen> {
-  AiDocumentProcessingStatus? _status;
-  AiDocumentBudget? _budget;
+class _DocumentsState extends ConsumerState<DocumentProcessingScreen> {
+  DocumentProcessingStatus? _status;
+  DocumentProcessingBudget? _budget;
   String? _error;
   bool _loading = true;
   bool _saving = false;
@@ -107,7 +107,7 @@ class _DocumentsState extends ConsumerState<AiAssistantDocumentsScreen> {
     if (_sessionChanged || _saving) return;
     _cancelStatusLoad();
     final revision = ++_revision;
-    final repository = ref.read(aiAssistantRepositoryProvider);
+    final repository = ref.read(organizationServicesRepositoryProvider);
     final cancelToken = CancelToken();
     _statusCancelToken = cancelToken;
     final retryWindow = Stopwatch()..start();
@@ -174,7 +174,7 @@ class _DocumentsState extends ConsumerState<AiAssistantDocumentsScreen> {
           _statusWindowTimer = null;
         }
       }
-      AiDocumentBudget? budget;
+      DocumentProcessingBudget? budget;
       if (status.statusAvailable && status.canManageSettings) {
         budget = await repository.fetchDocumentBudget();
       }
@@ -191,7 +191,7 @@ class _DocumentsState extends ConsumerState<AiAssistantDocumentsScreen> {
           if (!_budgetDraft) {
             _enabled = budget.enabled;
             _scope = budget.scope;
-            _limit.text = formatAiMinor(budget.limitMinor);
+            _limit.text = formatServiceUnits(budget.limitMinor);
           }
         }
       });
@@ -224,7 +224,7 @@ class _DocumentsState extends ConsumerState<AiAssistantDocumentsScreen> {
     if (_saving || _sessionChanged || _status?.canManageSettings != true) {
       return;
     }
-    final limit = parseAiDocumentLimit(_limit.text);
+    final limit = parseDocumentProcessingLimit(_limit.text);
     if (limit == null) {
       setState(
         () =>
@@ -252,7 +252,7 @@ class _DocumentsState extends ConsumerState<AiAssistantDocumentsScreen> {
             title: const Text('Подтвердить распознавание?'),
             content: Text(
               enabled
-                  ? 'Лимит: ${formatAiMinor(limit)} единиц. ${scope == 'archive' ? 'Будут проверены файлы архива и новые файлы.' : 'Будут обрабатываться новые файлы.'} Распознавание расходует единицы помощника.'
+                  ? 'Лимит: ${formatServiceUnits(limit)} единиц. ${scope == 'archive' ? 'Будут проверены файлы архива и новые файлы.' : 'Будут обрабатываться новые файлы.'} Распознавание расходует единицы сервисов организации.'
                   : 'Автоматическое распознавание будет отключено.',
             ),
             actions: [
@@ -280,7 +280,7 @@ class _DocumentsState extends ConsumerState<AiAssistantDocumentsScreen> {
     var succeeded = false;
     try {
       final budget = await ref
-          .read(aiAssistantRepositoryProvider)
+          .read(organizationServicesRepositoryProvider)
           .approveDocumentBudget(
             enabled: enabled,
             scope: scope,
@@ -293,7 +293,7 @@ class _DocumentsState extends ConsumerState<AiAssistantDocumentsScreen> {
         _budget = budget;
         _enabled = budget.enabled;
         _scope = budget.scope;
-        _limit.text = formatAiMinor(budget.limitMinor);
+        _limit.text = formatServiceUnits(budget.limitMinor);
       });
     } catch (error) {
       if (mounted && revision == _revision) {
@@ -344,13 +344,13 @@ class _DocumentsState extends ConsumerState<AiAssistantDocumentsScreen> {
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
                   const Text(
-                    'Показаны только доступные вам документы. Необработанные файлы могут отсутствовать в ответах помощника.',
+                    'Показаны только доступные вам документы. Статистика отражает ход обработки файлов.',
                   ),
                   const SizedBox(height: 12),
                   for (final entry
                       in const {
                         'total': 'Всего документов',
-                        'ready': 'Готовы для ответов',
+                        'ready': 'Обработаны',
                         'pending': 'Ожидают обработки',
                         'ocr_required': 'Требуют распознавания',
                         'ocr_processing': 'Распознаются',
@@ -385,7 +385,7 @@ class _DocumentsState extends ConsumerState<AiAssistantDocumentsScreen> {
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     Text(
-                      'Потрачено: ${formatAiMinor(_budget!.spentMinor)}; резерв: ${formatAiMinor(_budget!.reservedMinor)}; доступно: ${formatAiMinor(_budget!.availableMinor)} единиц.',
+                      'Потрачено: ${formatServiceUnits(_budget!.spentMinor)}; резерв: ${formatServiceUnits(_budget!.reservedMinor)}; доступно: ${formatServiceUnits(_budget!.availableMinor)} единиц.',
                     ),
                     SwitchListTile(
                       title: const Text('Разрешить распознавание'),
@@ -426,7 +426,7 @@ class _DocumentsState extends ConsumerState<AiAssistantDocumentsScreen> {
                         decimal: true,
                       ),
                       decoration: const InputDecoration(
-                        labelText: 'Общий лимит, единицы помощника',
+                        labelText: 'Общий лимит, единицы сервисов',
                       ),
                     ),
                     const SizedBox(height: 12),
@@ -441,7 +441,7 @@ class _DocumentsState extends ConsumerState<AiAssistantDocumentsScreen> {
   );
 }
 
-int? parseAiDocumentLimit(String value) {
+int? parseDocumentProcessingLimit(String value) {
   final normalized = value.trim().replaceAll(',', '.');
   if (!RegExp(r'^\d{1,8}(?:\.\d{1,2})?$').hasMatch(normalized)) return null;
   final parts = normalized.split('.');

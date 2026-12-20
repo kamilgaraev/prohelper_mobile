@@ -31,6 +31,19 @@ void main() {
       expect(routes, contains('workforce_timekeeping'));
     },
   );
+  test('new assistant keeps its route alias and requires the chat grant', () {
+    final destination =
+        MobileNavigationRegistry.destinationForRoute('ai-assistant')!;
+    expect(destination.route, 'ai_assistant');
+    expect(destination.title, 'Помощник МОСТ');
+    expect(destination.allowsPermissions([]), isFalse);
+    expect(destination.allowsPermissions(['ai_assistant.chat']), isTrue);
+    expect(
+      MobileNavigationRegistry.destinationForRoute('knowledge_hub')?.title,
+      'База знаний',
+    );
+  });
+
   test('registry resolves every primary dashboard route once', () {
     final routes = <String>{
       'project_overview',

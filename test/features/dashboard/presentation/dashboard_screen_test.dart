@@ -254,7 +254,7 @@ void main() {
     expect(find.text('Просрочено'), findsOneWidget);
     expect(find.text('Складов'), findsOneWidget);
     expect(find.text('Низкий остаток'), findsOneWidget);
-    expect(find.text('Ассистент'), findsNothing);
+    expect(find.text('Помощник МОСТ'), findsNothing);
   });
 
   testWidgets('карточка обзора объекта открывает управление проектом', (

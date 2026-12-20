@@ -2,9 +2,8 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/most_chat_models.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/most_chat_repository.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/ai_assistant_repository.dart';
+import 'package:prohelpers_mobile/features/most_assistant/data/most_chat_models.dart';
+import 'package:prohelpers_mobile/features/most_assistant/data/most_chat_repository.dart';
 
 const conversation = '01930000-0000-7000-8000-000000000001';
 const turn = '01930000-0000-7000-8000-000000000002';
@@ -114,19 +113,6 @@ void main() {
         CancelToken(),
       ),
       throwsFormatException,
-    );
-  });
-
-  test('financial purchase retains its commercial pack', () async {
-    final dio = Dio();
-    dio.httpClientAdapter = _Adapter((request) {
-      expect(request.path, '/ai-assistant/credits/purchase');
-      expect(request.data, {'pack_id': 'ai-credits-5000'});
-      return _json({'confirmation_url': 'https://pay.example.test/order'});
-    });
-    expect(
-      await AiAssistantRepository(dio).purchaseCredits(pack: 5000),
-      'https://pay.example.test/order',
     );
   });
 }

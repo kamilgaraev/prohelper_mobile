@@ -1,9 +1,9 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/ai_assistant_models.dart';
+import 'package:prohelpers_mobile/features/organization_services/data/service_credit_models.dart';
 
 void main() {
   test('parses shadow billing status and zero actual charge', () {
-    final balance = AiCreditsBalanceModel.fromJson({
+    final balance = ServiceCreditsBalance.fromJson({
       'included_minor': 500000,
       'purchased_minor': 0,
       'reserved_minor': 0,

@@ -2,8 +2,8 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/ai_assistant_document_models.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/ai_assistant_repository.dart';
+import 'package:prohelpers_mobile/features/organization_services/data/document_processing_models.dart';
+import 'package:prohelpers_mobile/features/organization_services/data/organization_services_repository.dart';
 
 void main() {
   test(
@@ -43,7 +43,7 @@ void main() {
                 };
         return _json(data);
       });
-      final repository = AiAssistantRepository(dio);
+      final repository = OrganizationServicesRepository(dio);
       final statusCancelToken = CancelToken();
       final status = await repository.fetchDocumentProcessing(
         cancelToken: statusCancelToken,
@@ -60,6 +60,11 @@ void main() {
       expect(status.archiveScan.scanned, 8);
       expect(status.canManageSettings, true);
       expect(budget.availableMinor, 2400);
+      expect(requests.map((request) => request.path), [
+        '/ai-assistant/rag/status',
+        '/ai-assistant/documents/settings',
+        '/ai-assistant/documents/settings',
+      ]);
       expect(requests[1].method, 'GET');
       expect(requests[2].method, 'PUT');
       expect(requests[2].data, {
@@ -82,7 +87,7 @@ void main() {
   test(
     'unavailable status is explicit and legacy status defaults available',
     () {
-      final unavailable = AiDocumentProcessingStatus.fromJson({
+      final unavailable = DocumentProcessingStatus.fromJson({
         'status_available': false,
         'source_count': null,
         'chunk_count': null,
@@ -92,7 +97,7 @@ void main() {
         'document_coverage': null,
         'archive_scan': null,
       });
-      final legacy = AiDocumentProcessingStatus.fromJson(const {});
+      final legacy = DocumentProcessingStatus.fromJson(const {});
 
       expect(unavailable.statusAvailable, isFalse);
       expect(unavailable.documentCoverage['total'], 0);
@@ -100,9 +105,58 @@ void main() {
       expect(legacy.statusAvailable, isTrue);
     },
   );
+  test(
+    'financial balance and historical entries preserve current mobile contracts',
+    () async {
+      final dio = Dio();
+      dio.httpClientAdapter = _Adapter((request) {
+        if (request.path == '/ai-assistant/credits/balance') {
+          return _json({
+            'available_minor': 2900,
+            'billing_mode': 'shadow',
+            'charging_enabled': false,
+          });
+        }
+        expect(request.path, '/ai-assistant/credits/history');
+        expect(request.queryParameters, {'page': 2});
+        return ResponseBody.fromString(
+          jsonEncode({
+            'success': true,
+            'data': [
+              {'operation': 'charge', 'amount_minor': 100},
+            ],
+            'meta': {'current_page': 2, 'last_page': 3, 'total': 4},
+          }),
+          200,
+          headers: {
+            Headers.contentTypeHeader: ['application/json'],
+          },
+        );
+      });
+      final repository = OrganizationServicesRepository(dio);
+      final balance = await repository.fetchCreditsBalance();
+      expect(balance.available, '29.00');
+      expect(balance.chargingEnabled, isFalse);
+      final history = await repository.fetchCreditHistory(page: 2);
+      expect(history.items.single['operation'], 'charge');
+      expect(history.nextPage, 3);
+    },
+  );
+  test('financial purchase retains its commercial pack', () async {
+    final dio = Dio();
+    dio.httpClientAdapter = _Adapter((request) {
+      expect(request.path, '/ai-assistant/credits/purchase');
+      expect(request.data, {'pack_id': 'ai-credits-5000'});
+      return _json({'confirmation_url': 'https://pay.example.test/order'});
+    });
+    expect(
+      await OrganizationServicesRepository(dio).purchaseCredits(pack: 5000),
+      'https://pay.example.test/order',
+    );
+  });
 }
 
-ResponseBody _json(Map<String, dynamic> data) => ResponseBody.fromString(
+ResponseBody _json(Object data) => ResponseBody.fromString(
   jsonEncode({'success': true, 'data': data}),
   200,
   headers: {

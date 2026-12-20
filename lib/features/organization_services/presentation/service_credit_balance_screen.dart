@@ -3,17 +3,17 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../../core/error/user_message.dart';
 import '../../auth/domain/auth_provider.dart';
-import '../data/ai_assistant_models.dart';
-import '../data/ai_assistant_repository.dart';
+import '../data/service_credit_models.dart';
+import '../data/organization_services_repository.dart';
 
-class AiAssistantCreditsScreen extends ConsumerStatefulWidget {
-  const AiAssistantCreditsScreen({super.key});
+class ServiceCreditBalanceScreen extends ConsumerStatefulWidget {
+  const ServiceCreditBalanceScreen({super.key});
   @override
-  ConsumerState<AiAssistantCreditsScreen> createState() => _CreditsState();
+  ConsumerState<ServiceCreditBalanceScreen> createState() => _CreditsState();
 }
 
-class _CreditsState extends ConsumerState<AiAssistantCreditsScreen> {
-  AiCreditsBalanceModel? _balance;
+class _CreditsState extends ConsumerState<ServiceCreditBalanceScreen> {
+  ServiceCreditsBalance? _balance;
   String? _error;
   int _sessionRevision = 0;
   bool _purchasing = false;
@@ -41,7 +41,9 @@ class _CreditsState extends ConsumerState<AiAssistantCreditsScreen> {
     final revision = _sessionRevision;
     try {
       final balance =
-          await ref.read(aiAssistantRepositoryProvider).fetchCreditsBalance();
+          await ref
+              .read(organizationServicesRepositoryProvider)
+              .fetchCreditsBalance();
       if (mounted && revision == _sessionRevision) {
         setState(() {
           _balance = balance;
@@ -61,7 +63,7 @@ class _CreditsState extends ConsumerState<AiAssistantCreditsScreen> {
     setState(() => _historyLoading = true);
     try {
       final page = await ref
-          .read(aiAssistantRepositoryProvider)
+          .read(organizationServicesRepositoryProvider)
           .fetchCreditHistory(page: _nextHistory!);
       if (!mounted || revision != _sessionRevision) return;
       setState(() {
@@ -90,7 +92,7 @@ class _CreditsState extends ConsumerState<AiAssistantCreditsScreen> {
     setState(() => _purchasing = true);
     try {
       final url = await ref
-          .read(aiAssistantRepositoryProvider)
+          .read(organizationServicesRepositoryProvider)
           .purchaseCredits(packId: pack);
       if (!mounted || revision != _sessionRevision) return;
       final uri = Uri.tryParse(url ?? '');
@@ -108,7 +110,7 @@ class _CreditsState extends ConsumerState<AiAssistantCreditsScreen> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Баланс помощника')),
+    appBar: AppBar(title: const Text('Баланс сервисов')),
     body: RefreshIndicator(
       onRefresh: _load,
       child: ListView(
@@ -122,6 +124,8 @@ class _CreditsState extends ConsumerState<AiAssistantCreditsScreen> {
           if (_balance == null && _error == null)
             const Center(child: CircularProgressIndicator()),
           if (_balance != null) ...[
+            const Text('Единицы сервисов организации и история операций.'),
+            const SizedBox(height: 12),
             Text(
               'Доступно: ${_balance!.available} ${_balance!.unit}',
               style: Theme.of(context).textTheme.titleLarge,
@@ -132,9 +136,9 @@ class _CreditsState extends ConsumerState<AiAssistantCreditsScreen> {
             const SizedBox(height: 20),
             Text(
               _balance!.billingMode == 'shadow'
-                  ? 'Списания выключены. Показана оценка расхода, фактическое списание — 0.'
+                  ? 'Списания с этого баланса выключены. Показана оценка расхода, фактическое списание — 0.'
                   : !_balance!.chargingEnabled
-                  ? 'Списания пока не включены.'
+                  ? 'Списания с этого баланса пока не включены.'
                   : 'Купленные единицы бессрочные. Оплата доступна пользователям с правом управления оплатой.',
             ),
             const SizedBox(height: 16),
@@ -145,11 +149,11 @@ class _CreditsState extends ConsumerState<AiAssistantCreditsScreen> {
                   'reserve' => 'Резерв',
                   'release' => 'Освобождение резерва',
                   'grant' => 'Начисление',
-                  _ => 'Операция помощника',
+                  _ => 'Операция сервиса',
                 }),
                 subtitle: Text(entry['created_at']?.toString() ?? ''),
                 trailing: Text(
-                  '${formatAiMinor(int.tryParse(entry['amount_minor']?.toString() ?? '') ?? 0)} ед.',
+                  '${formatServiceUnits(int.tryParse(entry['amount_minor']?.toString() ?? '') ?? 0)} ед.',
                 ),
               ),
             ),
@@ -170,7 +174,7 @@ class _CreditsState extends ConsumerState<AiAssistantCreditsScreen> {
                 OutlinedButton(
                   onPressed: _purchasing ? null : () => _purchase(pack.id),
                   child: Text(
-                    '${formatAiMinor(pack.unitsMinor)} единиц за ${formatAiMinor(pack.amountMinor)} ₽',
+                    '${formatServiceUnits(pack.unitsMinor)} единиц за ${formatServiceUnits(pack.amountMinor)} ₽',
                   ),
                 ),
           ],

@@ -4,7 +4,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:prohelpers_mobile/features/auth/domain/auth_session_provider.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/domain/most_chat_provider.dart';
+import 'package:prohelpers_mobile/features/most_assistant/domain/most_chat_provider.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
 import 'package:prohelpers_mobile/core/storage/secure_storage_service.dart';
 import 'package:prohelpers_mobile/features/auth/data/auth_repository.dart';

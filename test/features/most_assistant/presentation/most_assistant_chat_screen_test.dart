@@ -5,10 +5,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/presentation/ai_assistant_chat_screen.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/most_chat_models.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/most_chat_repository.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/domain/most_chat_provider.dart';
+import 'package:prohelpers_mobile/features/most_assistant/presentation/most_assistant_chat_screen.dart';
+import 'package:prohelpers_mobile/features/most_assistant/data/most_chat_models.dart';
+import 'package:prohelpers_mobile/features/most_assistant/data/most_chat_repository.dart';
+import 'package:prohelpers_mobile/features/most_assistant/domain/most_chat_provider.dart';
 
 const scope = (user: 1, organization: 2, session: 'session', version: 1);
 const conversation = '01930000-0000-7000-8000-000000000001';
@@ -170,7 +170,7 @@ void main() {
         UncontrolledProviderScope(
           container: container,
           child: const MaterialApp(
-            home: AiAssistantChatScreen(
+            home: MostAssistantChatScreen(
               scope: scope,
               conversationId: conversation,
             ),
@@ -310,7 +310,7 @@ void main() {
             mostPendingStoreProvider.overrideWithValue(store),
           ],
           child: const MaterialApp(
-            home: AiAssistantChatScreen(
+            home: MostAssistantChatScreen(
               scope: scope,
               conversationId: conversation,
             ),

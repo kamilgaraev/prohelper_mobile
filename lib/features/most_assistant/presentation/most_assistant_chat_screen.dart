@@ -4,8 +4,8 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../data/most_chat_models.dart';
 import '../domain/most_chat_provider.dart';
 
-class AiAssistantChatScreen extends ConsumerStatefulWidget {
-  const AiAssistantChatScreen({
+class MostAssistantChatScreen extends ConsumerStatefulWidget {
+  const MostAssistantChatScreen({
     super.key,
     required this.scope,
     required this.conversationId,
@@ -14,10 +14,10 @@ class AiAssistantChatScreen extends ConsumerStatefulWidget {
   final String conversationId;
 
   @override
-  ConsumerState<AiAssistantChatScreen> createState() => _ChatState();
+  ConsumerState<MostAssistantChatScreen> createState() => _ChatState();
 }
 
-class _ChatState extends ConsumerState<AiAssistantChatScreen> {
+class _ChatState extends ConsumerState<MostAssistantChatScreen> {
   final _text = TextEditingController();
   final _scroll = ScrollController();
   bool _editingRejected = false;

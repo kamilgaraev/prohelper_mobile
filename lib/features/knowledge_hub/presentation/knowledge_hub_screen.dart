@@ -3,7 +3,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/providers/module_provider.dart';
 import '../../../core/services/permission_service.dart';
-import '../../ai_assistant/presentation/ai_assistant_home_screen.dart';
+import '../../most_assistant/presentation/most_assistant_home_screen.dart';
 import '../domain/knowledge_hub_provider.dart';
 import 'knowledge_article_screen.dart';
 
@@ -67,7 +67,7 @@ class _KnowledgeHubScreenState extends ConsumerState<KnowledgeHubScreen> {
                 onPressed:
                     () => Navigator.of(context).push(
                       MaterialPageRoute<void>(
-                        builder: (_) => const AiAssistantHomeScreen(),
+                        builder: (_) => const MostAssistantHomeScreen(),
                       ),
                     ),
                 icon: const Icon(Icons.smart_toy_outlined),

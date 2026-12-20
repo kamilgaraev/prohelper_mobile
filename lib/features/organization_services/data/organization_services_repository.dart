@@ -4,23 +4,24 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../../../core/network/api_exception.dart';
 import '../../../core/network/dio_client.dart';
 import '../../../core/network/mobile_api_response.dart';
-import 'ai_assistant_models.dart';
-import 'ai_assistant_document_models.dart';
+import 'service_credit_models.dart';
+import 'document_processing_models.dart';
 
-final aiAssistantRepositoryProvider = Provider<AiAssistantRepository>((ref) {
-  return AiAssistantRepository(ref.read(dioProvider));
-});
+final organizationServicesRepositoryProvider =
+    Provider<OrganizationServicesRepository>((ref) {
+      return OrganizationServicesRepository(ref.read(dioProvider));
+    });
 
-class AiAssistantRepository {
-  AiAssistantRepository(this._dio);
+class OrganizationServicesRepository {
+  OrganizationServicesRepository(this._dio);
   final Dio _dio;
 
-  Future<AiCreditsBalanceModel> fetchCreditsBalance() async {
+  Future<ServiceCreditsBalance> fetchCreditsBalance() async {
     final response = await _dio.get('/ai-assistant/credits/balance');
-    return AiCreditsBalanceModel.fromJson(_asMap(_unwrapData(response.data)));
+    return ServiceCreditsBalance.fromJson(_asMap(_unwrapData(response.data)));
   }
 
-  Future<AiAssistantPage<Map<String, dynamic>>> fetchCreditHistory({
+  Future<ServiceCreditsPage<Map<String, dynamic>>> fetchCreditHistory({
     int page = 1,
   }) async {
     final response = await _dio.get(
@@ -30,7 +31,7 @@ class AiAssistantRepository {
     final parsed = MobileApiResponse.list(response.data);
     final current = _intValue(parsed.meta['current_page']);
     final last = _intValue(parsed.meta['last_page']);
-    return AiAssistantPage(
+    return ServiceCreditsPage(
       items: parsed.data,
       nextPage: current > 0 && current < last ? current + 1 : null,
       total: _intValue(parsed.meta['total']),
@@ -46,24 +47,26 @@ class AiAssistantRepository {
     return payload['confirmation_url']?.toString();
   }
 
-  Future<AiDocumentProcessingStatus> fetchDocumentProcessing({
+  Future<DocumentProcessingStatus> fetchDocumentProcessing({
     CancelToken? cancelToken,
   }) async {
     final response = await _dio.get(
       '/ai-assistant/rag/status',
       cancelToken: cancelToken,
     );
-    return AiDocumentProcessingStatus.fromJson(
+    return DocumentProcessingStatus.fromJson(
       _asMap(_unwrapData(response.data)),
     );
   }
 
-  Future<AiDocumentBudget> fetchDocumentBudget() async {
+  Future<DocumentProcessingBudget> fetchDocumentBudget() async {
     final response = await _dio.get('/ai-assistant/documents/settings');
-    return AiDocumentBudget.fromJson(_asMap(_unwrapData(response.data)));
+    return DocumentProcessingBudget.fromJson(
+      _asMap(_unwrapData(response.data)),
+    );
   }
 
-  Future<AiDocumentBudget> approveDocumentBudget({
+  Future<DocumentProcessingBudget> approveDocumentBudget({
     required bool enabled,
     required String scope,
     required int limitMinor,
@@ -82,7 +85,9 @@ class AiAssistantRepository {
         'confirmed': true,
       },
     );
-    return AiDocumentBudget.fromJson(_asMap(_unwrapData(response.data)));
+    return DocumentProcessingBudget.fromJson(
+      _asMap(_unwrapData(response.data)),
+    );
   }
 
   dynamic _unwrapData(dynamic response) {

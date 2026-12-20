@@ -1,5 +1,5 @@
-class AiDocumentProcessingStatus {
-  const AiDocumentProcessingStatus({
+class DocumentProcessingStatus {
+  const DocumentProcessingStatus({
     required this.statusAvailable,
     required this.documentCoverage,
     required this.archiveScan,
@@ -9,18 +9,18 @@ class AiDocumentProcessingStatus {
   });
   final bool statusAvailable;
   final Map<String, int> documentCoverage;
-  final AiArchiveScan archiveScan;
+  final DocumentArchiveScan archiveScan;
   final bool canManageSettings;
   final bool coverageComplete;
   final bool processing;
-  factory AiDocumentProcessingStatus.fromJson(Map<String, dynamic> json) {
+  factory DocumentProcessingStatus.fromJson(Map<String, dynamic> json) {
     final documents =
         json['document_coverage'] is Map
             ? json['document_coverage'] as Map
             : const {};
     final archive =
         json['archive_scan'] is Map ? json['archive_scan'] as Map : const {};
-    return AiDocumentProcessingStatus(
+    return DocumentProcessingStatus(
       statusAvailable: json['status_available'] != false,
       documentCoverage: {
         for (final key in const [
@@ -38,7 +38,7 @@ class AiDocumentProcessingStatus {
         ])
           key: _count(documents[key]),
       },
-      archiveScan: AiArchiveScan(
+      archiveScan: DocumentArchiveScan(
         expected: _count(archive['expected_file_count']),
         scanned: _count(archive['scanned_file_count']),
         processing: archive['processing'] == true,
@@ -53,8 +53,8 @@ class AiDocumentProcessingStatus {
   }
 }
 
-class AiArchiveScan {
-  const AiArchiveScan({
+class DocumentArchiveScan {
+  const DocumentArchiveScan({
     required this.expected,
     required this.scanned,
     required this.processing,
@@ -66,8 +66,8 @@ class AiArchiveScan {
   final DateTime? completedAt;
 }
 
-class AiDocumentBudget {
-  const AiDocumentBudget({
+class DocumentProcessingBudget {
+  const DocumentProcessingBudget({
     required this.enabled,
     required this.scope,
     required this.limitMinor,
@@ -81,8 +81,8 @@ class AiDocumentBudget {
   final int spentMinor;
   final int reservedMinor;
   final int availableMinor;
-  factory AiDocumentBudget.fromJson(Map<String, dynamic> json) =>
-      AiDocumentBudget(
+  factory DocumentProcessingBudget.fromJson(Map<String, dynamic> json) =>
+      DocumentProcessingBudget(
         enabled: json['enabled'] == true,
         scope: json['scope'] == 'archive' ? 'archive' : 'new',
         limitMinor: _count(json['limit_minor']),

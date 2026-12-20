@@ -4,9 +4,9 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/ai_assistant_document_models.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/ai_assistant_repository.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/presentation/ai_assistant_documents_screen.dart';
+import 'package:prohelpers_mobile/features/organization_services/data/document_processing_models.dart';
+import 'package:prohelpers_mobile/features/organization_services/data/organization_services_repository.dart';
+import 'package:prohelpers_mobile/features/organization_services/presentation/document_processing_screen.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
 import 'package:prohelpers_mobile/core/storage/secure_storage_service.dart';
 import 'package:prohelpers_mobile/features/auth/data/auth_repository.dart';
@@ -15,12 +15,12 @@ import 'package:prohelpers_mobile/features/auth/domain/auth_provider.dart';
 
 void main() {
   test('OCR limit preserves minor precision and backend maximum', () {
-    expect(parseAiDocumentLimit('25,50'), 2550);
-    expect(parseAiDocumentLimit('0.01'), 1);
-    expect(parseAiDocumentLimit('10000000'), 1000000000);
-    expect(parseAiDocumentLimit('10000000.01'), isNull);
-    expect(parseAiDocumentLimit('-1'), isNull);
-    expect(parseAiDocumentLimit('1.234'), isNull);
+    expect(parseDocumentProcessingLimit('25,50'), 2550);
+    expect(parseDocumentProcessingLimit('0.01'), 1);
+    expect(parseDocumentProcessingLimit('10000000'), 1000000000);
+    expect(parseDocumentProcessingLimit('10000000.01'), isNull);
+    expect(parseDocumentProcessingLimit('-1'), isNull);
+    expect(parseDocumentProcessingLimit('1.234'), isNull);
   });
   testWidgets(
     'participant sees coverage without owner controls or settings call',
@@ -124,7 +124,7 @@ void main() {
   testWidgets('old load completion does not cancel the new retry window', (
     tester,
   ) async {
-    final deferredStatus = Completer<AiDocumentProcessingStatus>();
+    final deferredStatus = Completer<DocumentProcessingStatus>();
     final repository = _Repository(
       false,
       statusSequence: const [false, false, true],
@@ -139,7 +139,7 @@ void main() {
     expect(oldToken.isCancelled, isTrue);
 
     deferredStatus.complete(
-      AiDocumentProcessingStatus.fromJson({'status_available': false}),
+      DocumentProcessingStatus.fromJson({'status_available': false}),
     );
     await tester.pump();
     await tester.pump(const Duration(seconds: 91));
@@ -152,16 +152,16 @@ void main() {
   testWidgets('old organization status cannot populate after scope switch', (
     tester,
   ) async {
-    final deferredStatus = Completer<AiDocumentProcessingStatus>();
+    final deferredStatus = Completer<DocumentProcessingStatus>();
     final repository = _Repository(false, deferredStatus: deferredStatus);
     final auth = _OrganizationAuthNotifier(4);
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
           authProvider.overrideWith((ref) => auth),
-          aiAssistantRepositoryProvider.overrideWithValue(repository),
+          organizationServicesRepositoryProvider.overrideWithValue(repository),
         ],
-        child: const MaterialApp(home: AiAssistantDocumentsScreen()),
+        child: const MaterialApp(home: DocumentProcessingScreen()),
       ),
     );
     await tester.pump();
@@ -170,7 +170,7 @@ void main() {
     await tester.pump();
     expect(token.isCancelled, isTrue);
     deferredStatus.complete(
-      AiDocumentProcessingStatus.fromJson({
+      DocumentProcessingStatus.fromJson({
         'status_available': true,
         'document_coverage': {'total': 9, 'ready': 9},
       }),
@@ -197,11 +197,13 @@ void main() {
 }
 
 Widget _screen(_Repository repository) => ProviderScope(
-  overrides: [aiAssistantRepositoryProvider.overrideWithValue(repository)],
-  child: const MaterialApp(home: AiAssistantDocumentsScreen()),
+  overrides: [
+    organizationServicesRepositoryProvider.overrideWithValue(repository),
+  ],
+  child: const MaterialApp(home: DocumentProcessingScreen()),
 );
 
-class _Repository extends AiAssistantRepository {
+class _Repository extends OrganizationServicesRepository {
   _Repository(
     this.owner, {
     this.processing = false,
@@ -217,14 +219,14 @@ class _Repository extends AiAssistantRepository {
   final List<bool> statusSequence;
   final int? statusErrorCall;
   final Object? statusError;
-  final Completer<AiDocumentProcessingStatus>? deferredStatus;
+  final Completer<DocumentProcessingStatus>? deferredStatus;
   int statusCalls = 0;
   final statusTokens = <CancelToken>[];
   int settingsCalls = 0;
   int? savedLimit;
   String? savedScope;
   @override
-  Future<AiDocumentProcessingStatus> fetchDocumentProcessing({
+  Future<DocumentProcessingStatus> fetchDocumentProcessing({
     CancelToken? cancelToken,
   }) async {
     statusCalls++;
@@ -237,7 +239,7 @@ class _Repository extends AiAssistantRepository {
         statusCalls <= statusSequence.length
             ? statusSequence[statusCalls - 1]
             : statusAvailable;
-    return AiDocumentProcessingStatus.fromJson({
+    return DocumentProcessingStatus.fromJson({
       'status_available': available,
       'can_manage_document_settings': owner,
       'processing': processing,
@@ -256,9 +258,9 @@ class _Repository extends AiAssistantRepository {
   }
 
   @override
-  Future<AiDocumentBudget> fetchDocumentBudget() async {
+  Future<DocumentProcessingBudget> fetchDocumentBudget() async {
     settingsCalls++;
-    return const AiDocumentBudget(
+    return const DocumentProcessingBudget(
       enabled: true,
       scope: 'archive',
       limitMinor: 1000,
@@ -269,14 +271,14 @@ class _Repository extends AiAssistantRepository {
   }
 
   @override
-  Future<AiDocumentBudget> approveDocumentBudget({
+  Future<DocumentProcessingBudget> approveDocumentBudget({
     required bool enabled,
     required String scope,
     required int limitMinor,
   }) async {
     savedLimit = limitMinor;
     savedScope = scope;
-    return AiDocumentBudget(
+    return DocumentProcessingBudget(
       enabled: enabled,
       scope: scope,
       limitMinor: limitMinor,

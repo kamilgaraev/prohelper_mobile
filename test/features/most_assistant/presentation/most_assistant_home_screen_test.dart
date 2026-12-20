@@ -4,11 +4,11 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/most_chat_models.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/data/most_chat_repository.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/domain/most_chat_provider.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/presentation/ai_assistant_chat_screen.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/presentation/ai_assistant_home_screen.dart';
+import 'package:prohelpers_mobile/features/most_assistant/data/most_chat_models.dart';
+import 'package:prohelpers_mobile/features/most_assistant/data/most_chat_repository.dart';
+import 'package:prohelpers_mobile/features/most_assistant/domain/most_chat_provider.dart';
+import 'package:prohelpers_mobile/features/most_assistant/presentation/most_assistant_chat_screen.dart';
+import 'package:prohelpers_mobile/features/most_assistant/presentation/most_assistant_home_screen.dart';
 
 const scope = (user: 1, organization: 2, session: 'session', version: 1);
 const conversation = '01930000-0000-7000-8000-000000000001';
@@ -57,17 +57,20 @@ void main() {
           mostChatRepositoryProvider.overrideWithValue(repository),
           mostPendingStoreProvider.overrideWithValue(_Store()),
         ],
-        child: const MaterialApp(home: AiAssistantHomeScreen()),
+        child: const MaterialApp(home: MostAssistantHomeScreen()),
       ),
     );
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey(conversation)), findsOneWidget);
+    expect(find.byTooltip('Меню помощника'), findsNothing);
+    expect(find.text('Баланс сервисов'), findsNothing);
+    expect(find.text('Обработка документов'), findsNothing);
     await tester.tap(find.text('Новый чат'));
     await tester.pumpAndSettle();
     expect(repository.creates, 1);
     expect(
       tester
-          .widget<AiAssistantChatScreen>(find.byType(AiAssistantChatScreen))
+          .widget<MostAssistantChatScreen>(find.byType(MostAssistantChatScreen))
           .conversationId,
       conversation,
     );
@@ -89,7 +92,7 @@ void main() {
       await tester.pumpWidget(
         UncontrolledProviderScope(
           container: container,
-          child: const MaterialApp(home: AiAssistantHomeScreen()),
+          child: const MaterialApp(home: MostAssistantHomeScreen()),
         ),
       );
       await tester.pumpAndSettle();
@@ -110,7 +113,7 @@ void main() {
       expect(repository.creationToken?.isCancelled, isTrue);
       repository.createGate!.complete();
       await tester.pumpAndSettle();
-      expect(find.byType(AiAssistantChatScreen), findsNothing);
+      expect(find.byType(MostAssistantChatScreen), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );

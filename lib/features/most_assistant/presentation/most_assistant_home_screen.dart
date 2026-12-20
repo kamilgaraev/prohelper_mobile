@@ -4,11 +4,10 @@ import 'package:intl/intl.dart';
 
 import '../data/most_chat_models.dart';
 import '../domain/most_chat_provider.dart';
-import 'ai_assistant_chat_screen.dart';
-import 'ai_assistant_menu.dart';
+import 'most_assistant_chat_screen.dart';
 
-class AiAssistantHomeScreen extends ConsumerWidget {
-  const AiAssistantHomeScreen({super.key});
+class MostAssistantHomeScreen extends ConsumerWidget {
+  const MostAssistantHomeScreen({super.key});
 
   Future<void> _open(
     BuildContext context,
@@ -20,7 +19,7 @@ class AiAssistantHomeScreen extends ConsumerWidget {
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder:
-            (_) => AiAssistantChatScreen(
+            (_) => MostAssistantChatScreen(
               scope: scope,
               conversationId: conversation.id,
             ),
@@ -62,10 +61,7 @@ class AiAssistantHomeScreen extends ConsumerWidget {
     final list = ref.watch(mostConversationsProvider(scope));
     final creation = ref.watch(mostConversationCreationProvider(scope));
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Помощник МОСТ'),
-        actions: const [AiAssistantMenu()],
-      ),
+      appBar: AppBar(title: const Text('Помощник МОСТ')),
       body: SafeArea(
         child: Column(
           children: [
