@@ -2,6 +2,9 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:prohelpers_mobile/features/auth/domain/auth_session_provider.dart';
+import 'package:prohelpers_mobile/features/knowledge_hub/domain/knowledge_hub_provider.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
 import 'package:prohelpers_mobile/core/storage/secure_storage_service.dart';
 import 'package:prohelpers_mobile/features/auth/data/auth_repository.dart';
@@ -50,6 +53,76 @@ class _FakeAuthRepository extends AuthRepository {
   }
 }
 
+class _SwitchingRepository extends _FakeAuthRepository {
+  final started = Completer<void>();
+  final finish = Completer<void>();
+
+  @override
+  Future<User> getMe({String? token}) async =>
+      (await super.getMe(token: token))..currentOrganizationId = 2;
+
+  @override
+  Future<User> switchOrganization(
+    int organizationId, {
+    bool Function()? canCommit,
+  }) async {
+    started.complete();
+    await finish.future;
+    return (await super.getMe())..currentOrganizationId = organizationId;
+  }
+}
+
+class _DelayedOrganizationTransport {
+  final started = Completer<void>();
+  final finish = Completer<void>();
+
+  Dio build() {
+    final dio = Dio(BaseOptions(baseUrl: 'https://test.invalid/api/v1/mobile'));
+    dio.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (options, handler) async {
+          Map<String, dynamic> data;
+          if (options.path == '/auth/switch-organization') {
+            final organization = (options.data as Map)['organization_id'];
+            data = {'token': 'token-$organization'};
+          } else if (options.path == '/auth/me') {
+            final authorization = options.headers['Authorization'];
+            final organization =
+                authorization == 'Bearer token-3'
+                    ? 3
+                    : authorization == 'Bearer token-4'
+                    ? 4
+                    : 2;
+            if (organization == 3) {
+              started.complete();
+              await finish.future;
+            }
+            data = {
+              'id': 7,
+              'email': 'fixture@example.test',
+              'name': 'Fixture',
+              'current_organization_id': organization,
+            };
+          } else if (options.path == '/auth/logout') {
+            data = {};
+          } else {
+            handler.reject(DioException(requestOptions: options));
+            return;
+          }
+          handler.resolve(
+            Response(
+              requestOptions: options,
+              statusCode: 200,
+              data: {'success': true, 'data': data},
+            ),
+          );
+        },
+      ),
+    );
+    return dio;
+  }
+}
+
 class _BlockingOfflineSaveStorage extends _MemoryStorage {
   final saveStarted = Completer<void>();
   final allowSave = Completer<void>();
@@ -90,6 +163,9 @@ class _MemoryStorage extends SecureStorageService {
   String? sessionId;
   String? pushInstallationId;
   Map<String, dynamic>? offlineAuth;
+
+  @override
+  Future<void> saveToken(String value) async => token = value;
 
   @override
   Future<String?> getToken() async {
@@ -220,6 +296,93 @@ class _BlockingClearStorage extends _MemoryStorage {
 }
 
 void main() {
+  test(
+    'knowledge scope is absent throughout organization token transition',
+    () async {
+      final repository = _SwitchingRepository();
+      final storage = _MemoryStorage();
+      final container = ProviderContainer(
+        overrides: [
+          authProvider.overrideWith(
+            (ref) => AuthNotifier(
+              repository,
+              storage,
+              autoCheckAuth: false,
+              isDefinitelyOffline: () async => false,
+              onOrganizationSwitching: (switching) {
+                ref
+                    .read(authOrganizationSwitchCountProvider.notifier)
+                    .update((count) => switching ? count + 1 : count - 1);
+              },
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final auth = container.read(authProvider.notifier);
+      await auth.checkAuth();
+      expect(container.read(knowledgeAccessScopeProvider)?.organizationId, 2);
+      final operation = auth.switchOrganization(3);
+      await repository.started.future;
+      expect(container.read(authProvider).user?.currentOrganizationId, 2);
+      expect(container.read(knowledgeAccessScopeProvider), isNull);
+      repository.finish.complete();
+      await operation;
+      expect(container.read(knowledgeAccessScopeProvider)?.organizationId, 3);
+    },
+  );
+
+  test(
+    'late organization switch cannot overwrite a newer organization token',
+    () async {
+      final storage = _MemoryStorage();
+      final transport = _DelayedOrganizationTransport();
+      final auth = AuthNotifier(
+        AuthRepository(transport.build(), storage),
+        storage,
+        autoCheckAuth: false,
+        isDefinitelyOffline: () async => false,
+      );
+      addTearDown(auth.dispose);
+      await auth.checkAuth();
+      expect(auth.state.user?.currentOrganizationId, 2);
+      final oldSwitch = auth.switchOrganization(3);
+      await transport.started.future;
+      await auth.switchOrganization(4);
+      expect(auth.state.user?.currentOrganizationId, 4);
+      expect(storage.token, 'token-4');
+      transport.finish.complete();
+      await oldSwitch;
+      expect(auth.state.user?.currentOrganizationId, 4);
+      expect(storage.token, 'token-4');
+    },
+  );
+
+  test(
+    'late organization switch cannot restore a token after logout',
+    () async {
+      final storage = _MemoryStorage();
+      final transport = _DelayedOrganizationTransport();
+      final auth = AuthNotifier(
+        AuthRepository(transport.build(), storage),
+        storage,
+        autoCheckAuth: false,
+        isDefinitelyOffline: () async => false,
+      );
+      addTearDown(auth.dispose);
+      await auth.checkAuth();
+      final oldSwitch = auth.switchOrganization(3);
+      await transport.started.future;
+      await auth.logout();
+      expect(auth.state, isA<AuthUnauthenticated>());
+      expect(storage.token, isNull);
+      transport.finish.complete();
+      await oldSwitch;
+      expect(auth.state, isA<AuthUnauthenticated>());
+      expect(storage.token, isNull);
+    },
+  );
+
   test('refreshed startup session restores after an offline restart', () async {
     final storage = _MemoryStorage();
     final notifier = AuthNotifier(

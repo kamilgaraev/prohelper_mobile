@@ -215,10 +215,46 @@ void main() {
 
       expect(user.serverId, 7);
       expect(await storage.getToken(), 'organization-token');
+      expect(
+        adapter.requests[1].headers['Authorization'],
+        'Bearer organization-token',
+      );
+      expect(adapter.requests[1].extra['skip_auth'], isTrue);
       expect(adapter.requests.map((request) => request.path), [
         '/auth/switch-organization',
         '/auth/me',
       ]);
+    },
+  );
+
+  test(
+    'switch organization does not persist the token until its profile is verified',
+    () async {
+      final adapter =
+          _AuthHttpAdapter()
+            ..responses.add(
+              _AdapterResponse(
+                statusCode: 200,
+                body: '{"data":{"token":"organization-token"}}',
+              ),
+            )
+            ..responses.add(
+              _AdapterResponse(
+                statusCode: 200,
+                body: '{"data":${_userJson()}}',
+              ),
+            );
+      final storage = _MemorySecureStorage()..token = 'old-token';
+      final repository = AuthRepository(_dio(adapter), storage);
+      await expectLater(
+        repository.switchOrganization(4),
+        throwsA(isA<ApiException>()),
+      );
+      expect(await storage.getToken(), 'old-token');
+      expect(
+        adapter.requests[1].headers['Authorization'],
+        'Bearer organization-token',
+      );
     },
   );
 

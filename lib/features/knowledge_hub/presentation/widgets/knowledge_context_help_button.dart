@@ -18,9 +18,17 @@ class KnowledgeContextHelpButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return OutlinedButton.icon(
-      onPressed: () => Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => KnowledgeHubScreen(contextKey: contextKey)),
-      ),
+      onPressed:
+          () => Navigator.of(context).push(
+            MaterialPageRoute(
+              builder:
+                  (_) => KnowledgeHubScreen(
+                    contextKey: contextKey,
+                    moduleSlug: moduleSlug,
+                    permissionKey: permissionKey,
+                  ),
+            ),
+          ),
       icon: const Icon(Icons.help_outline_rounded),
       label: Text(label),
     );

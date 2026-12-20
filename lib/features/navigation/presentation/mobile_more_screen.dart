@@ -98,8 +98,8 @@ class MobileMoreScreen extends ConsumerWidget {
             subtitle: 'Подсказки по работе в системе.',
             items: [
               _MoreActionItem(
-                title: 'Помощник МОСТ',
-                subtitle: 'Задайте вопрос и получите короткий ответ',
+                title: 'База знаний',
+                subtitle: 'Инструкции по работе в системе',
                 icon: Icons.menu_book_outlined,
                 onTap:
                     () => Navigator.of(context).push(
