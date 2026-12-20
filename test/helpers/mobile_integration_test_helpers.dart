@@ -166,7 +166,10 @@ class TestAuthRepository extends AuthRepository {
   }
 
   @override
-  Future<User> switchOrganization(int organizationId) async => _user;
+  Future<User> switchOrganization(
+    int organizationId, {
+    bool Function()? canCommit,
+  }) async => _user;
 
   @override
   Future<void> logout({String? installationId}) async {
