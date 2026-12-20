@@ -14,6 +14,7 @@ import 'package:prohelpers_mobile/features/dashboard/data/dashboard_repository.d
 import 'package:prohelpers_mobile/features/dashboard/data/dashboard_widget_model.dart';
 import 'package:prohelpers_mobile/features/dashboard/presentation/controllers/dashboard_controller.dart';
 import 'package:prohelpers_mobile/features/dashboard/presentation/dashboard_screen.dart';
+import 'package:prohelpers_mobile/features/most_assistant/presentation/most_assistant_home_screen.dart';
 import 'package:prohelpers_mobile/features/notifications/data/notification_model.dart';
 import 'package:prohelpers_mobile/features/notifications/data/notifications_repository.dart';
 import 'package:prohelpers_mobile/features/modules/data/mobile_module_model.dart';
@@ -22,6 +23,8 @@ import 'package:prohelpers_mobile/features/project_management/presentation/proje
 import 'package:prohelpers_mobile/features/projects/data/project_model.dart';
 import 'package:prohelpers_mobile/features/projects/data/projects_repository.dart';
 import 'package:prohelpers_mobile/features/projects/domain/projects_provider.dart';
+
+import '../../../helpers/mobile_integration_test_helpers.dart';
 
 class _NavigatorPushObserver extends NavigatorObserver {
   int pushCount = 0;
@@ -280,6 +283,56 @@ void main() {
     expect(observer.pushCount, 1);
     expect(find.byType(ProjectManagementScreen), findsOneWidget);
   });
+
+  testWidgets(
+    'карточка МОСТ открывает новый список диалогов через реестр маршрутов',
+    (tester) async {
+      final responses =
+          TestDioResponseQueue()..respond(
+            'GET',
+            '/most-assistant/conversations',
+            {'success': true, 'data': []},
+          );
+      final widgets =
+          MostTestData.dashboardWidgets()
+              .where((widget) => widget.route == 'ai_assistant')
+              .toList();
+      await pumpMostWidget(
+        tester,
+        const DashboardScreen(),
+        overrides: mostCoreOverrides(
+          selectedProject: MostTestData.project(),
+          dashboardWidgets: widgets,
+          dio: responses.buildDio(),
+        ),
+      );
+      final card = find.text('Module ai_assistant');
+      expect(card, findsOneWidget);
+      await tester.ensureVisible(card);
+      await tester.tap(card);
+      await tester.pumpAndSettle();
+      expect(find.byType(MostAssistantHomeScreen), findsOneWidget);
+      expect(find.text('Здесь появятся ваши диалоги.'), findsOneWidget);
+      expect(find.text('Баланс сервисов'), findsNothing);
+      expect(
+        responses.requests.where(
+          (request) =>
+              request.method == 'GET' &&
+              request.path == '/most-assistant/conversations',
+        ),
+        hasLength(1),
+      );
+      expect(
+        responses.requests.where(
+          (request) => request.path.startsWith('/ai-assistant/'),
+        ),
+        isEmpty,
+      );
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.byType(DashboardScreen), findsOneWidget);
+    },
+  );
 
   testWidgets('кнопка уведомлений сообщает действие и количество', (
     tester,
