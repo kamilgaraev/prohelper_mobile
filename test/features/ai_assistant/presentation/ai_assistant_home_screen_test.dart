@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -14,6 +16,8 @@ const conversation = '01930000-0000-7000-8000-000000000001';
 class _Repository extends MostChatRepository {
   _Repository() : super(Dio());
   int creates = 0;
+  Completer<void>? createGate;
+  CancelToken? creationToken;
   final item = MostConversation(conversation, DateTime.utc(2026, 12, 20));
   @override
   Future<List<MostConversation>> conversations(CancelToken cancel) async => [
@@ -22,6 +26,8 @@ class _Repository extends MostChatRepository {
   @override
   Future<MostConversation> create(CancelToken cancel) async {
     creates++;
+    creationToken = cancel;
+    await createGate?.future;
     return item;
   }
 
@@ -67,4 +73,45 @@ void main() {
     );
     await tester.pumpWidget(const SizedBox.shrink());
   });
+  testWidgets(
+    'organization switch cancels in-flight creation without opening another scope',
+    (tester) async {
+      final repository = _Repository()..createGate = Completer<void>();
+      final current = StateProvider<MostChatScope?>((ref) => scope);
+      final container = ProviderContainer(
+        overrides: [
+          mostChatScopeProvider.overrideWith((ref) => ref.watch(current)),
+          mostChatRepositoryProvider.overrideWithValue(repository),
+          mostPendingStoreProvider.overrideWithValue(_Store()),
+        ],
+      );
+      addTearDown(container.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(home: AiAssistantHomeScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Новый чат'));
+      await tester.pump();
+      expect(repository.creates, 1);
+      expect(
+        container.read(mostConversationCreationProvider(scope)).isLoading,
+        isTrue,
+      );
+      container.read(current.notifier).state = (
+        user: 1,
+        organization: 3,
+        session: 'new',
+        version: 2,
+      );
+      await tester.pump();
+      expect(repository.creationToken?.isCancelled, isTrue);
+      repository.createGate!.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(AiAssistantChatScreen), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 }

@@ -99,7 +99,8 @@ class MostMessage {
 }
 
 class MostPendingInput {
-  const MostPendingInput(this.id, this.text);
+  const MostPendingInput(this.id, this.text, {this.rejectionStatus});
   final String id;
   final String text;
+  final int? rejectionStatus;
 }

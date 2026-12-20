@@ -39,12 +39,61 @@ final mostConversationsProvider = FutureProvider.autoDispose
       return ref.watch(mostChatRepositoryProvider).conversations(cancel);
     });
 
+final mostConversationCreationProvider = StateNotifierProvider.autoDispose
+    .family<
+      MostConversationCreationNotifier,
+      AsyncValue<MostConversation?>,
+      MostChatScope
+    >((ref, scope) {
+      final notifier = MostConversationCreationNotifier(
+        ref.watch(mostChatRepositoryProvider),
+        () => ref.invalidate(mostConversationsProvider(scope)),
+      );
+      if (ref.watch(mostChatScopeProvider) != scope) notifier.revoke();
+      return notifier;
+    });
+
+class MostConversationCreationNotifier
+    extends StateNotifier<AsyncValue<MostConversation?>> {
+  MostConversationCreationNotifier(this._repository, this._onCreated)
+    : super(const AsyncData(null));
+  final MostChatRepository _repository;
+  final void Function() _onCreated;
+  final _cancel = CancelToken();
+  bool get _valid => mounted && !_cancel.isCancelled;
+
+  Future<MostConversation?> create() async {
+    if (!_valid || state.isLoading) return null;
+    state = const AsyncLoading();
+    try {
+      final created = await _repository.create(_cancel);
+      if (!_valid) return null;
+      state = AsyncData(created);
+      _onCreated();
+      return created;
+    } catch (error, stack) {
+      if (_valid) state = AsyncError(error, stack);
+      return null;
+    }
+  }
+
+  void revoke() {
+    _cancel.cancel();
+    if (mounted) state = const AsyncData(null);
+  }
+
+  @override
+  void dispose() {
+    _cancel.cancel();
+    super.dispose();
+  }
+}
+
 class MostChatState {
   const MostChatState({
     this.messages = const [],
     this.turns = const [],
     this.pending,
-    this.pendingRejected = false,
     this.busy = true,
     this.loaded = false,
     this.blocked = false,
@@ -53,7 +102,8 @@ class MostChatState {
   final List<MostMessage> messages;
   final List<MostTurn> turns;
   final MostPendingInput? pending;
-  final bool pendingRejected;
+  bool get pendingRejected =>
+      const {410, 422}.contains(pending?.rejectionStatus);
   final bool busy;
   final bool loaded;
   final bool blocked;
@@ -68,10 +118,7 @@ final mostChatProvider = StateNotifierProvider.autoDispose
         ref.watch(mostPendingStoreProvider),
         key,
       );
-      ref.listen(mostChatScopeProvider, (_, next) {
-        if (next != key.scope) notifier.revoke();
-      });
-      if (ref.read(mostChatScopeProvider) != key.scope) {
+      if (ref.watch(mostChatScopeProvider) != key.scope) {
         notifier.revoke();
       } else {
         unawaited(notifier.initialize());
@@ -93,7 +140,6 @@ class MostChatNotifier extends StateNotifier<MostChatState> {
   MostPendingInput? _pending;
   bool _busy = true;
   bool _pendingLoaded = false;
-  bool _pendingRejected = false;
   bool _loaded = false;
   bool _blocked = false;
   String? _error;
@@ -107,7 +153,6 @@ class MostChatNotifier extends StateNotifier<MostChatState> {
       messages: List.unmodifiable(_messages),
       turns: List.unmodifiable(_turns),
       pending: _pending,
-      pendingRejected: _pendingRejected,
       busy: _busy,
       loaded: _loaded,
       blocked: _blocked,
@@ -142,15 +187,15 @@ class MostChatNotifier extends StateNotifier<MostChatState> {
       await _store.clear(_owner, _key.id);
       if (!_valid) return;
       _pending = null;
-      _pendingRejected = false;
     }
     _loaded = true;
-    if (!_pendingRejected) _error = null;
+    _error = _rejectionMessage;
   }
 
   Future<void> refresh() async {
     if (!_valid || _busy) return;
     _busy = true;
+    _emit();
     try {
       await _refresh();
     } catch (error) {
@@ -160,11 +205,11 @@ class MostChatNotifier extends StateNotifier<MostChatState> {
     }
   }
 
-  Future<bool> send(String text) async {
+  Future<bool> send(String text, {bool replaceRejected = false}) async {
     if (!_valid ||
         _busy ||
         !_loaded ||
-        _pending != null ||
+        (_pending != null && !(replaceRejected && state.pendingRejected)) ||
         state.active ||
         text.trim().isEmpty) {
       return false;
@@ -184,7 +229,7 @@ class MostChatNotifier extends StateNotifier<MostChatState> {
   }
 
   Future<void> retryPending() async {
-    if (!_valid || _busy || _pending == null) return;
+    if (!_valid || _busy || _pending == null || state.pendingRejected) return;
     _busy = true;
     _emit();
     try {
@@ -200,42 +245,34 @@ class MostChatNotifier extends StateNotifier<MostChatState> {
 
   Future<void> _acceptPending({required bool checkExisting}) async {
     final input = _pending!;
-    final existing =
-        checkExisting
-            ? await _repository.inputStatus(_key.id, input.id, _cancel)
-            : null;
-    if (!_valid) return;
-    MostTurn turn;
+    MostTurn? turn;
     try {
-      turn = existing ?? await _repository.accept(_key.id, input, _cancel);
+      turn =
+          checkExisting
+              ? await _repository.inputStatus(_key.id, input.id, _cancel)
+              : null;
+      if (!_valid) return;
+      turn ??= await _repository.accept(_key.id, input, _cancel);
     } on DioException catch (error) {
-      if (error.response?.statusCode == 422) _pendingRejected = true;
-      rethrow;
+      final status = error.response?.statusCode;
+      if (!_valid || (status != 410 && status != 422)) rethrow;
+      turn = await _repository.inputStatus(_key.id, input.id, _cancel);
+      if (!_valid) return;
+      if (turn == null) {
+        final rejected = MostPendingInput(
+          input.id,
+          input.text,
+          rejectionStatus: status,
+        );
+        _pending = rejected;
+        await _store.save(_owner, _key.id, rejected);
+        rethrow;
+      }
     }
     if (!_valid) return;
-    _pendingRejected = false;
-    _turns = [turn, ..._turns.where((item) => item.id != turn.id)];
+    final accepted = turn;
+    _turns = [accepted, ..._turns.where((item) => item.id != accepted.id)];
     await _refresh();
-  }
-
-  Future<String?> editRejected() async {
-    if (!_valid || _busy || !_pendingRejected || _pending == null) return null;
-    final text = _pending!.text;
-    _busy = true;
-    _emit();
-    try {
-      await _store.clear(_owner, _key.id);
-      if (!_valid) return null;
-      _pending = null;
-      _pendingRejected = false;
-      _error = null;
-      return text;
-    } catch (error) {
-      if (_valid) _failure(error);
-      return null;
-    } finally {
-      _finish();
-    }
   }
 
   Future<void> stop(String turnId) async {
@@ -286,15 +323,21 @@ class MostChatNotifier extends StateNotifier<MostChatState> {
       error is DioException &&
       const {401, 403, 404}.contains(error.response?.statusCode);
 
+  String? get _rejectionMessage => switch (_pending?.rejectionStatus) {
+    410 =>
+      'Срок повторной отправки истёк. Проверьте сообщение и отправьте заново.',
+    422 => 'Сервер отклонил сообщение. Проверьте текст.',
+    _ => null,
+  };
+
   void _failure(Object error) {
     if (_accessDenied(error)) {
       revoke();
       return;
     }
     _error =
-        error is DioException && error.response?.statusCode == 422
-            ? 'Сервер отклонил сообщение. Проверьте текст.'
-            : 'Не удалось связаться с помощником. Повторите попытку.';
+        _rejectionMessage ??
+        'Не удалось связаться с помощником. Повторите попытку.';
   }
 
   void _finish() {

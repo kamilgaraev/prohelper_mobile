@@ -20,6 +20,7 @@ class AiAssistantChatScreen extends ConsumerStatefulWidget {
 class _ChatState extends ConsumerState<AiAssistantChatScreen> {
   final _text = TextEditingController();
   final _scroll = ScrollController();
+  bool _editingRejected = false;
   @override
   void dispose() {
     _text.dispose();
@@ -52,12 +53,13 @@ class _ChatState extends ConsumerState<AiAssistantChatScreen> {
         _latest();
       }
     });
-    final enabled =
+    final pending = state.pending;
+    final editing = _editingRejected && state.pendingRejected;
+    final canCompose =
         state.loaded &&
         !state.blocked &&
-        !state.busy &&
         !state.active &&
-        state.pending == null;
+        (pending == null || editing);
     return Scaffold(
       appBar: AppBar(
         title: const Text('Помощник МОСТ'),
@@ -134,37 +136,39 @@ class _ChatState extends ConsumerState<AiAssistantChatScreen> {
                           ),
                         ),
                       ),
-                    if (state.pending case final input?)
+                    if (pending != null && !editing)
                       Padding(
                         padding: const EdgeInsets.all(12),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            const Text('Ожидает подтверждения отправки'),
+                            Text(
+                              state.pendingRejected
+                                  ? 'Отправка отклонена'
+                                  : 'Ожидает подтверждения отправки',
+                            ),
                             ConstrainedBox(
                               constraints: const BoxConstraints(maxHeight: 100),
                               child: SingleChildScrollView(
-                                child: SelectableText(input.text),
+                                child: SelectableText(pending.text),
                               ),
-                            ),
-                            OutlinedButton(
-                              onPressed:
-                                  state.busy ? null : notifier.retryPending,
-                              child: const Text('Повторить отправку'),
                             ),
                             if (state.pendingRejected)
                               TextButton(
                                 onPressed:
                                     state.busy
                                         ? null
-                                        : () async {
-                                          final text =
-                                              await notifier.editRejected();
-                                          if (mounted && text != null) {
-                                            setState(() => _text.text = text);
-                                          }
-                                        },
+                                        : () => setState(() {
+                                          _editingRejected = true;
+                                          _text.text = pending.text;
+                                        }),
                                 child: const Text('Изменить сообщение'),
+                              )
+                            else
+                              OutlinedButton(
+                                onPressed:
+                                    state.busy ? null : notifier.retryPending,
+                                child: const Text('Повторить отправку'),
                               ),
                           ],
                         ),
@@ -212,7 +216,7 @@ class _ChatState extends ConsumerState<AiAssistantChatScreen> {
                           Expanded(
                             child: TextField(
                               controller: _text,
-                              enabled: enabled,
+                              enabled: canCompose,
                               minLines: 1,
                               maxLines: 6,
                               onChanged: (_) => setState(() {}),
@@ -226,13 +230,21 @@ class _ChatState extends ConsumerState<AiAssistantChatScreen> {
                           IconButton.filled(
                             tooltip: 'Отправить',
                             onPressed:
-                                enabled && _text.text.trim().isNotEmpty
+                                canCompose &&
+                                        !state.busy &&
+                                        _text.text.trim().isNotEmpty
                                     ? () async {
                                       final input = _text.text;
-                                      if (await notifier.send(input) &&
+                                      if (await notifier.send(
+                                            input,
+                                            replaceRejected: editing,
+                                          ) &&
                                           mounted &&
                                           _text.text == input) {
-                                        setState(_text.clear);
+                                        setState(() {
+                                          _editingRejected = false;
+                                          _text.clear();
+                                        });
                                         _latest();
                                       }
                                     }

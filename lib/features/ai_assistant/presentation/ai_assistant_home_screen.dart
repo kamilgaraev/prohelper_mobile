@@ -1,31 +1,22 @@
-import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:intl/intl.dart';
 
 import '../data/most_chat_models.dart';
-import '../data/most_chat_repository.dart';
 import '../domain/most_chat_provider.dart';
 import 'ai_assistant_chat_screen.dart';
 import 'ai_assistant_menu.dart';
 
-class AiAssistantHomeScreen extends ConsumerStatefulWidget {
+class AiAssistantHomeScreen extends ConsumerWidget {
   const AiAssistantHomeScreen({super.key});
-  @override
-  ConsumerState<AiAssistantHomeScreen> createState() => _HomeState();
-}
 
-class _HomeState extends ConsumerState<AiAssistantHomeScreen> {
-  CancelToken? _creating;
-  String? _error;
-  @override
-  void dispose() {
-    _creating?.cancel();
-    super.dispose();
-  }
-
-  Future<void> _open(MostChatScope scope, MostConversation conversation) async {
-    if (!mounted || ref.read(mostChatScopeProvider) != scope) return;
+  Future<void> _open(
+    BuildContext context,
+    WidgetRef ref,
+    MostChatScope scope,
+    MostConversation conversation,
+  ) async {
+    if (!context.mounted || ref.read(mostChatScopeProvider) != scope) return;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder:
@@ -35,55 +26,31 @@ class _HomeState extends ConsumerState<AiAssistantHomeScreen> {
             ),
       ),
     );
-    if (mounted && ref.read(mostChatScopeProvider) == scope) {
+    if (context.mounted && ref.read(mostChatScopeProvider) == scope) {
       ref.invalidate(mostConversationsProvider(scope));
     }
   }
 
-  Future<void> _create(MostChatScope scope) async {
-    if (_creating != null) return;
-    final cancel = CancelToken();
-    setState(() {
-      _creating = cancel;
-      _error = null;
-    });
-    try {
-      final conversation = await ref
-          .read(mostChatRepositoryProvider)
-          .create(cancel);
-      if (!cancel.isCancelled &&
-          mounted &&
-          ref.read(mostChatScopeProvider) == scope) {
-        ref.invalidate(mostConversationsProvider(scope));
-        await _open(scope, conversation);
-      }
-    } catch (_) {
-      if (!cancel.isCancelled && mounted) {
-        setState(
-          () =>
-              _error =
-                  'Не удалось создать чат. Обновите список перед повтором.',
-        );
-      }
-    } finally {
-      if (mounted && identical(_creating, cancel)) {
-        setState(() => _creating = null);
-      }
+  Future<void> _create(
+    BuildContext context,
+    WidgetRef ref,
+    MostChatScope scope,
+  ) async {
+    final conversation =
+        await ref
+            .read(mostConversationCreationProvider(scope).notifier)
+            .create();
+    if (conversation == null ||
+        !context.mounted ||
+        ref.read(mostChatScopeProvider) != scope) {
+      return;
     }
+    await _open(context, ref, scope, conversation);
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final scope = ref.watch(mostChatScopeProvider);
-    ref.listen(mostChatScopeProvider, (previous, next) {
-      if (previous != next) {
-        _creating?.cancel();
-        setState(() {
-          _creating = null;
-          _error = null;
-        });
-      }
-    });
     if (scope == null) {
       return Scaffold(
         appBar: AppBar(title: const Text('Помощник МОСТ')),
@@ -93,6 +60,7 @@ class _HomeState extends ConsumerState<AiAssistantHomeScreen> {
       );
     }
     final list = ref.watch(mostConversationsProvider(scope));
+    final creation = ref.watch(mostConversationCreationProvider(scope));
     return Scaffold(
       appBar: AppBar(
         title: const Text('Помощник МОСТ'),
@@ -106,16 +74,24 @@ class _HomeState extends ConsumerState<AiAssistantHomeScreen> {
               child: SizedBox(
                 width: double.infinity,
                 child: FilledButton.icon(
-                  onPressed: _creating == null ? () => _create(scope) : null,
+                  onPressed:
+                      creation.isLoading
+                          ? null
+                          : () => _create(context, ref, scope),
                   icon: const Icon(Icons.add),
                   label: const Text('Новый чат'),
                 ),
               ),
             ),
-            if (_error != null)
+            if (creation.hasError)
               Padding(
                 padding: const EdgeInsets.all(12),
-                child: Semantics(liveRegion: true, child: Text(_error!)),
+                child: Semantics(
+                  liveRegion: true,
+                  child: const Text(
+                    'Не удалось создать чат. Обновите список перед повтором.',
+                  ),
+                ),
               ),
             Expanded(
               child: list.when(
@@ -172,7 +148,8 @@ class _HomeState extends ConsumerState<AiAssistantHomeScreen> {
                                       'Диалог от ${DateFormat('dd.MM.yyyy HH:mm').format(item.updatedAt.toLocal())}',
                                     ),
                                     trailing: const Icon(Icons.chevron_right),
-                                    onTap: () => _open(scope, item),
+                                    onTap:
+                                        () => _open(context, ref, scope, item),
                                   );
                                 },
                               ),

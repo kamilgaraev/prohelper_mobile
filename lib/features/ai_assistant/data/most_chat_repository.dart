@@ -191,7 +191,11 @@ class MostPendingStore {
     final raw = await _storage.read(key: _key(owner, conversation));
     if (raw == null) return null;
     final data = jsonDecode(raw) as Map<String, dynamic>;
-    return MostPendingInput(data['id'] as String, data['text'] as String);
+    return MostPendingInput(
+      data['id'] as String,
+      data['text'] as String,
+      rejectionStatus: data['rejection_status'] as int?,
+    );
   }
 
   Future<void> save(
@@ -200,7 +204,12 @@ class MostPendingStore {
     MostPendingInput input,
   ) => _storage.write(
     key: _key(owner, conversation),
-    value: jsonEncode({'id': input.id, 'text': input.text}),
+    value: jsonEncode({
+      'id': input.id,
+      'text': input.text,
+      if (input.rejectionStatus != null)
+        'rejection_status': input.rejectionStatus,
+    }),
   );
   Future<void> clear(String owner, String conversation) =>
       _storage.delete(key: _key(owner, conversation));
