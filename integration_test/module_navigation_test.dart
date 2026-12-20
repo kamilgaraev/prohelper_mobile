@@ -1,7 +1,7 @@
-﻿import 'package:flutter/widgets.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/presentation/ai_assistant_home_screen.dart';
+import 'package:prohelpers_mobile/features/most_assistant/presentation/most_assistant_home_screen.dart';
 import 'package:prohelpers_mobile/features/brigades/presentation/brigades_screen.dart';
 import 'package:prohelpers_mobile/features/budget_estimates/presentation/budget_estimates_screen.dart';
 import 'package:prohelpers_mobile/features/catalog_management/presentation/catalog_management_screen.dart';
@@ -35,11 +35,18 @@ void main() {
   testWidgets('dashboard cards open every active mobile module', (
     tester,
   ) async {
+    final responses =
+        TestDioResponseQueue()..respond(
+          'GET',
+          '/most-assistant/conversations',
+          {'success': true, 'data': []},
+        );
     await pumpMostWidget(
       tester,
       const DashboardScreen(),
       overrides: mostCoreOverrides(
         selectedProject: MostTestData.project(),
+        dio: responses.buildDio(),
       ),
     );
 
@@ -47,6 +54,17 @@ void main() {
 
     for (final entry in _navigationTargets.entries) {
       await _openDashboardModule(tester, entry.key, entry.value);
+      if (entry.key == 'ai_assistant') {
+        expect(find.text('Здесь появятся ваши диалоги.'), findsOneWidget);
+        expect(
+          responses.requests.any(
+            (request) =>
+                request.method == 'GET' &&
+                request.path == '/most-assistant/conversations',
+          ),
+          isTrue,
+        );
+      }
       await tester.binding.handlePopRoute();
       await tester.pump(const Duration(milliseconds: 350));
       await tester.pump();
@@ -61,7 +79,7 @@ const _navigationTargets = <String, Type>{
   'site_request_approvals': SiteRequestsScreen,
   'warehouse': WarehouseScreen,
   'schedule': ScheduleScreen,
-  'ai_assistant': AiAssistantHomeScreen,
+  'ai_assistant': MostAssistantHomeScreen,
   'construction_journal': ConstructionJournalScreen,
   'quality-control': QualityControlScreen,
   'safety-management': SafetyScreen,

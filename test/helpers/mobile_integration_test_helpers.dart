@@ -451,6 +451,10 @@ class MostTestData {
         supportedOnMobile: true,
         order: module.index,
         route: module.backendSlug,
+        permissions:
+            module == AppModule.aiAssistant
+                ? const ['ai_assistant.chat']
+                : const [],
       );
     }).toList();
   }
