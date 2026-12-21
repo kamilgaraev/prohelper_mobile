@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
@@ -86,7 +88,7 @@ class LoginScreen extends HookConsumerWidget {
                   minHeight:
                       isKeyboardVisible
                           ? constraints.maxHeight
-                          : constraints.maxHeight - 56,
+                          : math.max(0.0, constraints.maxHeight - 56),
                 ),
                 child: Align(
                   alignment:
