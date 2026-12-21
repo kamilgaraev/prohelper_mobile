@@ -8,6 +8,13 @@ import 'package:prohelpers_mobile/core/network/dio_client.dart';
 import 'package:prohelpers_mobile/core/providers/module_provider.dart';
 import 'package:prohelpers_mobile/core/services/permission_service.dart';
 import 'package:prohelpers_mobile/core/storage/secure_storage_service.dart';
+import 'package:prohelpers_mobile/core/storage/entity_snapshot_provider.dart';
+import 'package:prohelpers_mobile/core/storage/entity_snapshot_service.dart';
+import 'package:prohelpers_mobile/core/storage/entity_snapshot_store.dart';
+import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_provider.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_store.dart';
 import 'package:prohelpers_mobile/core/theme/pro_theme.dart';
 import 'package:prohelpers_mobile/features/auth/data/auth_repository.dart';
 import 'package:prohelpers_mobile/features/auth/data/user_model.dart';
@@ -24,6 +31,8 @@ import 'package:prohelpers_mobile/features/projects/data/projects_repository.dar
 import 'package:prohelpers_mobile/features/projects/domain/projects_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/data/site_request_model.dart';
 
+import 'memory_entity_snapshot_store.dart';
+
 class MemorySecureStorageService extends SecureStorageService {
   MemorySecureStorageService({String? token, int? selectedProjectId})
     : _token = token,
@@ -32,6 +41,23 @@ class MemorySecureStorageService extends SecureStorageService {
   String? _token;
   int? _selectedProjectId;
   List<String> _pinnedMobileActionIds = const [];
+  Map<String, dynamic>? _offlineAuth;
+
+  @override
+  Future<String> ensureSessionId() async => 'integration-session';
+
+  @override
+  Future<void> saveOfflineAuth(Map<String, dynamic> value) async {
+    _offlineAuth = Map.of(value);
+  }
+
+  @override
+  Future<Map<String, dynamic>?> getOfflineAuth() async => _offlineAuth;
+
+  @override
+  Future<void> clearOfflineAuth() async {
+    _offlineAuth = null;
+  }
 
   @override
   Future<String?> getToken() async => _token;
@@ -87,11 +113,16 @@ class TestDioRequest {
 }
 
 class TestDioResponseQueue {
-  final _routes = <String, Object?>{};
+  final _routes = <String, ({Object? data, int statusCode})>{};
   final requests = <TestDioRequest>[];
 
-  void respond(String method, String path, Object? data) {
-    _routes[_key(method, path)] = data;
+  void respond(
+    String method,
+    String path,
+    Object? data, {
+    int statusCode = 200,
+  }) {
+    _routes[_key(method, path)] = (data: data, statusCode: statusCode);
   }
 
   Dio buildDio() {
@@ -133,13 +164,23 @@ class TestDioResponseQueue {
             return;
           }
 
-          handler.resolve(
-            Response<Object?>(
-              requestOptions: options,
-              statusCode: 200,
-              data: _routes[key],
-            ),
+          final route = _routes[key]!;
+          final response = Response<Object?>(
+            requestOptions: options,
+            statusCode: route.statusCode,
+            data: route.data,
           );
+          if (route.statusCode >= 400) {
+            handler.reject(
+              DioException(
+                requestOptions: options,
+                response: response,
+                type: DioExceptionType.badResponse,
+              ),
+            );
+          } else {
+            handler.resolve(response);
+          }
         },
       ),
     );
@@ -340,7 +381,8 @@ List<Override> mostCoreOverrides({
   List<NotificationModel>? notifications,
   Dio? dio,
   UserContext userContext = UserContext.field,
-  Set<String> grantedPermissions = const {},
+  Map<AppModule, Set<String>> modulePermissions = const {},
+  bool isolateLocalStorage = false,
 }) {
   final resolvedStorage =
       storage ??
@@ -376,16 +418,41 @@ List<Override> mostCoreOverrides({
       ),
     ),
     modulesProvider.overrideWith(
-      (ref) => TestModulesNotifier(MostTestData.mobileModules(resolvedModules)),
+      (ref) => TestModulesNotifier(
+        MostTestData.mobileModules(
+          resolvedModules,
+          permissions: modulePermissions,
+        ),
+      ),
     ),
     activeModulesProvider.overrideWith((ref) => resolvedModules),
     permissionServiceProvider.overrideWith(
       (ref) => PermissionService(
         context: userContext,
         activeModules: resolvedModules,
-        grantedPermissions: grantedPermissions,
+        grantedPermissions:
+            modulePermissions.values.expand((values) => values).toSet(),
       ),
     ),
+    if (isolateLocalStorage)
+      entitySnapshotServiceProvider.overrideWith(
+        (ref) async => EntitySnapshotService(
+          store: MemoryEntitySnapshotStore(),
+          resolveOwner: () {
+            final user = ref.read(authProvider).user;
+            if (user == null || user.currentOrganizationId == null) return null;
+            return EntitySnapshotOwner(
+              userId: user.serverId,
+              orgId: user.currentOrganizationId!,
+            );
+          },
+        ),
+      ),
+    if (isolateLocalStorage)
+      syncQueueServiceProvider.overrideWith(
+        (ref) async =>
+            SyncQueueService(store: _EmptySyncStore(), dio: resolvedDio),
+      ),
     dashboardControllerProvider.overrideWith(
       (ref) => TestDashboardController(resolvedDashboardWidgets),
     ),
@@ -446,7 +513,10 @@ class MostTestData {
       ..myRole = 'Foreman';
   }
 
-  static List<MobileModuleModel> mobileModules(Set<AppModule> modules) {
+  static List<MobileModuleModel> mobileModules(
+    Set<AppModule> modules, {
+    Map<AppModule, Set<String>> permissions = const {},
+  }) {
     return modules.map((module) {
       return MobileModuleModel(
         slug: module.backendSlug,
@@ -456,10 +526,7 @@ class MostTestData {
         supportedOnMobile: true,
         order: module.index,
         route: module.backendSlug,
-        permissions:
-            module == AppModule.aiAssistant
-                ? const ['ai_assistant.chat']
-                : const [],
+        permissions: permissions[module]?.toList() ?? const [],
       );
     }).toList();
   }
@@ -556,4 +623,19 @@ class MostTestData {
         SiteRequestTransition(status: 'pending', name: 'Submit'),
       ];
   }
+}
+
+class _EmptySyncStore implements SyncQueueStore {
+  @override
+  Future<List<QueuedSyncOperation>> all() async => [];
+  @override
+  Future<List<QueuedSyncOperation>> due(DateTime now) async => [];
+  @override
+  Future<QueuedSyncOperation?> get(int id) async => null;
+  @override
+  Future<void> delete(int id) async =>
+      throw StateError('Unexpected sync mutation');
+  @override
+  Future<QueuedSyncOperation> put(QueuedSyncOperation operation) async =>
+      throw StateError('Unexpected sync mutation');
 }

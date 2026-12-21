@@ -311,7 +311,9 @@ void main() {
           selectedProject: MostTestData.project(),
           dashboardWidgets: widgets,
           dio: responses.buildDio(),
-          grantedPermissions: {'ai_assistant.chat'},
+          modulePermissions: {
+            AppModule.aiAssistant: {'ai_assistant.chat'},
+          },
         ),
       );
       final card = find.text('Ассистент');
