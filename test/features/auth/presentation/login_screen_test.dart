@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -57,6 +57,27 @@ class _MemorySecureStorage extends SecureStorageService {
 }
 
 void main() {
+  testWidgets('login survives a transient short or zero-height viewport', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await _pumpLogin(tester, repository: _FakeAuthRepository());
+    await tester.enterText(find.byType(TextField).first, 'foreman@test.local');
+
+    for (final height in [40.0, 0.0, 844.0]) {
+      tester.view.physicalSize = Size(390, height);
+      await tester.pump();
+      expect(tester.takeException(), isNull, reason: 'Viewport height $height');
+    }
+
+    expect(find.byType(TextFormField), findsNWidgets(2));
+    expect(find.text('foreman@test.local'), findsOneWidget);
+    expect(find.text('Войти'), findsOneWidget);
+  });
+
   testWidgets('login brand header uses Russian product tagline', (
     tester,
   ) async {
@@ -77,7 +98,10 @@ void main() {
 
     expect(find.text('Введите адрес электронной почты'), findsOneWidget);
     expect(find.text('Введите пароль'), findsOneWidget);
-    expect(find.text('Введите адрес электронной почты и пароль.'), findsNothing);
+    expect(
+      find.text('Введите адрес электронной почты и пароль.'),
+      findsNothing,
+    );
     expect(repository.loginCalls, 0);
   });
 
