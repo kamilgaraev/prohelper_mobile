@@ -26,7 +26,9 @@ TAG_PATTERN = re.compile(
 
 
 class RuStoreError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, http_status: int | None = None):
+        super().__init__(message)
+        self.http_status = http_status
 
 
 @dataclass(frozen=True)
@@ -409,7 +411,66 @@ class RuStoreClient:
             raise RuStoreError("RuStore не вернул токен авторизации")
         self.token = token
 
+    def draft_ids(self) -> list[int]:
+        page_size = 100
+        draft_ids: set[int] = set()
+        for testing_type in ("ALL", "BETA"):
+            query = urllib.parse.urlencode({
+                "versionStatuses": "DRAFT",
+                "filterTestingType": testing_type,
+                "page": 0,
+                "size": page_size,
+            })
+            try:
+                body = self._json_request("GET", f"{self.application_path}/version?{query}")
+            except RuStoreError as error:
+                http_status = error.http_status
+                status = f", HTTP {http_status}" if type(http_status) is int and 100 <= http_status <= 599 else ""
+                raise RuStoreError(f"Не удалось получить список DRAFT RuStore ({testing_type}{status})") from None
+            except (OSError, http.client.HTTPException):
+                raise RuStoreError(f"Не удалось получить список DRAFT RuStore ({testing_type})") from None
+            invalid_list = f"RuStore вернул некорректный или неполный список DRAFT ({testing_type})"
+            if not isinstance(body, dict):
+                raise RuStoreError(f"{invalid_list}: body имеет тип {type(body).__name__}")
+            content = body.get("content")
+            if not isinstance(content, list):
+                raise RuStoreError(f"{invalid_list}: content имеет тип {type(content).__name__}")
+            if len(content) > page_size:
+                raise RuStoreError(f"{invalid_list}: len(content)={len(content)}, pageSize={page_size}")
+            expected_metadata = {
+                "pageNumber": 0,
+                "pageSize": page_size,
+                "totalElements": len(content),
+                "totalPages": 1 if content else 0,
+            }
+            for key, expected in expected_metadata.items():
+                actual = body.get(key)
+                if type(actual) is not int:
+                    raise RuStoreError(f"{invalid_list}: {key} имеет тип {type(actual).__name__}")
+                if actual != expected:
+                    raise RuStoreError(f"{invalid_list}: {key}={actual}, ожидается {expected}; len(content)={len(content)}")
+            page_ids: set[int] = set()
+            for record in content:
+                if not isinstance(record, dict):
+                    raise RuStoreError(f"{invalid_list}: элемент content имеет тип {type(record).__name__}")
+                version_id = record.get("versionId")
+                if type(version_id) is not int or version_id <= 0:
+                    raise RuStoreError(f"{invalid_list}: versionId должен быть положительным целым числом")
+                if record.get("versionStatus") != "DRAFT":
+                    raise RuStoreError(f"{invalid_list}: неожиданное значение поля versionStatus")
+                if version_id in page_ids:
+                    raise RuStoreError(f"{invalid_list}: повтор versionId")
+                page_ids.add(version_id)
+            draft_ids.update(page_ids)
+        return sorted(draft_ids)
+
     def create_draft(self, payload: dict[str, Any]) -> int:
+        draft_ids = self.draft_ids()
+        if draft_ids:
+            raise RuStoreError(
+                "Создание черновика заблокировано: существуют версии DRAFT "
+                + ", ".join(str(version_id) for version_id in draft_ids)
+            )
         body = self._json_request("POST", f"{self.application_path}/version", payload)
         if not isinstance(body, int) or body <= 0:
             raise RuStoreError("RuStore не вернул корректный идентификатор версии")
@@ -521,7 +582,13 @@ class RuStoreClient:
         except urllib.error.URLError as error:
             reason_type = type(error.reason).__name__
             raise RuStoreError(f"Не удалось подключиться к RuStore ({reason_type})") from error
-        return require_ok(self._decode_response(status, response_body))
+        try:
+            body = require_ok(self._decode_response(status, response_body))
+        except RuStoreError as error:
+            raise RuStoreError(str(error), http_status=status) from error
+        if not 200 <= status < 300:
+            raise RuStoreError(f"RuStore вернул HTTP {status} при коде OK", http_status=status)
+        return body
 
     @staticmethod
     def _decode_response(status: int, response_body: bytes) -> dict[str, Any]:
@@ -560,7 +627,9 @@ def submit_release(args: argparse.Namespace) -> None:
     version = parse_release_tag(args.tag)
     resume_uploaded = getattr(args, "resume_uploaded", False)
     inspect_only = getattr(args, "inspect_only", False)
-    if (resume_uploaded or inspect_only) and (type(args.version_id) is not int or args.version_id <= 0):
+    if args.version_id is not None and (type(args.version_id) is not int or args.version_id <= 0):
+        raise RuStoreError("ID черновика RuStore должен быть положительным целым числом")
+    if resume_uploaded and args.version_id is None:
         raise RuStoreError("Для продолжения загруженного AAB нужен положительный ID черновика")
     if resume_uploaded:
         verified_upload_source(args)
@@ -575,7 +644,12 @@ def submit_release(args: argparse.Namespace) -> None:
     client.authenticate()
     version_id = args.version_id
     if inspect_only:
-        inspect_draft(client, version_id)
+        if version_id is None:
+            report = {"drafts": [{"versionId": draft_id, "versionStatus": "DRAFT"}
+                                 for draft_id in client.draft_ids()]}
+            print(json.dumps(report, ensure_ascii=False), flush=True)
+        else:
+            inspect_draft(client, version_id)
         return
     if version_id is None:
         version_id = client.create_draft(
