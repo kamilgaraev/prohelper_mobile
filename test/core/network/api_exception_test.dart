@@ -1,4 +1,4 @@
-﻿import 'dart:io';
+import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -23,6 +23,32 @@ void main() {
     );
 
     expect(exception.message, 'Сессия истекла. Выполните вход заново.');
+  });
+
+  test('normalizes independent organization service authorization errors', () {
+    for (final (code, status, expected) in [
+      (
+        'ai_assistant.access_denied',
+        403,
+        'Недостаточно прав для этого действия.',
+      ),
+      ('ai_assistant.unauthorized', 401, 'Пользователь не авторизован.'),
+    ]) {
+      final request = RequestOptions(path: '/ai-assistant/documents/settings');
+      final exception = ApiException.fromDio(
+        DioException(
+          requestOptions: request,
+          response: Response<dynamic>(
+            requestOptions: request,
+            statusCode: status,
+            data: {'message': code},
+          ),
+          type: DioExceptionType.badResponse,
+        ),
+      );
+      expect(exception.message, expected);
+      expect(exception.statusCode, status);
+    }
   });
 
   test('explains certificate failures caused by incorrect device date', () {

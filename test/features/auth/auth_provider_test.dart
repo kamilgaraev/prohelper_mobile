@@ -5,7 +5,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:prohelpers_mobile/features/auth/domain/auth_session_provider.dart';
 import 'package:prohelpers_mobile/features/knowledge_hub/domain/knowledge_hub_provider.dart';
+import 'package:prohelpers_mobile/features/most_assistant/domain/most_chat_provider.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
+import 'package:prohelpers_mobile/core/models/user_context.dart';
+import 'package:prohelpers_mobile/core/providers/module_provider.dart';
+import 'package:prohelpers_mobile/core/services/permission_service.dart';
 import 'package:prohelpers_mobile/core/storage/secure_storage_service.dart';
 import 'package:prohelpers_mobile/features/auth/data/auth_repository.dart';
 import 'package:prohelpers_mobile/features/auth/data/user_model.dart';
@@ -297,12 +301,20 @@ class _BlockingClearStorage extends _MemoryStorage {
 
 void main() {
   test(
-    'knowledge scope is absent throughout organization token transition',
+    'chat and knowledge scopes are absent throughout organization token transition',
     () async {
       final repository = _SwitchingRepository();
       final storage = _MemoryStorage();
+      final grants = StateProvider<Set<String>>((ref) => {'ai_assistant.chat'});
       final container = ProviderContainer(
         overrides: [
+          permissionServiceProvider.overrideWith(
+            (ref) => PermissionService(
+              context: UserContext.office,
+              activeModules: {AppModule.aiAssistant},
+              grantedPermissions: ref.watch(grants),
+            ),
+          ),
           authProvider.overrideWith(
             (ref) => AuthNotifier(
               repository,
@@ -322,12 +334,18 @@ void main() {
       final auth = container.read(authProvider.notifier);
       await auth.checkAuth();
       expect(container.read(knowledgeAccessScopeProvider)?.organizationId, 2);
+      expect(container.read(mostChatScopeProvider)?.organization, 2);
       final operation = auth.switchOrganization(3);
       await repository.started.future;
       expect(container.read(authProvider).user?.currentOrganizationId, 2);
       expect(container.read(knowledgeAccessScopeProvider), isNull);
+      expect(container.read(mostChatScopeProvider), isNull);
       repository.finish.complete();
       await operation;
+      expect(container.read(knowledgeAccessScopeProvider)?.organizationId, 3);
+      expect(container.read(mostChatScopeProvider)?.organization, 3);
+      container.read(grants.notifier).state = {};
+      expect(container.read(mostChatScopeProvider), isNull);
       expect(container.read(knowledgeAccessScopeProvider)?.organizationId, 3);
     },
   );

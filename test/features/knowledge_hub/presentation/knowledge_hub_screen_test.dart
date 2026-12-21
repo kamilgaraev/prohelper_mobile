@@ -5,6 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:prohelpers_mobile/core/storage/secure_storage_service.dart';
+import 'package:prohelpers_mobile/core/models/user_context.dart';
+import 'package:prohelpers_mobile/core/providers/module_provider.dart';
+import 'package:prohelpers_mobile/core/services/permission_service.dart';
 import 'package:prohelpers_mobile/features/auth/data/auth_repository.dart';
 import 'package:prohelpers_mobile/features/auth/data/auth_session_identity.dart';
 import 'package:prohelpers_mobile/features/auth/data/user_model.dart';
@@ -15,6 +18,9 @@ import 'package:prohelpers_mobile/features/knowledge_hub/data/knowledge_hub_repo
 import 'package:prohelpers_mobile/features/knowledge_hub/domain/knowledge_hub_provider.dart';
 import 'package:prohelpers_mobile/features/knowledge_hub/presentation/knowledge_hub_screen.dart';
 import 'package:prohelpers_mobile/features/knowledge_hub/presentation/widgets/knowledge_context_help_button.dart';
+
+import 'package:prohelpers_mobile/features/most_assistant/data/most_chat_repository.dart';
+import 'package:prohelpers_mobile/features/most_assistant/presentation/most_assistant_home_screen.dart';
 
 import '../../../helpers/mobile_integration_test_helpers.dart';
 
@@ -84,15 +90,80 @@ Map<String, dynamic> _article(String title, String slug) => {
 };
 Map<String, dynamic> _payload(Object value) => {'success': true, 'data': value};
 
-ProviderContainer _container(KnowledgeHubRepository repository) =>
-    ProviderContainer(
-      overrides: [
-        authProvider.overrideWith((ref) => _Auth()),
-        knowledgeHubRepositoryProvider.overrideWithValue(repository),
-      ],
-    );
+ProviderContainer _container(
+  KnowledgeHubRepository repository, {
+  Set<AppModule> modules = const {},
+  Set<String> grants = const {},
+  MostChatRepository? chatRepository,
+}) => ProviderContainer(
+  overrides: [
+    authProvider.overrideWith((ref) => _Auth()),
+    permissionServiceProvider.overrideWithValue(
+      PermissionService(
+        context: UserContext.office,
+        activeModules: modules,
+        grantedPermissions: grants,
+      ),
+    ),
+    if (chatRepository != null)
+      mostChatRepositoryProvider.overrideWithValue(chatRepository),
+    knowledgeHubRepositoryProvider.overrideWithValue(repository),
+  ],
+);
 
 void main() {
+  testWidgets('ссылка на МОСТ требует активный модуль и право чата', (
+    tester,
+  ) async {
+    for (final (modules, grants) in [
+      (<AppModule>{AppModule.aiAssistant}, <String>{}),
+      (<AppModule>{}, <String>{'ai_assistant.chat'}),
+      (<AppModule>{AppModule.aiAssistant}, <String>{'ai_assistant.chat'}),
+    ]) {
+      final queue =
+          TestDioResponseQueue()
+            ..respond(
+              'GET',
+              '/knowledge-hub/articles',
+              _payload([_article('Инструкция', 'request')]),
+            )
+            ..respond('GET', '/most-assistant/conversations', _payload([]));
+      final dio = queue.buildDio();
+      final container = _container(
+        KnowledgeHubRepository(dio),
+        modules: modules,
+        grants: grants,
+        chatRepository: MostChatRepository(dio),
+      );
+      addTearDown(container.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(home: KnowledgeHubScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Инструкция'), findsOneWidget);
+      final canChat = modules.isNotEmpty && grants.isNotEmpty;
+      expect(
+        find.text('Открыть помощника МОСТ'),
+        canChat ? findsOneWidget : findsNothing,
+      );
+      if (canChat) {
+        await tester.tap(find.text('Открыть помощника МОСТ'));
+        await tester.pumpAndSettle();
+        expect(find.byType(MostAssistantHomeScreen), findsOneWidget);
+        expect(find.text('Здесь появятся ваши диалоги.'), findsOneWidget);
+      }
+      expect(queue.requests.map((r) => r.path), [
+        '/knowledge-hub/articles',
+        if (canChat) '/most-assistant/conversations',
+      ]);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    }
+  });
+
   testWidgets(
     'контекстная справка открывает список, поиск и обычную статью через штатные GET',
     (tester) async {

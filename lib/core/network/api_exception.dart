@@ -128,23 +128,8 @@ class ApiException implements Exception {
     }
 
     return switch (normalized) {
-      'ai_assistant.access_denied' =>
-        'Недостаточно прав для работы с AI-ассистентом.',
-      'ai_assistant.limit_exceeded' =>
-        'Исчерпан месячный лимит запросов к AI-ассистенту.',
-      'ai_assistant.request_failed' =>
-        'Не удалось выполнить запрос к AI-ассистенту.',
+      'ai_assistant.access_denied' => 'Недостаточно прав для этого действия.',
       'ai_assistant.unauthorized' => 'Пользователь не авторизован.',
-      'ai_assistant.organization_not_found' =>
-        'Организация для AI-ассистента не найдена.',
-      'ai_assistant.conversation_not_found' =>
-        'Диалог не найден или недоступен.',
-      'ai_assistant.load_conversations_failed' =>
-        'Не удалось загрузить список диалогов.',
-      'ai_assistant.load_conversation_failed' => 'Не удалось загрузить диалог.',
-      'ai_assistant.delete_conversation_failed' => 'Не удалось удалить диалог.',
-      'ai_assistant.usage_failed' =>
-        'Не удалось получить статистику использования AI-ассистента.',
       _ => _fallbackByStatus(statusCode, fallbackMessage),
     };
   }

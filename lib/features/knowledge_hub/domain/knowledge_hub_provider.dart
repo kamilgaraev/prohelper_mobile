@@ -33,47 +33,6 @@ final knowledgeAccessScopeProvider = Provider<KnowledgeAccessScope?>((ref) {
   );
 });
 
-typedef AssistantKnowledgeArticleScope =
-    ({int userId, int organizationId, String? sessionId});
-
-final assistantKnowledgeArticleScopeProvider =
-    Provider<AssistantKnowledgeArticleScope?>((ref) {
-      if (ref.watch(authOrganizationSwitchCountProvider) > 0) return null;
-      return ref.watch(
-        authProvider.select((state) {
-          if (state is! AuthAuthenticated || state.needsReauthentication) {
-            return null;
-          }
-          final user = state.user;
-          final organizationId = user.currentOrganizationId;
-          if (user.serverId <= 0 ||
-              organizationId == null ||
-              organizationId <= 0) {
-            return null;
-          }
-          return (
-            userId: user.serverId,
-            organizationId: organizationId,
-            sessionId: state.sessionIdentity?.sessionId,
-          );
-        }),
-      );
-    });
-
-final assistantKnowledgeArticleProvider = FutureProvider.autoDispose.family<
-  KnowledgeArticleModel,
-  ({String slug, AssistantKnowledgeArticleScope scope})
->((ref, entry) {
-  if (ref.watch(assistantKnowledgeArticleScopeProvider) != entry.scope) {
-    throw const ApiException('Статья недоступна.');
-  }
-  final cancelToken = CancelToken();
-  ref.onDispose(cancelToken.cancel);
-  return ref
-      .watch(knowledgeHubRepositoryProvider)
-      .fetchAssistantArticle(entry.slug, cancelToken: cancelToken);
-});
-
 class KnowledgeHubState {
   const KnowledgeHubState({
     this.isLoading = false,

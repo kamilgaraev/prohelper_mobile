@@ -50,7 +50,7 @@ String _resolveModuleTitle(String slug, String? rawTitle) {
     'site-requests' => 'Заявки с объекта',
     'basic-warehouse' => 'Склад',
     'schedule-management' => 'График работ',
-    'ai-assistant' => 'AI-ассистент',
+    'ai-assistant' => 'Помощник МОСТ',
     'crm' => 'CRM',
     'tenders' => 'Тендеры',
     'act-reporting' => 'Акты',
@@ -96,8 +96,7 @@ String _resolveModuleDescription(String slug, String? rawDescription) {
     'basic-warehouse' =>
       'Остатки, движения и приемка материалов по организации.',
     'schedule-management' => 'Графики работ, прогресс и задачи по объектам.',
-    'ai-assistant' =>
-      'История диалогов, управленческие вопросы и быстрый доступ к AI-помощнику.',
+    'ai-assistant' => 'Диалоги с помощником МОСТ.',
     'crm' => 'Компании, контакты, лиды и сделки.',
     'tenders' => 'Сроки и статусы участия в тендерах.',
     'act-reporting' => 'Реестр актов и фиксация полевой приёмки.',

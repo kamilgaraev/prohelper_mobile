@@ -125,30 +125,6 @@ class KnowledgeHubRepository {
     }
   }
 
-  Future<List<KnowledgeArticleModel>> fetchTree({
-    String? moduleSlug,
-    String? contextKey,
-  }) async {
-    try {
-      final response = await _dio.get(
-        '/knowledge-hub/tree',
-        queryParameters: _queryParameters({
-          'module_slug': moduleSlug,
-          'context_key': contextKey,
-        }),
-      );
-
-      return MobileApiResponse.dataList(
-        response.data,
-      ).map(KnowledgeArticleModel.fromJson).toList(growable: false);
-    } on DioException catch (error) {
-      throw ApiException.fromDio(
-        error,
-        fallbackMessage: 'Не удалось загрузить структуру базы знаний.',
-      );
-    }
-  }
-
   Future<KnowledgeContextHelpModel> fetchContextHelp({
     required String contextKey,
     String? moduleSlug,
@@ -199,44 +175,6 @@ class KnowledgeHubRepository {
       }
       return article;
     } on DioException catch (error) {
-      throw ApiException.fromDio(
-        error,
-        fallbackMessage: 'Не удалось открыть статью.',
-      );
-    }
-  }
-
-  Future<KnowledgeArticleModel> fetchAssistantArticle(
-    String slug, {
-    CancelToken? cancelToken,
-  }) async {
-    final segment = canonicalKnowledgeArticleSlugSegment(slug);
-    const unavailable = 'Статья недоступна.';
-    if (segment == null) throw const ApiException(unavailable);
-
-    try {
-      final response = await _dio.get(
-        '/ai-assistant/knowledge/articles/$segment',
-        cancelToken: cancelToken,
-        options: Options(followRedirects: false),
-      );
-      final envelope = response.data;
-      if (envelope is! Map ||
-          envelope['success'] != true ||
-          envelope['data'] is! Map) {
-        throw const ApiException(unavailable);
-      }
-      final data = MobileApiResponse.dataMap(envelope);
-      final article = KnowledgeArticleModel.fromJson(data);
-      if (data['slug'] != slug || article.id <= 0) {
-        throw const ApiException(unavailable);
-      }
-      return article;
-    } on DioException catch (error) {
-      final status = error.response?.statusCode;
-      if (status == 401 || status == 403 || status == 404) {
-        throw ApiException(unavailable, statusCode: status);
-      }
       throw ApiException.fromDio(
         error,
         fallbackMessage: 'Не удалось открыть статью.',

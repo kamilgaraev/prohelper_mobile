@@ -3,7 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:prohelpers_mobile/main.dart';
 import 'package:integration_test/integration_test.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/presentation/ai_assistant_home_screen.dart';
+import 'package:prohelpers_mobile/features/most_assistant/presentation/most_assistant_home_screen.dart';
 import 'package:prohelpers_mobile/features/field_catalog/presentation/brigades_screen.dart';
 import 'package:prohelpers_mobile/features/budget_estimates/presentation/budget_estimates_screen.dart';
 import 'package:prohelpers_mobile/features/catalog_management/presentation/catalog_management_screen.dart';
@@ -44,27 +44,11 @@ void registerModuleNavigationTests() {
     tester,
   ) async {
     final responses =
-        TestDioResponseQueue()
-          ..respond('GET', '/ai-assistant/usage', {
-            'success': true,
-            'data': {'used': 0},
-          })
-          ..respond('GET', '/ai-assistant/conversations', {
-            'success': false,
-            'message': _retiredHistoryMessage,
-          }, statusCode: 410)
-          ..respond('GET', '/ai-assistant/credits/balance', {
-            'success': true,
-            'data': {
-              'included_minor': 0,
-              'purchased_minor': 0,
-              'reserved_minor': 0,
-              'available_minor': 0,
-              'total_minor': 0,
-              'packs': [],
-              'charging_enabled': true,
-            },
-          });
+        TestDioResponseQueue()..respond(
+          'GET',
+          '/most-assistant/conversations',
+          {'success': true, 'data': []},
+        );
     await tester.pumpWidget(
       ProviderScope(
         overrides: mostCoreOverrides(
@@ -72,6 +56,7 @@ void registerModuleNavigationTests() {
           modulePermissions: {
             AppModule.siteRequests: {'site_requests.approve'},
             AppModule.brigades: {'brigades.catalog.view'},
+            AppModule.aiAssistant: {'ai_assistant.chat'},
           },
           dio: responses.buildDio(),
           isolateLocalStorage: true,
@@ -96,7 +81,7 @@ void registerModuleNavigationTests() {
     expect(hub, findsOneWidget);
 
     for (final (query, label, screen) in _navigationTargets) {
-      final useSearch = query == 'AI-ассистент' || query == 'Заявки объекта';
+      final useSearch = query == 'Помощник МОСТ' || query == 'Заявки объекта';
       if (useSearch) {
         await _searchFor(tester, hub, search, query);
       }
@@ -136,26 +121,22 @@ void registerModuleNavigationTests() {
           SiteRequestsScope.approvals,
         );
       }
-      if (query == 'AI-ассистент') {
+      if (query == 'Помощник МОСТ') {
         expect(find.text('Помощник МОСТ'), findsOneWidget);
         await _waitUntil(
           tester,
-          () => find.text(_retiredHistoryMessage).evaluate().isNotEmpty,
-          'Retired history explanation must load',
+          () => find.text('Здесь появятся ваши диалоги.').evaluate().isNotEmpty,
+          'New conversation list must load',
         );
-        expect(find.text(_retiredHistoryMessage), findsOneWidget);
+        expect(find.text('Новый чат'), findsOneWidget);
+        expect(find.text('Баланс сервисов'), findsNothing);
         final assistantRequests =
             responses.requests
-                .where((r) => r.path.startsWith('/ai-assistant/'))
+                .where((r) => r.path.startsWith('/most-assistant/'))
                 .toList();
-        expect(
-          assistantRequests.map((r) => '${r.method} ${r.path}'),
-          unorderedEquals([
-            'GET /ai-assistant/usage',
-            'GET /ai-assistant/conversations',
-            'GET /ai-assistant/credits/balance',
-          ]),
-        );
+        expect(assistantRequests.map((r) => '${r.method} ${r.path}'), [
+          'GET /most-assistant/conversations',
+        ]);
       }
       await tester.binding.handlePopRoute();
       await _waitUntil(
@@ -190,11 +171,7 @@ void registerModuleNavigationTests() {
       }
     }
     expect(
-      responses.requests.where(
-        (r) =>
-            r.path.startsWith('/most-assistant/') ||
-            (r.path.startsWith('/ai-assistant/') && r.method != 'GET'),
-      ),
+      responses.requests.where((r) => r.path.startsWith('/ai-assistant/')),
       isEmpty,
     );
   });
@@ -236,11 +213,8 @@ void registerModuleNavigationTests() {
   });
 }
 
-const _retiredHistoryMessage =
-    'Обновите приложение МОСТ, чтобы открыть новый помощник.';
-
 const _navigationTargets = <(String, String, Type)>[
-  ('AI-ассистент', 'Ассистент', AiAssistantHomeScreen),
+  ('Помощник МОСТ', 'Помощник', MostAssistantHomeScreen),
   ('Заявки объекта', 'Заявки', SiteRequestsScreen),
   ('Проект', 'Проект', ProjectManagementScreen),
   ('Согласование заявок', 'Согласовать', SiteRequestsScreen),

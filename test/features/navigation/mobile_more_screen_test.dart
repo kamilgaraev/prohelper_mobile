@@ -14,6 +14,11 @@ import 'package:prohelpers_mobile/features/design_management/offline/bim_offline
 import 'package:prohelpers_mobile/features/modules/data/mobile_module_model.dart';
 import 'package:prohelpers_mobile/features/modules/data/modules_repository.dart';
 import 'package:prohelpers_mobile/features/knowledge_hub/data/knowledge_hub_repository.dart';
+import 'package:prohelpers_mobile/features/organization_services/data/document_processing_models.dart';
+import 'package:prohelpers_mobile/features/organization_services/data/organization_services_repository.dart';
+import 'package:prohelpers_mobile/features/organization_services/data/service_credit_models.dart';
+import 'package:prohelpers_mobile/features/organization_services/presentation/document_processing_screen.dart';
+import 'package:prohelpers_mobile/features/organization_services/presentation/service_credit_balance_screen.dart';
 import 'package:prohelpers_mobile/features/projects/data/project_model.dart';
 import 'package:prohelpers_mobile/features/projects/data/projects_repository.dart';
 import 'package:prohelpers_mobile/features/projects/domain/projects_provider.dart';
@@ -108,6 +113,61 @@ class _TestModulesNotifier extends ModulesNotifier {
   }
 }
 
+class _TestOrganizationServices extends OrganizationServicesRepository {
+  _TestOrganizationServices() : super(Dio());
+  int statusCalls = 0;
+  int balanceCalls = 0;
+  int historyCalls = 0;
+
+  @override
+  Future<DocumentProcessingStatus> fetchDocumentProcessing({
+    CancelToken? cancelToken,
+  }) async {
+    statusCalls++;
+    return const DocumentProcessingStatus(
+      statusAvailable: true,
+      documentCoverage: {'total': 4, 'ready': 2},
+      archiveScan: DocumentArchiveScan(
+        expected: 4,
+        scanned: 4,
+        processing: false,
+      ),
+      canManageSettings: false,
+      coverageComplete: true,
+      processing: false,
+    );
+  }
+
+  @override
+  Future<ServiceCreditsBalance> fetchCreditsBalance() async {
+    balanceCalls++;
+    return const ServiceCreditsBalance(
+      organizationName: 'Тест Строй',
+      unit: 'ед. МОСТ',
+      base: '20.00',
+      purchased: '10.00',
+      reserved: '1.00',
+      available: '29.00',
+    );
+  }
+
+  @override
+  Future<ServiceCreditsPage<Map<String, dynamic>>> fetchCreditHistory({
+    int page = 1,
+  }) async {
+    historyCalls++;
+    return const ServiceCreditsPage(
+      items: [
+        {
+          'operation': 'charge',
+          'amount_minor': 100,
+          'created_at': '2026-12-20',
+        },
+      ],
+    );
+  }
+}
+
 void main() {
   late _TestAuthNotifier authNotifier;
   late _TestProjectsNotifier projectsNotifier;
@@ -122,6 +182,7 @@ void main() {
   Widget buildScreen({
     String? avatarUrl,
     List<MobileModuleModel> modules = const [],
+    OrganizationServicesRepository? organizationServices,
     KnowledgeHubRepository? knowledgeRepository,
   }) {
     final user =
@@ -156,6 +217,10 @@ void main() {
         modulesProvider.overrideWith((ref) => _TestModulesNotifier(modules)),
         if (knowledgeRepository != null)
           knowledgeHubRepositoryProvider.overrideWithValue(knowledgeRepository),
+        if (organizationServices != null)
+          organizationServicesRepositoryProvider.overrideWithValue(
+            organizationServices,
+          ),
       ],
       child: MaterialApp(
         theme: MostTheme.lightTheme,
@@ -279,6 +344,71 @@ void main() {
     expect(find.text('Тема'), findsOneWidget);
     expect(find.text('Операции'), findsOneWidget);
   });
+
+  testWidgets(
+    'сервисы организации доступны из оболочки по существующему модулю',
+    (tester) async {
+      usePhoneViewport(tester);
+      final services = _TestOrganizationServices();
+      await tester.pumpWidget(buildScreen(organizationServices: services));
+      await tester.pumpAndSettle();
+      expect(find.text('Сервисы организации'), findsNothing);
+      expect(services.statusCalls, 0);
+      expect(services.balanceCalls, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpWidget(
+        buildScreen(
+          organizationServices: services,
+          modules: const [
+            MobileModuleModel(
+              slug: 'ai-assistant',
+              title: 'Помощник МОСТ',
+              description: '',
+              icon: 'grid',
+              supportedOnMobile: true,
+              order: 0,
+              route: 'ai_assistant',
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Сервисы организации'), findsOneWidget);
+      expect(find.text('База знаний'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Обработка документов'),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.text('Обработка документов'));
+      await tester.pumpAndSettle();
+      expect(find.byType(DocumentProcessingScreen), findsOneWidget);
+      expect(find.text('Документы: готовы 2 из 4'), findsOneWidget);
+      expect(find.text('Сохранить лимит'), findsNothing);
+      expect(services.statusCalls, 1);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('Баланс сервисов'),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.text('Баланс сервисов'));
+      await tester.pumpAndSettle();
+      expect(find.byType(ServiceCreditBalanceScreen), findsOneWidget);
+      expect(
+        find.text('Единицы сервисов организации и история операций.'),
+        findsOneWidget,
+      );
+      expect(find.text('Доступно: 29.00 ед. МОСТ'), findsOneWidget);
+      expect(services.balanceCalls, 1);
+      await tester.ensureVisible(find.text('Журнал операций'));
+      await tester.tap(find.text('Журнал операций'));
+      await tester.pumpAndSettle();
+      expect(find.text('Списание'), findsOneWidget);
+      expect(services.historyCalls, 1);
+    },
+  );
 
   testWidgets('обычная База знаний открывается из вкладки Я без генерации', (
     tester,

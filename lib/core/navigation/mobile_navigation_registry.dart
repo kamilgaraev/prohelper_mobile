@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'package:prohelpers_mobile/core/models/user_context.dart';
 import 'package:prohelpers_mobile/core/providers/module_provider.dart';
-import 'package:prohelpers_mobile/features/ai_assistant/presentation/ai_assistant_home_screen.dart';
+import 'package:prohelpers_mobile/features/most_assistant/presentation/most_assistant_home_screen.dart';
 import 'package:prohelpers_mobile/features/acts/presentation/acts_screen.dart';
 import 'package:prohelpers_mobile/features/budget_estimates/presentation/budget_estimates_screen.dart';
 import 'package:prohelpers_mobile/features/catalog_management/presentation/catalog_management_screen.dart';
@@ -344,13 +344,14 @@ class MobileNavigationRegistry {
       route: 'ai_assistant',
       adminGroup: MobileAdminGroup.main,
       slug: 'ai_assistant',
-      title: 'AI-ассистент',
-      shortTitle: 'Ассистент',
+      title: 'Помощник МОСТ',
+      shortTitle: 'Помощник',
       icon: Icons.smart_toy_outlined,
       group: MobileModuleGroup.management,
       appModule: AppModule.aiAssistant,
+      viewPermissions: <String>['ai_assistant.chat'],
       basePriority: 110,
-      builder: (_) => const AiAssistantHomeScreen(),
+      builder: (_) => const MostAssistantHomeScreen(),
       aliases: <String>['ai-assistant'],
       requiresProject: false,
     ),

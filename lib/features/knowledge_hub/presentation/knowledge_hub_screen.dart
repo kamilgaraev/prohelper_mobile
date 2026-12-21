@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
+import '../../../core/providers/module_provider.dart';
+import '../../../core/services/permission_service.dart';
+import '../../most_assistant/presentation/most_assistant_home_screen.dart';
 import '../domain/knowledge_hub_provider.dart';
 import 'knowledge_article_screen.dart';
 
@@ -64,6 +67,10 @@ class _KnowledgeHubScreenState extends ConsumerState<KnowledgeHubScreen> {
     ));
     final state = ref.watch(provider);
     final notifier = ref.read(provider.notifier);
+    final permissions = ref.watch(permissionServiceProvider);
+    final canChat =
+        permissions.canAccessModule(AppModule.aiAssistant) &&
+        permissions.hasPermission('ai_assistant.chat');
     return Scaffold(
       appBar: AppBar(title: const Text('База знаний')),
       body: SafeArea(
@@ -95,6 +102,17 @@ class _KnowledgeHubScreenState extends ConsumerState<KnowledgeHubScreen> {
                 ],
               ),
             ),
+            if (canChat)
+              TextButton.icon(
+                onPressed:
+                    () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const MostAssistantHomeScreen(),
+                      ),
+                    ),
+                icon: const Icon(Icons.smart_toy_outlined),
+                label: const Text('Открыть помощника МОСТ'),
+              ),
             if (state.isLoading)
               const LinearProgressIndicator(semanticsLabel: 'Загрузка статей'),
             if (state.error != null)
