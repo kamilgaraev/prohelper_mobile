@@ -427,6 +427,140 @@ class ApiContractTest(unittest.TestCase):
         client.commit_draft.assert_called_once_with(2064757837, 0)
 
 
+class DraftCreationGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.client = rustore_release.RuStoreClient("ru.example.app", "test-key", "test-private-key")
+        self.client.token = "test-token"
+        self.path = self.client.application_path + "/version"
+        self.payload = {"whatsNew": "Исправили ошибки", "publishType": "MANUAL"}
+
+    @staticmethod
+    def page(records, **metadata):
+        return {
+            "content": records,
+            "pageNumber": 0,
+            "pageSize": 100,
+            "totalElements": len(records),
+            "totalPages": 1 if records else 0,
+            **metadata,
+        }
+
+    def list_calls(self):
+        return [
+            call("GET", self.path + "?versionStatuses=DRAFT&filterTestingType=ALL&page=0&size=100"),
+            call("GET", self.path + "?versionStatuses=DRAFT&filterTestingType=BETA&page=0&size=100"),
+        ]
+
+    def test_creates_only_after_both_complete_empty_lists(self):
+        with patch.object(self.client, "_json_request", side_effect=[self.page([]), self.page([]), 734]) as request:
+            self.assertEqual(self.client.create_draft(self.payload), 734)
+            self.assertEqual(request.call_args_list, self.list_calls() + [call("POST", self.path, self.payload)])
+
+    def test_refuses_any_existing_draft_in_either_group(self):
+        record = {"versionId": 734, "versionStatus": "DRAFT", "whatsNew": "private-value"}
+        for pages in ([self.page([record]), self.page([])], [self.page([]), self.page([record])]):
+            with self.subTest(pages=pages), patch.object(self.client, "_json_request", side_effect=pages) as request:
+                with self.assertRaisesRegex(rustore_release.RuStoreError, "DRAFT") as error:
+                    self.client.create_draft(self.payload)
+                self.assertIn("734", str(error.exception))
+                self.assertNotIn("private-value", str(error.exception))
+                self.assertEqual(request.call_args_list, self.list_calls())
+
+    def test_refuses_malformed_or_incomplete_list_from_either_group(self):
+        record = {"versionId": 734, "versionStatus": "DRAFT"}
+        invalid_pages = [
+            None, {}, {"content": []},
+            {**self.page([]), "content": None},
+            self.page([], pageNumber=1), self.page([], pageNumber=False),
+            self.page([], pageSize=0), self.page([], pageSize=20),
+            self.page([], totalElements=1, totalPages=1),
+            self.page([], totalElements=False), self.page([], totalPages=1),
+            self.page([record], totalElements=2), self.page([record], totalPages=2),
+            self.page([record, record]), self.page([{"versionStatus": "DRAFT"}]),
+            self.page([{"versionId": True, "versionStatus": "DRAFT"}]),
+            self.page([{"versionId": 0, "versionStatus": "DRAFT"}]),
+            self.page([{"versionId": 734, "versionStatus": "ACTIVE"}]),
+        ]
+        for invalid in invalid_pages:
+            for pages in ([invalid, self.page([])], [self.page([]), invalid]):
+                with self.subTest(pages=pages), patch.object(self.client, "_json_request", side_effect=pages) as request:
+                    with self.assertRaisesRegex(rustore_release.RuStoreError, "список|выдач"):
+                        self.client.create_draft(self.payload)
+                    self.assertTrue(request.called)
+                    self.assertTrue(all(item.args[0] == "GET" for item in request.call_args_list))
+
+    def test_invalid_page_diagnostics_report_counts_and_types_without_values(self):
+        for page, diagnostic in [(self.page([], totalPages=1), "totalPages=1, ожидается 0; len(content)=0"),
+                                 (self.page([], totalElements="private-value"), "totalElements имеет тип str")]:
+            with self.subTest(diagnostic=diagnostic), patch.object(self.client, "_json_request", return_value=page):
+                with self.assertRaises(rustore_release.RuStoreError) as error:
+                    self.client.create_draft(self.payload)
+                self.assertIn(diagnostic, str(error.exception))
+                self.assertNotIn("private-value", str(error.exception))
+
+    @patch("rustore_release.write_github_output")
+    @patch("rustore_release.create_client")
+    def test_submit_with_existing_draft_stops_before_upload_and_commit(self, create_client, github_output):
+        create_client.return_value = self.client
+        record = {"versionId": 734, "versionStatus": "DRAFT"}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            artifact = Path(temp_dir) / "app-release.aab"
+            artifact.write_bytes(b"test signed bundle")
+            args = SimpleNamespace(
+                tag="android-v1.0.1+5", aab=artifact,
+                expected_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                whats_new="Исправили ошибки", min_android_version=5,
+                priority_update=0, version_id=None, inspect_only=False,
+            )
+            with (patch.object(self.client, "authenticate"),
+                  patch.object(self.client, "_json_request", side_effect=[self.page([record]), self.page([])]) as request,
+                  patch.object(self.client, "upload_aab") as upload,
+                  patch.object(self.client, "commit_draft") as commit):
+                with self.assertRaisesRegex(rustore_release.RuStoreError, "DRAFT"):
+                    rustore_release.submit_release(args)
+                self.assertEqual(request.call_args_list, self.list_calls())
+                upload.assert_not_called()
+                commit.assert_not_called()
+                github_output.assert_not_called()
+
+    @patch("rustore_release.urllib.request.urlopen")
+    def test_rejects_error_or_non_success_http_without_printing_payload(self, urlopen):
+        response = urlopen.return_value.__enter__.return_value
+        for status, payload in [(200, {"code": "ERROR", "message": "private-value"}),
+                                (500, {"code": "OK", "body": self.page([])})]:
+            with self.subTest(status=status):
+                urlopen.reset_mock()
+                response.read.return_value = json.dumps(payload).encode()
+                response.status = status
+                with self.assertRaises(rustore_release.RuStoreError) as error:
+                    self.client.create_draft(self.payload)
+                self.assertIn(f"HTTP {status}", str(error.exception))
+                self.assertNotIn("private-value", str(error.exception))
+                self.assertTrue(all(item.args[0].method == "GET" for item in urlopen.call_args_list))
+
+    @patch("rustore_release.create_client")
+    def test_inspection_without_id_lists_only_draft_identity_and_status(self, create_client):
+        client = create_client.return_value
+        client.draft_ids.return_value = [734, 735]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            artifact = Path(temp_dir) / "app-release.aab"
+            artifact.write_bytes(b"test signed bundle")
+            args = SimpleNamespace(
+                tag="android-v1.0.1+5", aab=artifact,
+                expected_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                whats_new="Исправили ошибки", min_android_version=5,
+                priority_update=0, version_id=None, inspect_only=True,
+            )
+            with patch("sys.stdout", new_callable=io.StringIO) as output, patch("rustore_release.write_github_output") as github_output:
+                rustore_release.submit_release(args)
+            self.assertEqual(json.loads(output.getvalue()), {"drafts": [
+                {"versionId": 734, "versionStatus": "DRAFT"},
+                {"versionId": 735, "versionStatus": "DRAFT"},
+            ]})
+            github_output.assert_not_called()
+        self.assertEqual(client.method_calls, [call.authenticate(), call.draft_ids()])
+
+
 class UploadEvidenceTest(unittest.TestCase):
     def setUp(self):
         self.metadata = {
@@ -511,6 +645,10 @@ class WorkflowContractTest(unittest.TestCase):
             REPOSITORY_ROOT / ".github" / "workflows" / "rustore-submit.yml"
         ).read_text(encoding="utf-8")
 
+        self.assertIn("group: rustore-submit-most\n", workflow)
+        self.assertNotIn("group: rustore-submit-${{ inputs.build_run_id }}", workflow)
+        self.assertIn("cancel-in-progress: false", workflow)
+        self.assertNotIn('"$INSPECT_ONLY" == "true" && -z "$VERSION_ID"', workflow)
         self.assertIn("workflow_dispatch:", workflow)
         self.assertNotIn("\npush:", workflow)
         self.assertIn("build_run_id:", workflow)

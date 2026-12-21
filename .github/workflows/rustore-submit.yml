@@ -35,7 +35,7 @@ on:
         default: ""
         type: string
       inspect_only:
-        description: Только прочитать статус и состав существующего черновика, без изменений и отправки
+        description: Только прочитать черновик по ID или список DRAFT без ID, без изменений и отправки
         required: false
         default: false
         type: boolean
@@ -46,7 +46,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: rustore-submit-${{ inputs.build_run_id }}
+  group: rustore-submit-most
   cancel-in-progress: false
 
 jobs:
@@ -76,7 +76,6 @@ jobs:
           VERSION_ID: ${{ inputs.version_id }}
           RESUME_UPLOADED: ${{ inputs.resume_uploaded }}
           UPLOAD_RUN_ID: ${{ inputs.upload_run_id }}
-          INSPECT_ONLY: ${{ inputs.inspect_only }}
         run: |
           set -euo pipefail
           if [[ ! "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
@@ -97,10 +96,6 @@ jobs:
           fi
           if [[ "$RESUME_UPLOADED" == "true" && -z "$VERSION_ID" ]]; then
             echo "Для продолжения загруженного AAB укажите существующий черновик" >&2
-            exit 1
-          fi
-          if [[ "$INSPECT_ONLY" == "true" && -z "$VERSION_ID" ]]; then
-            echo "Для чтения черновика укажите его ID" >&2
             exit 1
           fi
           if [[ "$RESUME_UPLOADED" == "true" && ! "$UPLOAD_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
