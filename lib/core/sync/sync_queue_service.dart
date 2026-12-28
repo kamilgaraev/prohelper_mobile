@@ -79,6 +79,10 @@ class SyncQueueService {
        _deleteQueuedAttachment = deleteQueuedAttachment,
        _verifyOnline = verifyOnline;
 
+  static final _journalSubmitEndpoint = RegExp(
+    r'^/journal-entries/\d+/submit$',
+  );
+
   final SyncQueueStore _store;
   final Dio _dio;
   final DateTime Function() _now;
@@ -494,9 +498,17 @@ class SyncQueueService {
     }
 
     final operations = await forCurrentOwner();
-    operations.sort((left, right) => left.createdAt.compareTo(right.createdAt));
     final operationIndex = operations.indexWhere((item) => item.id == id);
-    if (operationIndex < 0 || operationIndex != 0) {
+    final group = _queueGroup(operation);
+    final hasPredecessor =
+        operationIndex > 0 &&
+        operations.take(operationIndex).any((predecessor) {
+          final predecessorGroup = _queueGroup(predecessor);
+          return group == null ||
+              predecessorGroup == null ||
+              predecessorGroup == group;
+        });
+    if (operationIndex < 0 || hasPredecessor) {
       return const SyncQueueProcessResult(
         successCount: 0,
         retryCount: 0,
@@ -561,8 +573,10 @@ class SyncQueueService {
     var successCount = 0;
     var retryCount = 0;
     var blockedCount = 0;
+    final blockedGroups = <_QueueGroup>{};
 
     for (final operation in operations) {
+      if (requiresScope && verifiedScope != currentScope) break;
       final operationScope = operation.payload['queue_scope']?.toString();
       if (requiresScope &&
           (operationScope == null ||
@@ -577,44 +591,28 @@ class SyncQueueService {
         blockedCount++;
         continue;
       }
-      final hasConfirmedIdempotency = _hasConfirmedIdempotencyContract(
+      final group = _queueGroup(operation);
+      if (group == null && blockedGroups.isNotEmpty) break;
+      if (blockedGroups.contains(group)) continue;
+
+      final outcome = await _retryIfDue(
         operation,
-      );
-      if (operation.status != SyncOperationStatuses.queued &&
-          !(operation.status == SyncOperationStatuses.sending &&
-              hasConfirmedIdempotency)) {
-        if (operation.status == SyncOperationStatuses.sending) {
-          operation
-            ..status = SyncOperationStatuses.conflict
-            ..lastBusinessError = SyncQueueMessages.unknownOutcome;
-          await _save(operation);
-        }
-        blockedCount++;
-        break;
-      }
-      if ((!ignoreBackoff ||
-              operation.status != SyncOperationStatuses.queued) &&
-          (operation.nextAttemptAt?.isAfter(now) ?? false)) {
-        retryCount++;
-        break;
-      }
-      final outcome = await _retryOperation(
-        operation,
+        now: now,
+        ignoreBackoff: ignoreBackoff,
         verifiedScope: verifiedScope,
       );
-
       switch (outcome) {
         case _RetryOutcome.success:
           successCount++;
+          continue;
         case _RetryOutcome.retry:
           retryCount++;
         case _RetryOutcome.blocked:
           blockedCount++;
       }
 
-      if (outcome != _RetryOutcome.success) {
-        break;
-      }
+      if (group == null) break;
+      blockedGroups.add(group);
     }
 
     return SyncQueueProcessResult(
@@ -622,6 +620,30 @@ class SyncQueueService {
       retryCount: retryCount,
       blockedCount: blockedCount,
     );
+  }
+
+  Future<_RetryOutcome> _retryIfDue(
+    QueuedSyncOperation operation, {
+    required DateTime now,
+    required bool ignoreBackoff,
+    required String? verifiedScope,
+  }) async {
+    if (operation.status != SyncOperationStatuses.queued &&
+        !(operation.status == SyncOperationStatuses.sending &&
+            _hasConfirmedIdempotencyContract(operation))) {
+      if (operation.status == SyncOperationStatuses.sending) {
+        operation
+          ..status = SyncOperationStatuses.conflict
+          ..lastBusinessError = SyncQueueMessages.unknownOutcome;
+        await _save(operation);
+      }
+      return _RetryOutcome.blocked;
+    }
+    if ((!ignoreBackoff || operation.status != SyncOperationStatuses.queued) &&
+        (operation.nextAttemptAt?.isAfter(now) ?? false)) {
+      return _RetryOutcome.retry;
+    }
+    return _retryOperation(operation, verifiedScope: verifiedScope);
   }
 
   Future<_RetryOutcome> _retryOperation(
@@ -724,9 +746,7 @@ class SyncQueueService {
       final statusCode = error.response?.statusCode;
       if ((statusCode == 403 || statusCode == 422) &&
           operation.moduleSlug == 'construction_journal' &&
-          RegExp(
-            r'^/journal-entries/\d+/submit$',
-          ).hasMatch(operation.endpoint) &&
+          _journalSubmitEndpoint.hasMatch(operation.endpoint) &&
           await _submitWasAlreadyApplied(operation.endpoint)) {
         await _deleteOperation(operation.id);
         return _RetryOutcome.success;
@@ -925,13 +945,54 @@ class SyncQueueService {
       ..lastBusinessError = ApiException.fromDio(error).message;
   }
 
+  _QueueGroup? _queueGroup(QueuedSyncOperation operation) {
+    final module = operation.moduleSlug;
+    final type = operation.operationType;
+    if (module == 'construction_journal' &&
+        type == 'submit_entry' &&
+        operation.method.toUpperCase() == 'POST' &&
+        _journalSubmitEndpoint.hasMatch(operation.endpoint)) {
+      return _QueueGroup.machineryAndJournal;
+    }
+    if (!_matchesKnownIdempotentEndpoint(operation)) return null;
+
+    final payload = operation.payload;
+    return switch ((module, type)) {
+      ('site_requests', 'create_site_request')
+          when const {
+            'material_request',
+            'personnel_request',
+            'info_request',
+            'issue_report',
+            'other',
+          }.contains(payload['request_type']) =>
+        _QueueGroup.siteRequests,
+      (
+        'machinery_operations',
+        'start_shift' || 'finish_shift' || 'submit_shift' || 'record_downtime',
+      ) ||
+      (
+        'construction_journal',
+        'create_entry' || 'create_and_submit_entry',
+      ) => _QueueGroup.machineryAndJournal,
+      ('quality_control', 'create_defect')
+          when payload['construction_journal_entry_id'] == null &&
+              payload['completed_work_id'] == null =>
+        _QueueGroup.qualityDefects,
+      ('quality_control', 'resolve_defect') => _QueueGroup.qualityDefects,
+      _ => null,
+    };
+  }
+
   bool _hasConfirmedIdempotencyContract(QueuedSyncOperation operation) {
     final key = operation.payload['idempotency_key']?.toString().trim();
-    if (key == null ||
-        key.isEmpty ||
-        operation.method.toUpperCase() != 'POST') {
-      return false;
-    }
+    return key != null &&
+        key.isNotEmpty &&
+        _matchesKnownIdempotentEndpoint(operation);
+  }
+
+  bool _matchesKnownIdempotentEndpoint(QueuedSyncOperation operation) {
+    if (operation.method.toUpperCase() != 'POST') return false;
 
     final path = Uri.tryParse(operation.endpoint)?.path ?? operation.endpoint;
     return switch ((operation.moduleSlug, operation.operationType)) {
@@ -1029,9 +1090,7 @@ class SyncQueueService {
     payload.remove('queue_document_id');
     payload.remove('queue_encrypted_attachment');
     if (operation.moduleSlug == 'construction_journal') {
-      if (RegExp(
-        r'^/journal-entries/\d+/submit$',
-      ).hasMatch(operation.endpoint)) {
+      if (_journalSubmitEndpoint.hasMatch(operation.endpoint)) {
         return {'idempotency_key': payload['idempotency_key']};
       }
       for (final key in [
@@ -1156,5 +1215,7 @@ class SyncQueueService {
     return parts.isEmpty ? path : parts.last;
   }
 }
+
+enum _QueueGroup { siteRequests, machineryAndJournal, qualityDefects }
 
 enum _RetryOutcome { success, retry, blocked }
