@@ -1,4 +1,5 @@
 import 'queued_sync_operation.dart';
+import 'sync_queue_order.dart';
 
 Duration? nextSyncRetryDelay(
   Iterable<QueuedSyncOperation> operations, {
@@ -7,16 +8,30 @@ Duration? nextSyncRetryDelay(
 }) {
   if (scope == null || scope.isEmpty) return null;
 
+  final earlierGroups = <SyncQueueGroup>{};
+  DateTime? nextRetryAt;
   for (final operation in operations) {
-    if (operation.payload['queue_scope'] != scope) continue;
-    if (operation.status != SyncOperationStatuses.queued &&
-        operation.status != SyncOperationStatuses.sending) {
-      return null;
+    if (operation.payload['queue_scope']?.toString() != scope) continue;
+
+    final group = syncQueueGroup(operation);
+    if (earlierGroups.any((earlier) => syncGroupsShareOrder(earlier, group))) {
+      if (group == null) break;
+      continue;
     }
-    final dueAt = operation.nextAttemptAt ?? now;
-    final remaining = dueAt.difference(now);
-    const minimumDelay = Duration(seconds: 30);
-    return remaining > minimumDelay ? remaining : minimumDelay;
+
+    if (canAutomaticallyRetrySyncOperation(operation)) {
+      final dueAt = operation.nextAttemptAt ?? now;
+      if (nextRetryAt == null || dueAt.isBefore(nextRetryAt)) {
+        nextRetryAt = dueAt;
+      }
+    }
+
+    if (group == null) break;
+    earlierGroups.add(group);
   }
-  return null;
+
+  if (nextRetryAt == null) return null;
+  final remaining = nextRetryAt.difference(now);
+  const minimumDelay = Duration(seconds: 30);
+  return remaining > minimumDelay ? remaining : minimumDelay;
 }

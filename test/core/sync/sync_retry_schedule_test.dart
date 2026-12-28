@@ -44,6 +44,66 @@ void main() {
 
     expect(nextSyncRetryDelay(operations, scope: 'current', now: now), isNull);
   });
+
+  test('конфликт смены сохраняет таймер независимой заявки', () {
+    final operations = [
+      _shift(status: SyncOperationStatuses.conflict),
+      _shift(
+        operationType: 'record_fuel',
+        endpoint: '/machinery-operations/fuel-issues',
+      ),
+      _materialRequest(nextAttemptAt: now.add(const Duration(minutes: 1))),
+    ];
+
+    expect(
+      nextSyncRetryDelay(operations, scope: 'current', now: now),
+      const Duration(minutes: 1),
+    );
+  });
+
+  test('выбирает самый ранний повтор среди голов доступных групп', () {
+    final operations = [
+      _shift(nextAttemptAt: now.add(const Duration(minutes: 3))),
+      _shift(
+        operationType: 'record_fuel',
+        endpoint: '/machinery-operations/fuel-issues',
+      ),
+      _materialRequest(nextAttemptAt: now.add(const Duration(minutes: 1))),
+      _materialRequest(),
+    ];
+
+    expect(
+      nextSyncRetryDelay(operations, scope: 'current', now: now),
+      const Duration(minutes: 1),
+    );
+  });
+
+  test('не ставит таймер, если перед заявкой есть неизвестная зависимость', () {
+    final operations = [
+      _shift(status: SyncOperationStatuses.conflict),
+      _operation('current'),
+      _materialRequest(),
+    ];
+
+    expect(nextSyncRetryDelay(operations, scope: 'current', now: now), isNull);
+  });
+
+  test(
+    'ставит таймер только для подтверждённого повтора отправленной команды',
+    () {
+      final legacy = _shift(
+        status: SyncOperationStatuses.sending,
+        operationType: 'create_shift_report',
+      );
+      final idempotent = _shift(status: SyncOperationStatuses.sending);
+
+      expect(nextSyncRetryDelay([legacy], scope: 'current', now: now), isNull);
+      expect(
+        nextSyncRetryDelay([idempotent], scope: 'current', now: now),
+        const Duration(seconds: 30),
+      );
+    },
+  );
 }
 
 QueuedSyncOperation _operation(
@@ -52,7 +112,38 @@ QueuedSyncOperation _operation(
   DateTime? nextAttemptAt,
 }) {
   return QueuedSyncOperation()
+    ..moduleSlug = 'legacy'
+    ..operationType = 'unknown'
+    ..method = 'POST'
+    ..endpoint = '/legacy'
     ..status = status
     ..payloadJson = jsonEncode({'queue_scope': scope})
     ..nextAttemptAt = nextAttemptAt;
 }
+
+QueuedSyncOperation _shift({
+  String status = SyncOperationStatuses.queued,
+  String operationType = 'start_shift',
+  String endpoint = '/machinery-operations/shift-reports',
+  DateTime? nextAttemptAt,
+}) =>
+    _operation('current', status: status, nextAttemptAt: nextAttemptAt)
+      ..moduleSlug = 'machinery_operations'
+      ..operationType = operationType
+      ..endpoint = endpoint
+      ..payloadJson = jsonEncode({
+        'queue_scope': 'current',
+        if (operationType != 'create_shift_report') 'idempotency_key': 'shift',
+        if (operationType == 'record_fuel') 'shift_report_id': 42,
+      });
+
+QueuedSyncOperation _materialRequest({DateTime? nextAttemptAt}) =>
+    _operation('current', nextAttemptAt: nextAttemptAt)
+      ..moduleSlug = 'site_requests'
+      ..operationType = 'create_site_request'
+      ..endpoint = '/site-requests'
+      ..payloadJson = jsonEncode({
+        'queue_scope': 'current',
+        'request_type': 'material_request',
+        'idempotency_key': 'material-request',
+      });

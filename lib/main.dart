@@ -145,7 +145,11 @@ class _MostAppState extends ConsumerState<MostApp> with WidgetsBindingObserver {
       final service = await ref.read(syncQueueServiceProvider.future);
       final scope = service.currentScope;
       final operations = await service.all();
-      if (!mounted || _connectivityAvailable != true) return;
+      if (!mounted ||
+          _connectivityAvailable != true ||
+          scope != service.currentScope) {
+        return;
+      }
       final delay = nextSyncRetryDelay(
         operations,
         scope: scope,

@@ -16,6 +16,7 @@ import 'package:prohelpers_mobile/core/sync/sync_queue_draft.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_repository.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_store.dart';
+import 'package:prohelpers_mobile/core/sync/sync_retry_schedule.dart';
 
 void main() {
   test('new queued actions require the authenticated session', () async {
@@ -1439,6 +1440,7 @@ void main() {
       );
       final service = createService();
       final start = await service.enqueue(_startShiftDraft);
+      final fuel = await service.enqueue(_recordFuelDraft);
       final finish = await service.enqueue(_finishShiftDraft);
       final request = await service.enqueue(
         _siteRequestDraft(idempotencyKey: 'request-15'),
@@ -1457,6 +1459,7 @@ void main() {
         (await store.get(start.id))?.lastBusinessError,
         'Смена уже открыта',
       );
+      expect((await store.get(fuel.id))?.attemptCount, 0);
       expect((await store.get(finish.id))?.attemptCount, 0);
 
       final restarted = createService();
@@ -1704,6 +1707,107 @@ void main() {
       expect(result.successCount, 1);
       expect(adapter.requests.single.path, '/site-requests');
       expect((await store.get(shift.id))?.attemptCount, 0);
+    },
+  );
+
+  test(
+    'конфликт выдачи топлива задерживает завершение той же смены, а заявка повторяется по таймеру',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.addAll([
+              const _AdapterResponse(
+                statusCode: 409,
+                body: '{"message":"Смена изменилась"}',
+              ),
+              const _AdapterResponse(
+                statusCode: 503,
+                body: '{"message":"Повторите позже"}',
+              ),
+              const _AdapterResponse(statusCode: 201, body: '{"ok":true}'),
+            ]);
+      var now = DateTime(2026, 8, 23, 10);
+      const scope = '27:4:session-a';
+      final service = SyncQueueService(
+        store: store,
+        dio: _dio(adapter),
+        now: () => now,
+        currentScope: () => scope,
+      );
+      final fuel = await service.enqueue(_recordFuelDraft);
+      final finish = await service.enqueue(_finishShiftDraft);
+      final request = await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'request-15'),
+      );
+
+      final first = await service.retryDueOperations();
+
+      expect(first.blockedCount, 1);
+      expect(first.retryCount, 1);
+      expect(
+        (await service.get(fuel.id))?.status,
+        SyncOperationStatuses.conflict,
+      );
+      expect((await service.get(finish.id))?.attemptCount, 0);
+      expect(adapter.requests.map((request) => request.path), [
+        '/machinery-operations/fuel-issues',
+        '/site-requests',
+      ]);
+      final savedRequest = (await service.get(request.id))!;
+      final delay = nextSyncRetryDelay(
+        await service.all(),
+        scope: scope,
+        now: now,
+      );
+      expect(delay, savedRequest.nextAttemptAt!.difference(now));
+
+      now = now.add(delay!);
+      expect((await service.retryDueOperations()).successCount, 1);
+      expect(adapter.requests.last.headers['Idempotency-Key'], 'request-15');
+      expect((await service.get(finish.id))?.attemptCount, 0);
+      expect(await service.get(request.id), isNull);
+      expect(
+        nextSyncRetryDelay(await service.all(), scope: scope, now: now),
+        isNull,
+      );
+    },
+  );
+
+  test(
+    'старая отправленная смена требует проверки, независимая заявка отправляется',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.add(
+              const _AdapterResponse(statusCode: 201, body: '{"ok":true}'),
+            );
+      final service = SyncQueueService(store: store, dio: _dio(adapter));
+      final legacy = await service.enqueue(
+        const SyncQueueDraft(
+          moduleSlug: 'machinery_operations',
+          operationType: 'create_shift_report',
+          method: 'POST',
+          endpoint: '/machinery-operations/shift-reports',
+          payload: {'project_id': 15},
+        ),
+      );
+      legacy.status = SyncOperationStatuses.sending;
+      await service.update(legacy);
+      final fuel = await service.enqueue(_recordFuelDraft);
+      await service.enqueue(_siteRequestDraft(idempotencyKey: 'request-15'));
+
+      final result = await service.retryDueOperations();
+
+      expect(result.blockedCount, 1);
+      expect(result.successCount, 1);
+      expect(adapter.requests.single.path, '/site-requests');
+      expect(
+        (await service.get(legacy.id))?.lastBusinessError,
+        SyncQueueMessages.unknownOutcome,
+      );
+      expect((await service.get(fuel.id))?.attemptCount, 0);
     },
   );
 
@@ -2026,6 +2130,18 @@ const _startShiftDraft = SyncQueueDraft(
   method: 'POST',
   endpoint: '/machinery-operations/shift-reports',
   payload: {'project_id': 15, 'idempotency_key': 'offline-start'},
+);
+
+const _recordFuelDraft = SyncQueueDraft(
+  moduleSlug: 'machinery_operations',
+  operationType: 'record_fuel',
+  method: 'POST',
+  endpoint: '/machinery-operations/fuel-issues',
+  payload: {
+    'shift_report_id': 42,
+    'project_id': 15,
+    'idempotency_key': 'offline-fuel',
+  },
 );
 
 const _finishShiftDraft = SyncQueueDraft(
