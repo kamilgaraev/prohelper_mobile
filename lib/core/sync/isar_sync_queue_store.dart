@@ -20,7 +20,7 @@ class IsarSyncQueueStore implements SyncQueueStore {
   @override
   Future<List<QueuedSyncOperation>> all() async {
     final operations = await _isar.queuedSyncOperations.where().findAll();
-    operations.sort((left, right) => left.createdAt.compareTo(right.createdAt));
+    operations.sort((left, right) => left.id.compareTo(right.id));
 
     return operations;
   }

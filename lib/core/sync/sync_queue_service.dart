@@ -8,6 +8,7 @@ import 'package:dio/dio.dart';
 import '../network/api_exception.dart';
 import 'queued_sync_operation.dart';
 import 'sync_queue_draft.dart';
+import 'sync_queue_order.dart';
 import 'sync_queue_store.dart';
 
 class SyncQueueMessages {
@@ -494,9 +495,17 @@ class SyncQueueService {
     }
 
     final operations = await forCurrentOwner();
-    operations.sort((left, right) => left.createdAt.compareTo(right.createdAt));
     final operationIndex = operations.indexWhere((item) => item.id == id);
-    if (operationIndex < 0 || operationIndex != 0) {
+    final group = syncQueueGroup(operation);
+    final hasPredecessor =
+        operationIndex > 0 &&
+        operations
+            .take(operationIndex)
+            .any(
+              (predecessor) =>
+                  syncGroupsShareOrder(syncQueueGroup(predecessor), group),
+            );
+    if (operationIndex < 0 || hasPredecessor) {
       return const SyncQueueProcessResult(
         successCount: 0,
         retryCount: 0,
@@ -561,8 +570,10 @@ class SyncQueueService {
     var successCount = 0;
     var retryCount = 0;
     var blockedCount = 0;
+    final blockedGroups = <SyncQueueGroup>{};
 
     for (final operation in operations) {
+      if (requiresScope && verifiedScope != currentScope) break;
       final operationScope = operation.payload['queue_scope']?.toString();
       if (requiresScope &&
           (operationScope == null ||
@@ -577,44 +588,32 @@ class SyncQueueService {
         blockedCount++;
         continue;
       }
-      final hasConfirmedIdempotency = _hasConfirmedIdempotencyContract(
-        operation,
-      );
-      if (operation.status != SyncOperationStatuses.queued &&
-          !(operation.status == SyncOperationStatuses.sending &&
-              hasConfirmedIdempotency)) {
-        if (operation.status == SyncOperationStatuses.sending) {
-          operation
-            ..status = SyncOperationStatuses.conflict
-            ..lastBusinessError = SyncQueueMessages.unknownOutcome;
-          await _save(operation);
-        }
-        blockedCount++;
-        break;
+      final group = syncQueueGroup(operation);
+      if (blockedGroups.any(
+        (blocked) => syncGroupsShareOrder(blocked, group),
+      )) {
+        if (group == null) break;
+        continue;
       }
-      if ((!ignoreBackoff ||
-              operation.status != SyncOperationStatuses.queued) &&
-          (operation.nextAttemptAt?.isAfter(now) ?? false)) {
-        retryCount++;
-        break;
-      }
-      final outcome = await _retryOperation(
+
+      final outcome = await _retryIfDue(
         operation,
+        now: now,
+        ignoreBackoff: ignoreBackoff,
         verifiedScope: verifiedScope,
       );
-
       switch (outcome) {
         case _RetryOutcome.success:
           successCount++;
+          continue;
         case _RetryOutcome.retry:
           retryCount++;
         case _RetryOutcome.blocked:
           blockedCount++;
       }
 
-      if (outcome != _RetryOutcome.success) {
-        break;
-      }
+      if (group == null) break;
+      blockedGroups.add(group);
     }
 
     return SyncQueueProcessResult(
@@ -622,6 +621,28 @@ class SyncQueueService {
       retryCount: retryCount,
       blockedCount: blockedCount,
     );
+  }
+
+  Future<_RetryOutcome> _retryIfDue(
+    QueuedSyncOperation operation, {
+    required DateTime now,
+    required bool ignoreBackoff,
+    required String? verifiedScope,
+  }) async {
+    if (!canAutomaticallyRetrySyncOperation(operation)) {
+      if (operation.status == SyncOperationStatuses.sending) {
+        operation
+          ..status = SyncOperationStatuses.conflict
+          ..lastBusinessError = SyncQueueMessages.unknownOutcome;
+        await _save(operation);
+      }
+      return _RetryOutcome.blocked;
+    }
+    if ((!ignoreBackoff || operation.status != SyncOperationStatuses.queued) &&
+        (operation.nextAttemptAt?.isAfter(now) ?? false)) {
+      return _RetryOutcome.retry;
+    }
+    return _retryOperation(operation, verifiedScope: verifiedScope);
   }
 
   Future<_RetryOutcome> _retryOperation(
@@ -724,9 +745,7 @@ class SyncQueueService {
       final statusCode = error.response?.statusCode;
       if ((statusCode == 403 || statusCode == 422) &&
           operation.moduleSlug == 'construction_journal' &&
-          RegExp(
-            r'^/journal-entries/\d+/submit$',
-          ).hasMatch(operation.endpoint) &&
+          isSyncJournalSubmitEndpoint(operation.endpoint) &&
           await _submitWasAlreadyApplied(operation.endpoint)) {
         await _deleteOperation(operation.id);
         return _RetryOutcome.success;
@@ -804,7 +823,7 @@ class SyncQueueService {
     final statusCode = error.response?.statusCode;
     if (_isNetworkError(error)) {
       if (error.type == DioExceptionType.connectionTimeout ||
-          _hasConfirmedIdempotencyContract(operation)) {
+          hasConfirmedSyncIdempotencyContract(operation)) {
         operation
           ..status = SyncOperationStatuses.queued
           ..nextAttemptAt = _now().add(_backoff(operation.attemptCount))
@@ -820,7 +839,7 @@ class SyncQueueService {
     }
 
     if (_isServerError(statusCode)) {
-      if (_hasConfirmedIdempotencyContract(operation)) {
+      if (hasConfirmedSyncIdempotencyContract(operation)) {
         operation
           ..status = SyncOperationStatuses.queued
           ..nextAttemptAt = _now().add(_backoff(operation.attemptCount))
@@ -879,7 +898,7 @@ class SyncQueueService {
 
     if (_isNetworkError(error)) {
       if (error.type == DioExceptionType.connectionTimeout ||
-          _hasConfirmedIdempotencyContract(operation)) {
+          hasConfirmedSyncIdempotencyContract(operation)) {
         operation
           ..status = SyncOperationStatuses.queued
           ..nextAttemptAt = attemptedAt.add(_backoff(operation.attemptCount))
@@ -894,7 +913,7 @@ class SyncQueueService {
     }
 
     if (_isServerError(statusCode)) {
-      if (_hasConfirmedIdempotencyContract(operation)) {
+      if (hasConfirmedSyncIdempotencyContract(operation)) {
         operation
           ..status = SyncOperationStatuses.queued
           ..nextAttemptAt = attemptedAt.add(_backoff(operation.attemptCount))
@@ -925,92 +944,6 @@ class SyncQueueService {
       ..lastBusinessError = ApiException.fromDio(error).message;
   }
 
-  bool _hasConfirmedIdempotencyContract(QueuedSyncOperation operation) {
-    final key = operation.payload['idempotency_key']?.toString().trim();
-    if (key == null ||
-        key.isEmpty ||
-        operation.method.toUpperCase() != 'POST') {
-      return false;
-    }
-
-    final path = Uri.tryParse(operation.endpoint)?.path ?? operation.endpoint;
-    return switch ((operation.moduleSlug, operation.operationType)) {
-      ('site_requests', 'create_site_request') => path == '/site-requests',
-      ('machinery_operations', 'start_shift') =>
-        path == '/machinery-operations/shift-reports',
-      ('machinery_operations', 'finish_shift') => RegExp(
-        r'^/machinery-operations/shift-reports/\d+/finish$',
-      ).hasMatch(path),
-      ('machinery_operations', 'submit_shift') => RegExp(
-        r'^/machinery-operations/shift-reports/\d+/submit$',
-      ).hasMatch(path),
-      ('machinery_operations', 'record_downtime') =>
-        path == '/machinery-operations/downtimes',
-      ('machinery_operations', 'record_fuel') =>
-        path == '/machinery-operations/fuel-issues',
-      ('machinery_operations', 'complete_maintenance') => RegExp(
-        r'^/machinery-operations/maintenance-orders/\d+/complete$',
-      ).hasMatch(path),
-      ('machinery_operations', 'issue_asset') =>
-        path == '/warehouse/custody/issue',
-      ('production_labor', 'record_output') =>
-        path == '/production-labor/output-entries',
-      ('quality_control', 'create_defect') =>
-        path == '/quality-control/defects',
-      ('quality_control', 'resolve_defect') => RegExp(
-        r'^/quality-control/defects/\d+/resolve$',
-      ).hasMatch(path),
-      ('quality_control', 'create_incoming_control') =>
-        path == '/quality-control/incoming-controls',
-      ('quality_control', 'decide_incoming_control') => RegExp(
-        r'^/quality-control/incoming-controls/\d+/decision$',
-      ).hasMatch(path),
-      ('quality_control', 'revise_incoming_control') => RegExp(
-        r'^/quality-control/incoming-controls/\d+/revise$',
-      ).hasMatch(path),
-      ('quality_control', 'revoke_incoming_control') => RegExp(
-        r'^/quality-control/incoming-controls/\d+/revoke$',
-      ).hasMatch(path),
-      ('quality_control', 'attach_incoming_control') => RegExp(
-        r'^/quality-control/incoming-controls/\d+/attachments$',
-      ).hasMatch(path),
-      ('quality_control', 'executive_incoming_control') => RegExp(
-        r'^/quality-control/incoming-controls/\d+/executive-document$',
-      ).hasMatch(path),
-      ('quality_control', 'return_incoming_control') => RegExp(
-        r'^/quality-control/incoming-controls/\d+/return$',
-      ).hasMatch(path),
-      ('safety', 'create_incident') => path == '/safety-management/incidents',
-      ('safety', 'create_violation') => path == '/safety-management/violations',
-      ('safety', 'create_inspection_finding') =>
-        path == '/safety-management/inspection-findings',
-      ('warehouse', 'custody_issue') => path == '/warehouse/custody/issue',
-      ('warehouse', 'write_off') => path == '/warehouse/operations/write-off',
-      ('warehouse', 'custody_return') => path == '/warehouse/custody/return',
-      ('warehouse', 'receive_project_delivery') => RegExp(
-        r'^/warehouse/project-material-deliveries/\d+/receive$',
-      ).hasMatch(path),
-      ('warehouse', 'create_receipt') =>
-        path == '/warehouse/operations/receipt',
-      ('warehouse', 'create_transfer') =>
-        path == '/warehouse/operations/transfer',
-      ('procurement', 'receive_materials') => RegExp(
-        r'^/procurement/purchase-orders/\d+/receive-materials$',
-      ).hasMatch(path),
-      ('legal_archive', 'upload_paper_original') => RegExp(
-        r'^/legal-archive/signature-requests/\d+/upload-original$',
-      ).hasMatch(path),
-      ('legal_archive', final action) =>
-        RegExp(
-              r'^/legal-archive/documents/\d+/actions/[^/]+$',
-            ).hasMatch(path) &&
-            path.endsWith('/actions/$action'),
-      ('construction_journal', 'create_entry' || 'create_and_submit_entry') =>
-        RegExp(r'^/construction-journals/\d+/entries$').hasMatch(path),
-      _ => false,
-    };
-  }
-
   Future<Object?> _requestData(
     QueuedSyncOperation operation,
     List<String> temporaryAttachments,
@@ -1029,9 +962,7 @@ class SyncQueueService {
     payload.remove('queue_document_id');
     payload.remove('queue_encrypted_attachment');
     if (operation.moduleSlug == 'construction_journal') {
-      if (RegExp(
-        r'^/journal-entries/\d+/submit$',
-      ).hasMatch(operation.endpoint)) {
+      if (isSyncJournalSubmitEndpoint(operation.endpoint)) {
         return {'idempotency_key': payload['idempotency_key']};
       }
       for (final key in [

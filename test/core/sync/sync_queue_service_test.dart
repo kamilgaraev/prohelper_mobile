@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -8,11 +10,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:isar/isar.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
 import 'package:prohelpers_mobile/core/storage/encrypted_local_file_cache.dart';
+import 'package:prohelpers_mobile/core/sync/isar_sync_queue_store.dart';
 import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_draft.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_repository.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_store.dart';
+import 'package:prohelpers_mobile/core/sync/sync_retry_schedule.dart';
 
 void main() {
   test('new queued actions require the authenticated session', () async {
@@ -64,11 +68,26 @@ void main() {
     final operation = await service.enqueue(_siteRequestDraft());
     expect(operation.payload['queue_scope'], scope);
 
-    scope = '28:4:session-b';
-    final result = await service.retryQueuedOperations();
-    expect(result.successCount, 0);
-    expect(result.blockedCount, 1);
-    expect(adapter.requests, isEmpty);
+    for (final otherScope in [
+      '28:4:session-a',
+      '27:5:session-a',
+      '27:4:session-b',
+    ]) {
+      scope = otherScope;
+      final result = await service.retryQueuedOperations();
+      expect(result.successCount, 0);
+      expect(result.blockedCount, 1);
+      expect(adapter.requests, isEmpty);
+    }
+
+    await service.enqueue(
+      _siteRequestDraft(idempotencyKey: 'current-owner', projectId: 16),
+    );
+    final result = await service.retryDueOperations();
+    expect(result.successCount, 1);
+    expect(adapter.requests.single.headers['Idempotency-Key'], 'current-owner');
+    expect(adapter.requests.single.data, containsPair('project_id', 16));
+    expect((await store.get(operation.id))?.attemptCount, 0);
   });
 
   test('manual retry bypasses backoff for a queued operation', () async {
@@ -168,6 +187,7 @@ void main() {
       );
       expect(adapter.requests[1].data, {
         'project_id': 15,
+        'request_type': 'material_request',
         'title': 'Материалы',
         'idempotency_key': 'permission-retry-42',
       });
@@ -456,18 +476,23 @@ void main() {
         onlineVerified: () => true,
         verifyOnline: () async => true,
       );
-      await service.enqueue(_siteRequestDraft());
+      await service.enqueue(_startShiftDraft);
+      await service.enqueue(_siteRequestDraft(idempotencyKey: 'old-owner'));
 
       final flush = service.retryDueOperations();
       await requestStarted.future;
       scope = '28:4:session-b';
       final clear = service.clearScope('27:4:session-a');
       await Future<void>.delayed(Duration.zero);
-      expect(await store.all(), hasLength(1));
+      expect(await store.all(), hasLength(2));
 
       responseGate.complete();
       await Future.wait([flush, clear]);
 
+      expect(
+        adapter.requests.single.headers['Idempotency-Key'],
+        'offline-start',
+      );
       expect(await store.all(), isEmpty);
     },
   );
@@ -1274,6 +1299,7 @@ void main() {
       queued.id,
       payload: <String, dynamic>{
         'project_id': 15,
+        'request_type': 'material_request',
         'title': 'Материалы',
         'quantity': 12,
       },
@@ -1385,6 +1411,424 @@ void main() {
         SyncOperationStatuses.conflict,
       );
       expect(await store.all(), hasLength(2));
+    },
+  );
+
+  test(
+    'shift conflict leaves its dependent commands queued but sends requests',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.add(
+              const _AdapterResponse(
+                statusCode: 409,
+                body: '{"message":"Смена уже открыта"}',
+              ),
+            )
+            ..responses.add(
+              const _AdapterResponse(statusCode: 201, body: '{"ok":true}'),
+            )
+            ..responses.add(
+              const _AdapterResponse(statusCode: 201, body: '{"ok":true}'),
+            );
+      SyncQueueService createService() => SyncQueueService(
+        store: store,
+        dio: _dio(adapter),
+        now: () => DateTime(2026, 8, 23, 10),
+        currentScope: () => '27:4:session-a',
+      );
+      final service = createService();
+      final start = await service.enqueue(_startShiftDraft);
+      final fuel = await service.enqueue(_recordFuelDraft);
+      final finish = await service.enqueue(_finishShiftDraft);
+      final request = await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'request-15'),
+      );
+
+      final firstRun = await service.retryDueOperations();
+
+      expect(firstRun.blockedCount, 1);
+      expect(firstRun.successCount, 1);
+      expect(await store.get(request.id), isNull);
+      expect(
+        (await store.get(start.id))?.status,
+        SyncOperationStatuses.conflict,
+      );
+      expect(
+        (await store.get(start.id))?.lastBusinessError,
+        'Смена уже открыта',
+      );
+      expect((await store.get(fuel.id))?.attemptCount, 0);
+      expect((await store.get(finish.id))?.attemptCount, 0);
+
+      final restarted = createService();
+      await restarted.enqueue(
+        _siteRequestDraft(idempotencyKey: 'request-16', projectId: 16),
+      );
+      final secondRun = await restarted.retryQueuedOperations();
+
+      expect(secondRun.blockedCount, 1);
+      expect(secondRun.successCount, 1);
+      expect(
+        adapter.requests.map((request) => request.headers['Idempotency-Key']),
+        ['offline-start', 'request-15', 'request-16'],
+      );
+      expect(adapter.requests.last.data, containsPair('project_id', 16));
+      expect(await store.get(finish.id), isNotNull);
+    },
+  );
+
+  test(
+    'shift replays a lost response in insertion order after clock rollback and restart',
+    () async {
+      final nativeLibrary = switch (Platform.operatingSystem) {
+        'windows' => 'windows/isar.dll',
+        'linux' => 'linux/libisar.so',
+        'macos' => 'macos/libisar.dylib',
+        _ => null,
+      };
+      if (nativeLibrary != null) {
+        final config = File('.dart_tool/package_config.json').absolute;
+        final json =
+            jsonDecode(await config.readAsString()) as Map<String, dynamic>;
+        final packages = json['packages'] as List<dynamic>;
+        final plugin = packages.cast<Map<String, dynamic>>().firstWhere(
+          (entry) => entry['name'] == 'isar_flutter_libs',
+        );
+        final pluginDirectory = Directory.fromUri(
+          config.uri.resolve(plugin['rootUri'] as String),
+        );
+        final library = pluginDirectory.uri.resolve(nativeLibrary);
+        await Isar.initializeIsarCore(
+          libraries: {Abi.current(): library.toFilePath()},
+        );
+      }
+      final directory = await Directory.systemTemp.createTemp(
+        'sync-queue-restart-',
+      );
+      const databaseName = 'queue-restart';
+      Future<Isar> openQueue() => Isar.open(
+        [QueuedSyncOperationSchema],
+        directory: directory.path,
+        name: databaseName,
+      );
+      var isar = await openQueue();
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        final lockFile = File('${directory.path}/$databaseName.isar-lck');
+        if (await lockFile.exists()) await lockFile.delete();
+        await directory.delete();
+      });
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.add(
+              const _AdapterResponse(
+                statusCode: 0,
+                body: '',
+                errorType: DioExceptionType.receiveTimeout,
+              ),
+            )
+            ..responses.addAll(
+              List.filled(
+                5,
+                const _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
+              ),
+            );
+      var now = DateTime(2026, 8, 23, 10);
+      SyncQueueService createService() => SyncQueueService(
+        store: IsarSyncQueueStore(isar),
+        dio: _dio(adapter),
+        now: () => now,
+        currentScope: () => '27:4:session-a',
+      );
+      final service = createService();
+      final start = await service.enqueue(_startShiftDraft);
+      final fuel = await service.enqueue(_recordFuelDraft);
+      now = now.subtract(const Duration(hours: 1));
+      final finish = await service.enqueue(_finishShiftDraft);
+      await service.replaceDraftPayload(
+        fuel.id,
+        payload: {...fuel.payload, 'quantity': 20},
+        attachments: const [],
+      );
+      await service.enqueue(_siteRequestDraft(idempotencyKey: 'request-15'));
+
+      expect(fuel.createdAt, start.createdAt);
+      expect(finish.createdAt.isBefore(fuel.createdAt), isTrue);
+      expect(finish.id, greaterThan(fuel.id));
+
+      final firstRun = await service.retryDueOperations();
+      expect(
+        adapter.requests.map((request) => request.headers['Idempotency-Key']),
+        ['offline-start', 'request-15'],
+      );
+      final saved = (await service.get(start.id))!;
+
+      expect(firstRun.retryCount, 1);
+      expect(firstRun.successCount, 1);
+      expect(saved.status, SyncOperationStatuses.queued);
+      expect(saved.payload['idempotency_key'], 'offline-start');
+      expect(saved.lastBusinessError, SyncQueueMessages.queuedForNetwork);
+      expect((await IsarSyncQueueStore(isar).get(finish.id))?.attemptCount, 0);
+
+      await isar.close();
+      isar = await openQueue();
+      final restarted = createService();
+      final persisted = await restarted.all();
+      expect(persisted.map((operation) => operation.id), [
+        start.id,
+        fuel.id,
+        finish.id,
+      ]);
+      expect(persisted[0].createdAt, persisted[1].createdAt);
+      expect(persisted[2].createdAt.isBefore(persisted[1].createdAt), isTrue);
+      expect(persisted[1].payload['quantity'], 20);
+      await restarted.enqueue(
+        _siteRequestDraft(idempotencyKey: 'request-16', projectId: 16),
+      );
+      final duringBackoff = await restarted.retryDueOperations();
+
+      expect(duringBackoff.retryCount, 1);
+      expect(duringBackoff.successCount, 1);
+      expect((await IsarSyncQueueStore(isar).get(finish.id))?.attemptCount, 0);
+
+      now = saved.nextAttemptAt!;
+      final recovered = await restarted.retryDueOperations();
+
+      expect(recovered.successCount, 3);
+      expect(
+        adapter.requests.map((request) => request.headers['Idempotency-Key']),
+        [
+          'offline-start',
+          'request-15',
+          'request-16',
+          'offline-start',
+          'offline-fuel',
+          'offline-finish',
+        ],
+      );
+      expect(adapter.requests[3].data, adapter.requests[0].data);
+      expect(await restarted.all(), isEmpty);
+    },
+  );
+
+  test(
+    'unknown command is a barrier between otherwise independent operations',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter = _QueueHttpAdapter();
+      final service = SyncQueueService(store: store, dio: _dio(adapter));
+      final start = await service.enqueue(_startShiftDraft);
+      start.status = SyncOperationStatuses.conflict;
+      await service.update(start);
+      final unknown = await service.enqueue(
+        const SyncQueueDraft(
+          moduleSlug: 'site_requests',
+          operationType: 'create_site_request',
+          method: 'POST',
+          endpoint: '/legacy/site-requests/convert',
+          payload: {'idempotency_key': 'legacy-operation'},
+        ),
+      );
+      await service.enqueue(_siteRequestDraft(idempotencyKey: 'request-15'));
+
+      final result = await service.retryQueuedOperations();
+
+      expect(result.successCount, 0);
+      expect(adapter.requests, isEmpty);
+      expect((await store.get(unknown.id))?.attemptCount, 0);
+      expect(await store.all(), hasLength(3));
+    },
+  );
+
+  test(
+    'explicit permission retry respects predecessors in its own queue',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.addAll(
+              List.filled(
+                2,
+                const _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
+              ),
+            );
+      final service = SyncQueueService(
+        store: store,
+        dio: _dio(adapter),
+        now: () => DateTime(2026, 8, 23, 10),
+        currentScope: () => '27:4:session-a',
+      );
+      final start = await service.enqueue(_startShiftDraft);
+      final finish = await service.enqueue(_finishShiftDraft);
+      final request = await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'request-15'),
+      );
+      for (final operation in [start, finish, request]) {
+        operation.status = SyncOperationStatuses.permissionDenied;
+        await service.update(operation);
+      }
+
+      expect((await service.retryPermissionDenied(finish.id)).blockedCount, 1);
+      expect(adapter.requests, isEmpty);
+      expect((await service.retryPermissionDenied(request.id)).successCount, 1);
+      expect((await service.retryPermissionDenied(start.id)).successCount, 1);
+      expect(
+        adapter.requests.map((request) => request.headers['Idempotency-Key']),
+        ['request-15', 'offline-start'],
+      );
+      expect((await store.get(finish.id))?.attemptCount, 0);
+    },
+  );
+
+  test('linked quality defect waits for its journal entry', () async {
+    final store = _MemorySyncQueueStore();
+    final adapter = _QueueHttpAdapter();
+    final service = SyncQueueService(store: store, dio: _dio(adapter));
+    final journal = await service.enqueue(_journalEntryDraft);
+    journal.status = SyncOperationStatuses.conflict;
+    await service.update(journal);
+    final linked = await service.enqueue(
+      const SyncQueueDraft(
+        moduleSlug: 'quality_control',
+        operationType: 'create_defect',
+        method: 'POST',
+        endpoint: '/quality-control/defects',
+        payload: {'construction_journal_entry_id': 42, 'project_id': 15},
+      ),
+    );
+
+    final result = await service.retryDueOperations();
+
+    expect(result.successCount, 0);
+    expect(adapter.requests, isEmpty);
+    expect((await store.get(linked.id))?.attemptCount, 0);
+  });
+
+  test(
+    'journal predecessor delays a shift while a material request can proceed',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.add(
+              const _AdapterResponse(statusCode: 201, body: '{"ok":true}'),
+            );
+      final service = SyncQueueService(store: store, dio: _dio(adapter));
+      final journal = await service.enqueue(_journalEntryDraft);
+      journal.status = SyncOperationStatuses.conflict;
+      await service.update(journal);
+      final shift = await service.enqueue(_startShiftDraft);
+      await service.enqueue(_siteRequestDraft(idempotencyKey: 'request-15'));
+
+      final result = await service.retryDueOperations();
+
+      expect(result.blockedCount, 1);
+      expect(result.successCount, 1);
+      expect(adapter.requests.single.path, '/site-requests');
+      expect((await store.get(shift.id))?.attemptCount, 0);
+    },
+  );
+
+  test(
+    'конфликт выдачи топлива задерживает завершение той же смены, а заявка повторяется по таймеру',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.addAll([
+              const _AdapterResponse(
+                statusCode: 409,
+                body: '{"message":"Смена изменилась"}',
+              ),
+              const _AdapterResponse(
+                statusCode: 503,
+                body: '{"message":"Повторите позже"}',
+              ),
+              const _AdapterResponse(statusCode: 201, body: '{"ok":true}'),
+            ]);
+      var now = DateTime(2026, 8, 23, 10);
+      const scope = '27:4:session-a';
+      final service = SyncQueueService(
+        store: store,
+        dio: _dio(adapter),
+        now: () => now,
+        currentScope: () => scope,
+      );
+      final fuel = await service.enqueue(_recordFuelDraft);
+      final finish = await service.enqueue(_finishShiftDraft);
+      final request = await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'request-15'),
+      );
+
+      final first = await service.retryDueOperations();
+
+      expect(first.blockedCount, 1);
+      expect(first.retryCount, 1);
+      expect(
+        (await service.get(fuel.id))?.status,
+        SyncOperationStatuses.conflict,
+      );
+      expect((await service.get(finish.id))?.attemptCount, 0);
+      expect(adapter.requests.map((request) => request.path), [
+        '/machinery-operations/fuel-issues',
+        '/site-requests',
+      ]);
+      final savedRequest = (await service.get(request.id))!;
+      final delay = nextSyncRetryDelay(
+        await service.all(),
+        scope: scope,
+        now: now,
+      );
+      expect(delay, savedRequest.nextAttemptAt!.difference(now));
+
+      now = now.add(delay!);
+      expect((await service.retryDueOperations()).successCount, 1);
+      expect(adapter.requests.last.headers['Idempotency-Key'], 'request-15');
+      expect((await service.get(finish.id))?.attemptCount, 0);
+      expect(await service.get(request.id), isNull);
+      expect(
+        nextSyncRetryDelay(await service.all(), scope: scope, now: now),
+        isNull,
+      );
+    },
+  );
+
+  test(
+    'старая отправленная смена требует проверки, независимая заявка отправляется',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.add(
+              const _AdapterResponse(statusCode: 201, body: '{"ok":true}'),
+            );
+      final service = SyncQueueService(store: store, dio: _dio(adapter));
+      final legacy = await service.enqueue(
+        const SyncQueueDraft(
+          moduleSlug: 'machinery_operations',
+          operationType: 'create_shift_report',
+          method: 'POST',
+          endpoint: '/machinery-operations/shift-reports',
+          payload: {'project_id': 15},
+        ),
+      );
+      legacy.status = SyncOperationStatuses.sending;
+      await service.update(legacy);
+      final fuel = await service.enqueue(_recordFuelDraft);
+      await service.enqueue(_siteRequestDraft(idempotencyKey: 'request-15'));
+
+      final result = await service.retryDueOperations();
+
+      expect(result.blockedCount, 1);
+      expect(result.successCount, 1);
+      expect(adapter.requests.single.path, '/site-requests');
+      expect(
+        (await service.get(legacy.id))?.lastBusinessError,
+        SyncQueueMessages.unknownOutcome,
+      );
+      expect((await service.get(fuel.id))?.attemptCount, 0);
     },
   );
 
@@ -1689,14 +2133,55 @@ void main() {
   );
 }
 
-SyncQueueDraft _siteRequestDraft({String? idempotencyKey}) {
+const _journalEntryDraft = SyncQueueDraft(
+  moduleSlug: 'construction_journal',
+  operationType: 'create_and_submit_entry',
+  method: 'POST',
+  endpoint: '/construction-journals/7/entries',
+  payload: {
+    'journal_id': 7,
+    'schedule_task_id': 11,
+    'idempotency_key': 'journal-42',
+  },
+);
+
+const _startShiftDraft = SyncQueueDraft(
+  moduleSlug: 'machinery_operations',
+  operationType: 'start_shift',
+  method: 'POST',
+  endpoint: '/machinery-operations/shift-reports',
+  payload: {'project_id': 15, 'idempotency_key': 'offline-start'},
+);
+
+const _recordFuelDraft = SyncQueueDraft(
+  moduleSlug: 'machinery_operations',
+  operationType: 'record_fuel',
+  method: 'POST',
+  endpoint: '/machinery-operations/fuel-issues',
+  payload: {
+    'shift_report_id': 42,
+    'project_id': 15,
+    'idempotency_key': 'offline-fuel',
+  },
+);
+
+const _finishShiftDraft = SyncQueueDraft(
+  moduleSlug: 'machinery_operations',
+  operationType: 'finish_shift',
+  method: 'POST',
+  endpoint: '/machinery-operations/shift-reports/42/finish',
+  payload: {'idempotency_key': 'offline-finish'},
+);
+
+SyncQueueDraft _siteRequestDraft({String? idempotencyKey, int projectId = 15}) {
   return SyncQueueDraft(
     moduleSlug: 'site_requests',
     operationType: 'create_site_request',
     method: 'POST',
     endpoint: '/site-requests',
     payload: {
-      'project_id': 15,
+      'project_id': projectId,
+      'request_type': 'material_request',
       'title': 'Материалы',
       if (idempotencyKey != null) 'idempotency_key': idempotencyKey,
     },
@@ -1753,7 +2238,7 @@ class _MemorySyncQueueStore implements SyncQueueStore {
   @override
   Future<List<QueuedSyncOperation>> all() async {
     final operations = _operations.values.toList();
-    operations.sort((left, right) => left.createdAt.compareTo(right.createdAt));
+    operations.sort((left, right) => left.id.compareTo(right.id));
 
     return operations;
   }
