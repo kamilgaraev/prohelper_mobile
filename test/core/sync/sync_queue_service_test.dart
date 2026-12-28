@@ -1480,7 +1480,7 @@ void main() {
   );
 
   test(
-    'shift replays a lost response after restart before its dependent command',
+    'shift replays a lost response in insertion order after clock rollback and restart',
     () async {
       final nativeLibrary = switch (Platform.operatingSystem) {
         'windows' => 'windows/isar.dll',
@@ -1531,7 +1531,7 @@ void main() {
             )
             ..responses.addAll(
               List.filled(
-                4,
+                5,
                 const _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
               ),
             );
@@ -1544,10 +1544,25 @@ void main() {
       );
       final service = createService();
       final start = await service.enqueue(_startShiftDraft);
+      final fuel = await service.enqueue(_recordFuelDraft);
+      now = now.subtract(const Duration(hours: 1));
       final finish = await service.enqueue(_finishShiftDraft);
+      await service.replaceDraftPayload(
+        fuel.id,
+        payload: {...fuel.payload, 'quantity': 20},
+        attachments: const [],
+      );
       await service.enqueue(_siteRequestDraft(idempotencyKey: 'request-15'));
 
+      expect(fuel.createdAt, start.createdAt);
+      expect(finish.createdAt.isBefore(fuel.createdAt), isTrue);
+      expect(finish.id, greaterThan(fuel.id));
+
       final firstRun = await service.retryDueOperations();
+      expect(
+        adapter.requests.map((request) => request.headers['Idempotency-Key']),
+        ['offline-start', 'request-15'],
+      );
       final saved = (await service.get(start.id))!;
 
       expect(firstRun.retryCount, 1);
@@ -1561,9 +1576,14 @@ void main() {
       isar = await openQueue();
       final restarted = createService();
       final persisted = await restarted.all();
-      expect(persisted.map((operation) => operation.id), [start.id, finish.id]);
+      expect(persisted.map((operation) => operation.id), [
+        start.id,
+        fuel.id,
+        finish.id,
+      ]);
       expect(persisted[0].createdAt, persisted[1].createdAt);
-      expect(persisted[0].id, lessThan(persisted[1].id));
+      expect(persisted[2].createdAt.isBefore(persisted[1].createdAt), isTrue);
+      expect(persisted[1].payload['quantity'], 20);
       await restarted.enqueue(
         _siteRequestDraft(idempotencyKey: 'request-16', projectId: 16),
       );
@@ -1576,7 +1596,7 @@ void main() {
       now = saved.nextAttemptAt!;
       final recovered = await restarted.retryDueOperations();
 
-      expect(recovered.successCount, 2);
+      expect(recovered.successCount, 3);
       expect(
         adapter.requests.map((request) => request.headers['Idempotency-Key']),
         [
@@ -1584,6 +1604,7 @@ void main() {
           'request-15',
           'request-16',
           'offline-start',
+          'offline-fuel',
           'offline-finish',
         ],
       );
@@ -2217,10 +2238,7 @@ class _MemorySyncQueueStore implements SyncQueueStore {
   @override
   Future<List<QueuedSyncOperation>> all() async {
     final operations = _operations.values.toList();
-    operations.sort((left, right) {
-      final order = left.createdAt.compareTo(right.createdAt);
-      return order == 0 ? left.id.compareTo(right.id) : order;
-    });
+    operations.sort((left, right) => left.id.compareTo(right.id));
 
     return operations;
   }
