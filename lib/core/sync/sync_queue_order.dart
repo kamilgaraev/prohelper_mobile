@@ -10,6 +10,10 @@ bool isSyncJournalSubmitEndpoint(String endpoint) =>
 bool syncGroupsShareOrder(SyncQueueGroup? earlier, SyncQueueGroup? later) =>
     earlier == null || later == null || earlier == later;
 
+bool isStandaloneAttachmentUpload(QueuedSyncOperation operation) =>
+    operation.operationType == 'upload_site_request_file' ||
+    operation.operationType == 'upload_journal_attachment';
+
 bool canAutomaticallyRetrySyncOperation(QueuedSyncOperation operation) =>
     operation.status == SyncOperationStatuses.queued ||
     (operation.status == SyncOperationStatuses.sending &&
@@ -19,6 +23,19 @@ SyncQueueGroup? syncQueueGroup(QueuedSyncOperation operation) {
   final module = operation.moduleSlug;
   final type = operation.operationType;
   if (operation.method.toUpperCase() == 'POST') {
+    if (module == 'site_requests' &&
+        type == 'upload_site_request_file' &&
+        RegExp(r'^/site-requests/\d+/files$').hasMatch(operation.endpoint)) {
+      return SyncQueueGroup.siteRequests;
+    }
+    if (module == 'construction_journal' &&
+        type == 'upload_journal_attachment' &&
+        RegExp(
+          r'^/journal-entries/\d+/attachments$',
+        ).hasMatch(operation.endpoint)) {
+      return SyncQueueGroup.machineryAndJournal;
+    }
+
     if (module == 'construction_journal' &&
         type == 'submit_entry' &&
         isSyncJournalSubmitEndpoint(operation.endpoint)) {

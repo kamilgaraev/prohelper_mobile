@@ -22,6 +22,8 @@ class SyncOperationPresentation {
         'issue_asset' => 'Выдача техники',
         'create_shift_report' => 'Рапорт смены',
         'create_site_request' => 'Заявка с объекта',
+        'upload_site_request_file' => 'Фото или файл заявки',
+        'upload_journal_attachment' => 'Фото записи журнала',
         'custody_issue' => 'Выдача со склада',
         'custody_return' => 'Возврат на склад',
         'receive_project_delivery' => 'Приёмка поставки',

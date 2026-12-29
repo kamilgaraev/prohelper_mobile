@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:dio/dio.dart';
 
 import '../network/api_exception.dart';
@@ -28,6 +30,33 @@ abstract class SyncQueueAwareRepository {
         );
       }
 
+      throw ApiException.fromDio(error, fallbackMessage: businessMessage);
+    }
+  }
+
+  Future<Response<dynamic>> executeWithDurableAttachments({
+    required Future<Response<dynamic>> Function() request,
+    required SyncQueueDraft draft,
+    required String businessMessage,
+  }) async {
+    final queue = syncQueueServiceFuture;
+    if (draft.attachments.isNotEmpty && queue != null) {
+      try {
+        return await (await queue).sendAttachmentDraft(draft);
+      } on FileSystemException {
+        throw const ApiException(SyncQueueMessages.attachmentUnavailable);
+      }
+    }
+    if (draft.attachments.isEmpty) {
+      return executeOrQueue(
+        request: request,
+        draft: draft,
+        businessMessage: businessMessage,
+      );
+    }
+    try {
+      return await request();
+    } on DioException catch (error) {
       throw ApiException.fromDio(error, fallbackMessage: businessMessage);
     }
   }

@@ -17,8 +17,306 @@ import 'package:prohelpers_mobile/core/sync/sync_queue_repository.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_store.dart';
 import 'package:prohelpers_mobile/core/sync/sync_retry_schedule.dart';
+import 'package:prohelpers_mobile/features/construction_journal/data/construction_journal_repository.dart';
+import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repository.dart';
+import 'package:prohelpers_mobile/features/quality_control/data/quality_control_repository.dart';
 
 void main() {
+  for (final (label, route, upload) in <
+    (String, String, Future<void> Function(Dio, SyncQueueService, String))
+  >[
+    (
+      'заявки',
+      '/site-requests/84/files',
+      (dio, queue, path) => SiteRequestsRepository(
+        dio,
+        syncQueueServiceFuture: Future.value(queue),
+      ).uploadFile(84, path),
+    ),
+    (
+      'журнала',
+      '/journal-entries/84/attachments',
+      (dio, queue, path) => ConstructionJournalRepository(
+        dio,
+        syncQueueServiceFuture: Future.value(queue),
+      ).uploadAttachment(84, path),
+    ),
+  ]) {
+    test(
+      'фото $label сохраняется до отправки и ждёт сверки при потере ответа',
+      () async {
+        final directory = await Directory.systemTemp.createTemp(
+          'most-photo-before-send-',
+        );
+        final photo = File('${directory.path}/photo.jpg');
+        final copy = File('${directory.path}/queued.jpg');
+        addTearDown(() async {
+          if (await photo.exists()) await photo.delete();
+          if (await copy.exists()) await copy.delete();
+          await directory.delete();
+        });
+        await photo.writeAsString('photo bytes');
+        final store = _MemorySyncQueueStore();
+        var scope = '7:9:session-a';
+        var now = DateTime.utc(2026, 12, 29);
+        final requests = <RequestOptions>[];
+        final dio =
+            Dio()
+              ..interceptors.add(
+                InterceptorsWrapper(
+                  onRequest: (options, handler) async {
+                    requests.add(options);
+                    final saved = (await store.all()).singleOrNull;
+                    if (saved == null) {
+                      handler.reject(
+                        DioException(
+                          requestOptions: options,
+                          error: 'photo was not staged',
+                        ),
+                      );
+                      return;
+                    }
+                    if (await photo.exists()) await photo.delete();
+                    handler.reject(
+                      DioException(
+                        requestOptions: options,
+                        type:
+                            requests.length == 1
+                                ? DioExceptionType.connectionTimeout
+                                : DioExceptionType.receiveTimeout,
+                      ),
+                    );
+                  },
+                ),
+              );
+        SyncQueueService worker() => SyncQueueService(
+          store: store,
+          dio: dio,
+          currentScope: () => scope,
+          now: () => now,
+          stageQueuedAttachment:
+              (attachment, owner, context) async =>
+                  (await File(attachment.path).copy(copy.path)).path,
+          materializeAttachment: (attachment, owner) async => attachment.path,
+        );
+
+        await expectLater(
+          upload(dio, worker(), photo.path),
+          throwsA(
+            isA<SyncQueuedException>().having(
+              (error) => error.requiresReview,
+              'requiresReview',
+              false,
+            ),
+          ),
+        );
+
+        final saved = (await store.all()).single;
+        final key = saved.payload['idempotency_key'];
+        expect(saved.endpoint, route);
+        expect(saved.status, SyncOperationStatuses.queued);
+        expect(key, isA<String>());
+        expect(requests.single.headers['Idempotency-Key'], key);
+        expect((requests.single.data as FormData).fields, isEmpty);
+        expect(await copy.readAsString(), 'photo bytes');
+        scope = '8:9:session-b';
+        expect((await worker().retryQueuedOperations()).successCount, 0);
+        expect(requests, hasLength(1));
+        scope = '7:9:session-a';
+        now = now.add(const Duration(minutes: 2));
+        expect((await worker().retryDueOperations()).blockedCount, 1);
+        expect(
+          (await store.all()).single.status,
+          SyncOperationStatuses.conflict,
+        );
+        expect((await worker().retryQueuedOperations()).blockedCount, 1);
+        expect(requests, hasLength(2));
+        expect(requests.last.path, route);
+        expect(requests.last.headers['Idempotency-Key'], key);
+        expect(
+          (requests.last.data as FormData).files.single.value.filename,
+          'photo.jpg',
+        );
+        expect((await store.all()).single.payload['idempotency_key'], key);
+      },
+    );
+  }
+
+  test('два фото дефекта сохраняются до POST и переживают два сбоя', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'most-defect-photos-',
+    );
+    var isar = await _openPhotoQueueIsar(directory);
+    addTearDown(() async {
+      if (isar.isOpen) await isar.close(deleteFromDisk: true);
+      await directory.delete(recursive: true);
+    });
+    final photos = [
+      await File(
+        '${directory.path}/first.jpg',
+      ).writeAsString('first photo body'),
+      await File(
+        '${directory.path}/second.jpg',
+      ).writeAsString('second photo body'),
+    ];
+    final cache = EncryptedLocalFileCache(
+      keyStore: _MemoryFileKeyStore(),
+      directoryProvider: () async => directory,
+      temporaryDirectoryProvider: () async => directory,
+    );
+    var store = IsarSyncQueueStore(isar);
+    final requests = <RequestOptions>[];
+    final bodies = <String>[];
+    final committed = <String>{};
+    var scope = '7:9:session-a';
+    var now = DateTime.utc(2026, 12, 29);
+    final dio =
+        Dio()
+          ..interceptors.add(
+            InterceptorsWrapper(
+              onRequest: (options, handler) async {
+                requests.add(options);
+                final pending = (await store.all()).singleOrNull;
+                if (pending == null || pending.attachments.length != 2) {
+                  handler.reject(
+                    DioException(
+                      requestOptions: options,
+                      error: 'photos were not persisted',
+                    ),
+                  );
+                  return;
+                }
+                bodies.add(
+                  utf8.decode(
+                    await (options.data as FormData)
+                        .finalize()
+                        .expand((part) => part)
+                        .toList(),
+                  ),
+                );
+                if (requests.length == 1) {
+                  committed.add(options.headers['Idempotency-Key'] as String);
+                  for (final photo in photos) {
+                    await photo.delete();
+                  }
+                  handler.reject(
+                    DioException(
+                      requestOptions: options,
+                      type: DioExceptionType.receiveTimeout,
+                    ),
+                  );
+                } else if (requests.length == 2) {
+                  handler.reject(
+                    DioException(
+                      requestOptions: options,
+                      type: DioExceptionType.badResponse,
+                      response: Response(
+                        requestOptions: options,
+                        statusCode: 503,
+                      ),
+                    ),
+                  );
+                } else {
+                  committed.add(options.headers['Idempotency-Key'] as String);
+                  handler.resolve(
+                    Response(requestOptions: options, statusCode: 201),
+                  );
+                }
+              },
+            ),
+          );
+    SyncQueueService worker() => SyncQueueService(
+      store: store,
+      dio: dio,
+      now: () => now,
+      currentScope: () => scope,
+      stageQueuedAttachment:
+          (attachment, owner, context) => cache.stageQueuedAttachment(
+            ownerIdentity: owner,
+            context: context,
+            sourcePath: attachment.path,
+          ),
+      materializeAttachment:
+          (attachment, owner) => cache.materialize(
+            ownerIdentity: owner,
+            encryptedPath: attachment.path,
+            context: attachment.context!,
+            fileName: attachment.filename,
+          ),
+      deleteMaterializedAttachment: cache.deleteStagedUpload,
+      deleteQueuedAttachment:
+          (attachment) => cache.deleteStagedUpload(attachment.path),
+    );
+    final repository = QualityControlRepository(
+      dio,
+      syncQueueServiceFuture: Future.value(worker()),
+    );
+
+    await expectLater(
+      repository.createDefect({
+        'project_id': 15,
+        'title': 'Трещина',
+        'inspection_required': true,
+      }, photoPaths: photos.map((file) => file.path).toList()),
+      throwsA(isA<SyncQueuedException>()),
+    );
+    final saved = (await store.all()).single;
+    final key = saved.payload['idempotency_key'];
+    expect(saved.status, SyncOperationStatuses.queued);
+    expect(saved.attachments.map((file) => file.encrypted), [true, true]);
+    expect(requests, hasLength(1));
+    expect(bodies, hasLength(1));
+    expect(committed, {key});
+
+    await isar.close();
+    isar = await _openPhotoQueueIsar(directory);
+    store = IsarSyncQueueStore(isar);
+    final restarted = worker();
+    now = now.add(const Duration(minutes: 2));
+    scope = '8:10:session-b';
+    expect((await restarted.retryQueuedOperations()).successCount, 0);
+    expect(requests, hasLength(1));
+    scope = '7:9:session-a';
+    expect((await restarted.retryDueOperations()).retryCount, 1);
+    expect((await store.all()).single.attachments, hasLength(2));
+    now = now.add(const Duration(minutes: 4));
+    expect((await restarted.retryDueOperations()).successCount, 1);
+
+    expect(committed, {key});
+    expect(requests.map((request) => request.headers['Idempotency-Key']), [
+      key,
+      key,
+      key,
+    ]);
+    expect(
+      requests.map((request) => request.path),
+      List.filled(3, '/quality-control/defects'),
+    );
+    for (final request in requests) {
+      final form = request.data as FormData;
+      expect(
+        Map<String, String>.fromEntries(form.fields),
+        containsPair('inspection_required', '1'),
+      );
+      expect(
+        Map<String, String>.fromEntries(form.fields),
+        containsPair('project_id', '15'),
+      );
+      expect(form.files.map((file) => file.value.filename), [
+        'first.jpg',
+        'second.jpg',
+      ]);
+    }
+    for (final body in bodies) {
+      expect(body, contains('first photo body'));
+      expect(body, contains('second photo body'));
+    }
+    expect(await store.all(), isEmpty);
+    for (final attachment in saved.attachments) {
+      expect(await File(attachment.path).exists(), isFalse);
+    }
+  });
+
   test('new queued actions require the authenticated session', () async {
     final store = _MemorySyncQueueStore();
     String? scope;
@@ -1482,41 +1780,13 @@ void main() {
   test(
     'shift replays a lost response in insertion order after clock rollback and restart',
     () async {
-      final nativeLibrary = switch (Platform.operatingSystem) {
-        'windows' => 'windows/isar.dll',
-        'linux' => 'linux/libisar.so',
-        'macos' => 'macos/libisar.dylib',
-        _ => null,
-      };
-      if (nativeLibrary != null) {
-        final config = File('.dart_tool/package_config.json').absolute;
-        final json =
-            jsonDecode(await config.readAsString()) as Map<String, dynamic>;
-        final packages = json['packages'] as List<dynamic>;
-        final plugin = packages.cast<Map<String, dynamic>>().firstWhere(
-          (entry) => entry['name'] == 'isar_flutter_libs',
-        );
-        final pluginDirectory = Directory.fromUri(
-          config.uri.resolve(plugin['rootUri'] as String),
-        );
-        final library = pluginDirectory.uri.resolve(nativeLibrary);
-        await Isar.initializeIsarCore(
-          libraries: {Abi.current(): library.toFilePath()},
-        );
-      }
       final directory = await Directory.systemTemp.createTemp(
         'sync-queue-restart-',
       );
-      const databaseName = 'queue-restart';
-      Future<Isar> openQueue() => Isar.open(
-        [QueuedSyncOperationSchema],
-        directory: directory.path,
-        name: databaseName,
-      );
-      var isar = await openQueue();
+      var isar = await _openPhotoQueueIsar(directory);
       addTearDown(() async {
         if (isar.isOpen) await isar.close(deleteFromDisk: true);
-        final lockFile = File('${directory.path}/$databaseName.isar-lck');
+        final lockFile = File('${directory.path}/queue-restart.isar-lck');
         if (await lockFile.exists()) await lockFile.delete();
         await directory.delete();
       });
@@ -1573,7 +1843,7 @@ void main() {
       expect((await IsarSyncQueueStore(isar).get(finish.id))?.attemptCount, 0);
 
       await isar.close();
-      isar = await openQueue();
+      isar = await _openPhotoQueueIsar(directory);
       final restarted = createService();
       final persisted = await restarted.all();
       expect(persisted.map((operation) => operation.id), [
@@ -2185,6 +2455,36 @@ SyncQueueDraft _siteRequestDraft({String? idempotencyKey, int projectId = 15}) {
       'title': 'Материалы',
       if (idempotencyKey != null) 'idempotency_key': idempotencyKey,
     },
+  );
+}
+
+Future<Isar> _openPhotoQueueIsar(Directory directory) async {
+  final nativeLibrary = switch (Platform.operatingSystem) {
+    'windows' => 'windows/isar.dll',
+    'linux' => 'linux/libisar.so',
+    'macos' => 'macos/libisar.dylib',
+    _ => null,
+  };
+  if (nativeLibrary != null) {
+    final config = File('.dart_tool/package_config.json').absolute;
+    final json =
+        jsonDecode(await config.readAsString()) as Map<String, dynamic>;
+    final packages = json['packages'] as List<dynamic>;
+    final plugin = packages.cast<Map<String, dynamic>>().firstWhere(
+      (entry) => entry['name'] == 'isar_flutter_libs',
+    );
+    final pluginDirectory = Directory.fromUri(
+      config.uri.resolve(plugin['rootUri'] as String),
+    );
+    final library = pluginDirectory.uri.resolve(nativeLibrary);
+    await Isar.initializeIsarCore(
+      libraries: {Abi.current(): library.toFilePath()},
+    );
+  }
+  return Isar.open(
+    [QueuedSyncOperationSchema],
+    directory: directory.path,
+    name: 'queue-restart',
   );
 }
 

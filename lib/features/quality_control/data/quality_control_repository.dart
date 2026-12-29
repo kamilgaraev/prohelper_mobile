@@ -109,51 +109,26 @@ class QualityControlRepository extends SyncQueueAwareRepository {
     }
     final attachments = _attachmentRefs(normalizedPhotoPaths);
 
-    try {
-      final Object requestData;
-
-      if (normalizedPhotoPaths.isNotEmpty) {
-        final formMap = <String, dynamic>{
-          ...payload.map((key, value) => MapEntry(key, _formValue(value))),
-        };
-        for (var index = 0; index < normalizedPhotoPaths.length; index++) {
-          final path = normalizedPhotoPaths[index];
-          formMap['photos[$index][type]'] = 'before';
-          formMap['photos[$index][file]'] = await MultipartFile.fromFile(
-            path,
-            filename: _fileName(path),
-          );
-        }
-        requestData = FormData.fromMap(formMap);
-      } else {
-        requestData = payload;
-      }
-
-      final response = await _dio.post(
-        '/quality-control/defects',
-        data: requestData,
-        options: Options(headers: {'Idempotency-Key': idempotencyKey}),
-      );
-      return QualityDefectModel.fromJson(
-        MobileApiResponse.dataMap(response.data),
-      );
-    } on DioException catch (error) {
-      if (SyncQueueService.shouldQueueDioException(error)) {
-        await queueAndThrow(
-          SyncQueueDraft(
-            moduleSlug: 'quality_control',
-            operationType: 'create_defect',
-            method: 'POST',
-            endpoint: '/quality-control/defects',
-            payload: payload,
-            attachments: attachments,
+    final response = await executeWithDurableAttachments(
+      request:
+          () async => _dio.post(
+            '/quality-control/defects',
+            data: await _defectPhotoData(payload, attachments),
+            options: Options(headers: {'Idempotency-Key': idempotencyKey}),
           ),
-          cause: error,
-        );
-      }
-
-      throw ApiException.fromDio(error);
-    }
+      draft: SyncQueueDraft(
+        moduleSlug: 'quality_control',
+        operationType: 'create_defect',
+        method: 'POST',
+        endpoint: '/quality-control/defects',
+        payload: payload,
+        attachments: attachments,
+      ),
+      businessMessage: 'Не удалось сохранить дефект.',
+    );
+    return QualityDefectModel.fromJson(
+      MobileApiResponse.dataMap(response.data),
+    );
   }
 
   String _newIdempotencyKey() {
@@ -250,55 +225,30 @@ class QualityControlRepository extends SyncQueueAwareRepository {
     }
     final attachments = _attachmentRefs(normalizedPhotoPaths);
 
-    try {
-      final Object data;
-
-      if (normalizedPhotoPaths.isNotEmpty) {
-        final formMap = <String, dynamic>{
-          if (trimmedComment != null && trimmedComment.isNotEmpty)
-            'comment': trimmedComment,
-        };
-        for (var index = 0; index < normalizedPhotoPaths.length; index++) {
-          final path = normalizedPhotoPaths[index];
-          formMap['photos[$index][type]'] = 'after';
-          formMap['photos[$index][file]'] = await MultipartFile.fromFile(
-            path,
-            filename: _fileName(path),
-          );
-        }
-        data = FormData.fromMap(formMap);
-      } else {
-        data = {
-          if (trimmedComment != null && trimmedComment.isNotEmpty)
-            'comment': trimmedComment,
-        };
-      }
-
-      final response = await _dio.post(
-        '/quality-control/defects/$id/resolve',
-        data: data,
-        options: Options(headers: {'Idempotency-Key': idempotencyKey}),
-      );
-      return QualityDefectModel.fromJson(
-        MobileApiResponse.dataMap(response.data),
-      );
-    } on DioException catch (error) {
-      if (SyncQueueService.shouldQueueDioException(error)) {
-        await queueAndThrow(
-          SyncQueueDraft(
-            moduleSlug: 'quality_control',
-            operationType: 'resolve_defect',
-            method: 'POST',
-            endpoint: '/quality-control/defects/$id/resolve',
-            payload: payload,
-            attachments: attachments,
+    final endpoint = '/quality-control/defects/$id/resolve';
+    final response = await executeWithDurableAttachments(
+      request:
+          () async => _dio.post(
+            endpoint,
+            data: await _defectPhotoData(
+              Map<String, dynamic>.of(payload)..remove('idempotency_key'),
+              attachments,
+            ),
+            options: Options(headers: {'Idempotency-Key': idempotencyKey}),
           ),
-          cause: error,
-        );
-      }
-
-      throw ApiException.fromDio(error);
-    }
+      draft: SyncQueueDraft(
+        moduleSlug: 'quality_control',
+        operationType: 'resolve_defect',
+        method: 'POST',
+        endpoint: endpoint,
+        payload: payload,
+        attachments: attachments,
+      ),
+      businessMessage: 'Не удалось закрыть дефект.',
+    );
+    return QualityDefectModel.fromJson(
+      MobileApiResponse.dataMap(response.data),
+    );
   }
 
   Future<QualityDefectModel> verifyDefect(int id, {String? comment}) async {
@@ -367,6 +317,28 @@ class QualityAssigneeModel {
         name: (json['name'] ?? '').toString(),
         email: json['email']?.toString(),
       );
+}
+
+Future<Object> _defectPhotoData(
+  Map<String, dynamic> fields,
+  List<SyncAttachmentRef> attachments,
+) async {
+  if (attachments.isEmpty) return fields;
+  final form = FormData.fromMap(
+    fields.map((key, value) => MapEntry(key, _formValue(value))),
+  );
+  for (final attachment in attachments) {
+    form.files.add(
+      MapEntry(
+        attachment.field,
+        await MultipartFile.fromFile(
+          attachment.path,
+          filename: attachment.filename,
+        ),
+      ),
+    );
+  }
+  return form;
 }
 
 Object? _formValue(Object? value) {

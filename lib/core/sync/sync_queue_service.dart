@@ -19,6 +19,7 @@ class SyncQueueMessages {
       'Недостаточно прав для отправки сохраненной операции.';
   static const unknownOutcome =
       'Неизвестно, выполнено ли действие на сервере. Проверьте его перед повторной отправкой.';
+  static const waitingForPredecessor = 'Ждёт предыдущей операции.';
   static const attachmentUnavailable =
       'Не удалось открыть вложение. Прикрепите файл повторно.';
 }
@@ -336,12 +337,10 @@ class SyncQueueService {
   }
 
   String _newAttachmentContext(SyncQueueDraft draft, int index) {
-    final idempotencyKey = draft.payload['idempotency_key']?.toString();
-    final uniqueOperation =
-        idempotencyKey != null && idempotencyKey.isNotEmpty
-            ? idempotencyKey
-            : '${_now().microsecondsSinceEpoch}-${Random.secure().nextInt(0x7fffffff)}';
-    return 'sync-queue:${draft.moduleSlug}:${draft.operationType}:$uniqueOperation:$index';
+    final key = draft.payload['idempotency_key'];
+    final entropy = Random.secure().nextInt(0x7fffffff);
+    final stagingId = '${_now().microsecondsSinceEpoch}-$entropy';
+    return 'sync-queue:${draft.moduleSlug}:${draft.operationType}:$key:$stagingId:$index';
   }
 
   Future<void> _deleteQueuedAttachments(
@@ -437,6 +436,92 @@ class SyncQueueService {
     );
   }
 
+  Future<Response<dynamic>> sendAttachmentDraft(SyncQueueDraft draft) async {
+    final scope = currentScope;
+    var processing = _processing;
+    while (processing != null) {
+      await processing;
+      processing = _processing;
+    }
+    if (scope != currentScope) {
+      throw const ApiException(SyncQueueMessages.permissionDenied);
+    }
+
+    final completion = Completer<SyncQueueProcessResult>();
+    _processing = completion.future;
+    _RetryOutcome? outcome;
+    try {
+      final key = draft.payload['idempotency_key'];
+      final pending =
+          requiresScope ? await forCurrentOwner() : await _store.all();
+      if (scope != currentScope) {
+        throw const ApiException(SyncQueueMessages.permissionDenied);
+      }
+      for (final candidate in pending) {
+        if (key == null || candidate.payload['idempotency_key'] != key) {
+          continue;
+        }
+        throw SyncQueuedException(
+          queueId: candidate.id,
+          requiresReview: candidate.status == SyncOperationStatuses.conflict,
+          message: candidate.lastBusinessError,
+        );
+      }
+      final operation = await enqueue(draft);
+      final operations =
+          requiresScope ? await forCurrentOwner() : await _store.all();
+      if (scope != currentScope) {
+        throw const ApiException(SyncQueueMessages.permissionDenied);
+      }
+      if (_waitsForPredecessor(operation, operations)) {
+        operation.lastBusinessError = SyncQueueMessages.waitingForPredecessor;
+        await _save(operation);
+      } else if (_onlineVerified?.call() != false) {
+        Response<dynamic>? accepted;
+        outcome = await _retryOperation(
+          operation,
+          verifiedScope: scope,
+          onAccepted: (response) => accepted = response,
+        );
+        if (accepted != null) return accepted!;
+      }
+
+      if (scope != currentScope) {
+        throw const ApiException(SyncQueueMessages.permissionDenied);
+      }
+      throw SyncQueuedException(
+        queueId: operation.id,
+        requiresReview: operation.status == SyncOperationStatuses.conflict,
+        message: operation.lastBusinessError,
+      );
+    } finally {
+      _processing = null;
+      completion.complete(_singleOutcome(outcome));
+    }
+  }
+
+  bool _waitsForPredecessor(
+    QueuedSyncOperation operation,
+    List<QueuedSyncOperation> operations,
+  ) {
+    final index = operations.indexWhere((item) => item.id == operation.id);
+    if (index < 0) return true;
+    final group = syncQueueGroup(operation);
+    return operations
+        .take(index)
+        .any(
+          (predecessor) =>
+              syncGroupsShareOrder(syncQueueGroup(predecessor), group),
+        );
+  }
+
+  SyncQueueProcessResult _singleOutcome(_RetryOutcome? outcome) =>
+      SyncQueueProcessResult(
+        successCount: outcome == _RetryOutcome.success ? 1 : 0,
+        retryCount: outcome == _RetryOutcome.retry ? 1 : 0,
+        blockedCount: outcome == _RetryOutcome.blocked ? 1 : 0,
+      );
+
   Future<SyncQueueProcessResult> retryDueOperations() {
     return _startProcessing(ignoreBackoff: false);
   }
@@ -495,17 +580,7 @@ class SyncQueueService {
     }
 
     final operations = await forCurrentOwner();
-    final operationIndex = operations.indexWhere((item) => item.id == id);
-    final group = syncQueueGroup(operation);
-    final hasPredecessor =
-        operationIndex > 0 &&
-        operations
-            .take(operationIndex)
-            .any(
-              (predecessor) =>
-                  syncGroupsShareOrder(syncQueueGroup(predecessor), group),
-            );
-    if (operationIndex < 0 || hasPredecessor) {
+    if (_waitsForPredecessor(operation, operations)) {
       return const SyncQueueProcessResult(
         successCount: 0,
         retryCount: 0,
@@ -514,11 +589,7 @@ class SyncQueueService {
     }
 
     final outcome = await _retryOperation(operation, verifiedScope: scope);
-    return SyncQueueProcessResult(
-      successCount: outcome == _RetryOutcome.success ? 1 : 0,
-      retryCount: outcome == _RetryOutcome.retry ? 1 : 0,
-      blockedCount: outcome == _RetryOutcome.blocked ? 1 : 0,
-    );
+    return _singleOutcome(outcome);
   }
 
   Future<SyncQueueProcessResult> _startProcessing({
@@ -648,6 +719,7 @@ class SyncQueueService {
   Future<_RetryOutcome> _retryOperation(
     QueuedSyncOperation operation, {
     required String? verifiedScope,
+    void Function(Response<dynamic>)? onAccepted,
   }) async {
     final operationScope = operation.payload['queue_scope']?.toString();
     if (requiresScope && verifiedScope != currentScope) {
@@ -714,9 +786,16 @@ class SyncQueueService {
         ),
       );
       if (requiresScope && verifiedScope != currentScope) {
+        final ambiguousUpload = isStandaloneAttachmentUpload(operation);
         operation
-          ..status = SyncOperationStatuses.queued
-          ..lastBusinessError = SyncQueueMessages.permissionDenied;
+          ..status =
+              ambiguousUpload
+                  ? SyncOperationStatuses.conflict
+                  : SyncOperationStatuses.queued
+          ..lastBusinessError =
+              ambiguousUpload
+                  ? SyncQueueMessages.unknownOutcome
+                  : SyncQueueMessages.permissionDenied;
         await _save(operation);
         return _RetryOutcome.blocked;
       }
@@ -740,6 +819,7 @@ class SyncQueueService {
       }
       await _remove(operation.id);
       await _deleteQueuedAttachments(operation.attachments);
+      onAccepted?.call(response);
       return _RetryOutcome.success;
     } on DioException catch (error) {
       final statusCode = error.response?.statusCode;
@@ -997,16 +1077,31 @@ class SyncQueueService {
         )) {
       payload.remove('idempotency_key');
     }
+    if (isStandaloneAttachmentUpload(operation)) {
+      payload.remove('idempotency_key');
+    }
     if (attachments.isEmpty) {
       return payload;
     }
 
-    final formData = FormData();
-    payload.forEach((key, value) {
-      if (value != null) {
-        formData.fields.add(MapEntry(key, _formValue(value)));
-      }
-    });
+    final formData =
+        operation.moduleSlug == 'quality_control' &&
+                operation.operationType == 'create_defect'
+            ? FormData.fromMap(
+              payload.map(
+                (key, value) =>
+                    MapEntry(key, value is bool ? (value ? '1' : '0') : value),
+              ),
+            )
+            : FormData();
+    if (operation.moduleSlug != 'quality_control' ||
+        operation.operationType != 'create_defect') {
+      payload.forEach((key, value) {
+        if (value != null) {
+          formData.fields.add(MapEntry(key, _formValue(value)));
+        }
+      });
+    }
 
     for (final attachment in attachments) {
       formData.files.add(

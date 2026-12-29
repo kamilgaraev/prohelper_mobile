@@ -273,7 +273,7 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
       wirePayload.addAll(files[index].fields(prefix));
       attachments.add(files[index].attachment(prefix));
     }
-    final response = await executeOrQueue(
+    final response = await executeWithDurableAttachments(
       request:
           () async => _dio.post(
             path,
@@ -314,7 +314,7 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
       ...metadata,
     };
     final scope = (await syncQueueServiceFuture)?.currentScope;
-    await executeOrQueue(
+    await executeWithDurableAttachments(
       request:
           () async => _dio.post(
             target,

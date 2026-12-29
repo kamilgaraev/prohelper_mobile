@@ -1,9 +1,7 @@
-import 'dart:async';
 import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
-import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
 import 'package:prohelpers_mobile/features/construction_journal/data/construction_journal_models.dart';
 import 'package:prohelpers_mobile/features/construction_journal/data/construction_journal_repository.dart';
 
@@ -41,7 +39,7 @@ void main() {
   );
 
   test(
-    'online photo upload uses scoped multipart file and never prepares a sync operation',
+    'online photo upload without a queue uses the scoped multipart route',
     () async {
       final directory = await Directory.systemTemp.createTemp(
         'most-photo-test-',
@@ -66,11 +64,7 @@ void main() {
                 },
               ),
             );
-      final unusedQueue = Completer<SyncQueueService>();
-      await ConstructionJournalRepository(
-        dio,
-        syncQueueServiceFuture: unusedQueue.future,
-      ).uploadAttachment(84, photo.path);
+      await ConstructionJournalRepository(dio).uploadAttachment(84, photo.path);
       expect(request!.path, '/journal-entries/84/attachments');
       expect(request!.method, 'POST');
       final body = request!.data as FormData;
@@ -80,7 +74,7 @@ void main() {
     },
   );
 
-  test('offline upload reports error instead of enqueueing a file', () async {
+  test('offline upload without a queue reports that sending failed', () async {
     final directory = await Directory.systemTemp.createTemp(
       'most-photo-offline-',
     );
@@ -100,12 +94,8 @@ void main() {
                   ),
             ),
           );
-    final unusedQueue = Completer<SyncQueueService>();
     await expectLater(
-      ConstructionJournalRepository(
-        dio,
-        syncQueueServiceFuture: unusedQueue.future,
-      ).uploadAttachment(84, photo.path),
+      ConstructionJournalRepository(dio).uploadAttachment(84, photo.path),
       throwsA(isA<ApiException>()),
     );
   });
