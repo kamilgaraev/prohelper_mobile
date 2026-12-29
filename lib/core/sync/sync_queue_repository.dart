@@ -8,9 +8,23 @@ import 'sync_queue_draft.dart';
 import 'sync_queue_service.dart';
 
 abstract class SyncQueueAwareRepository {
-  const SyncQueueAwareRepository(this.syncQueueServiceFuture);
+  const SyncQueueAwareRepository(
+    this.syncQueueServiceFuture, {
+    this.currentAttachmentScope,
+  });
 
   final Future<SyncQueueService>? syncQueueServiceFuture;
+  final String? Function()? currentAttachmentScope;
+
+  String? captureAttachmentScope() {
+    final readScope = currentAttachmentScope;
+    if (readScope == null) return null;
+    final scope = readScope();
+    if (scope == null) {
+      throw const ApiException(SyncQueueMessages.permissionDenied);
+    }
+    return scope;
+  }
 
   Future<T> executeOrQueue<T>({
     required Future<T> Function() request,
@@ -38,11 +52,16 @@ abstract class SyncQueueAwareRepository {
     required Future<Response<dynamic>> Function() request,
     required SyncQueueDraft draft,
     required String businessMessage,
+    String? expectedScope,
   }) async {
     final queue = syncQueueServiceFuture;
     if (draft.attachments.isNotEmpty && queue != null) {
+      final scope = expectedScope ?? captureAttachmentScope();
       try {
-        return await (await queue).sendAttachmentDraft(draft);
+        return await (await queue).sendAttachmentDraft(
+          draft,
+          expectedScope: scope,
+        );
       } on FileSystemException {
         throw const ApiException(SyncQueueMessages.attachmentUnavailable);
       }

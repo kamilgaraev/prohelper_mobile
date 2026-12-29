@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../sync/presentation/pending_sync_screen.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/error/user_message.dart';
@@ -1381,13 +1382,7 @@ class _IncomingControlEditorState extends ConsumerState<IncomingControlEditor> {
 }
 
 void _queued(BuildContext context, SyncQueuedException error) =>
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '${error.message} Приход и решение ещё не подтверждены сервером.',
-        ),
-      ),
-    );
+    showPendingFieldAttachment(context, error);
 String _displayValue(String value) => switch (value) {
   'compliant' => 'Соответствует',
   'not_checked' => 'Не проверено',

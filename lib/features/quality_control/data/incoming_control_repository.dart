@@ -8,6 +8,7 @@ import '../../../core/sync/sync_queue_draft.dart';
 import '../../../core/sync/sync_queue_provider.dart';
 import '../../../core/sync/sync_queue_repository.dart';
 import '../../../core/sync/sync_queue_service.dart';
+import '../../auth/domain/auth_provider.dart';
 import 'incoming_control_model.dart';
 import 'incoming_control_upload.dart';
 
@@ -17,6 +18,8 @@ final incomingControlRepositoryProvider = Provider<IncomingControlRepository>((
   return IncomingControlRepository(
     ref.read(dioProvider),
     syncQueueServiceFuture: ref.read(syncQueueServiceProvider.future),
+    currentAttachmentScope:
+        () => attachmentScopeForAuth(ref.read(authProvider)),
   );
 });
 
@@ -24,7 +27,11 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
   IncomingControlRepository(
     this._dio, {
     Future<SyncQueueService>? syncQueueServiceFuture,
-  }) : super(syncQueueServiceFuture);
+    String? Function()? currentAttachmentScope,
+  }) : super(
+         syncQueueServiceFuture,
+         currentAttachmentScope: currentAttachmentScope,
+       );
   final Dio _dio;
   static const endpoint = '/quality-control/incoming-controls';
 
@@ -264,7 +271,9 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
     List<IncomingControlUpload> files = const [],
   }) async {
     final key = payload['idempotency_key'].toString();
-    final scope = (await syncQueueServiceFuture)?.currentScope;
+    final scope =
+        captureAttachmentScope() ??
+        (files.isEmpty ? (await syncQueueServiceFuture)?.currentScope : null);
     final wirePayload =
         files.isEmpty ? payload : flattenIncomingControlFields(payload);
     final attachments = <SyncAttachmentRef>[];
@@ -292,6 +301,7 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
         attachments: attachments,
       ),
       businessMessage: 'Не удалось сохранить входной контроль.',
+      expectedScope: scope,
     );
     return IncomingControlModel.fromJson(
       MobileApiResponse.dataMap(response.data),
@@ -313,7 +323,7 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
       'kind': kind,
       ...metadata,
     };
-    final scope = (await syncQueueServiceFuture)?.currentScope;
+    final scope = captureAttachmentScope();
     await executeWithDurableAttachments(
       request:
           () async => _dio.post(
@@ -335,6 +345,7 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
         ],
       ),
       businessMessage: 'Не удалось сохранить фотографию контроля.',
+      expectedScope: scope,
     );
   }
 }

@@ -9,6 +9,7 @@ import 'isar_sync_queue_store.dart';
 import 'sync_queue_service.dart';
 import 'sync_queue_store.dart';
 import '../../features/auth/domain/auth_provider.dart';
+import '../../features/auth/domain/auth_session_provider.dart';
 
 bool shouldAutoFlushQueueOnAuthTransition({
   required bool previousOnlineVerified,
@@ -60,8 +61,11 @@ final syncQueueServiceProvider = FutureProvider<SyncQueueService>((ref) async {
       next,
     );
     if (scopeToClear != null) {
-      unawaited(fileCache.clearIdentity(scopeToClear));
-      unawaited(service.clearScope(scopeToClear));
+      unawaited(
+        service
+            .clearScope(scopeToClear)
+            .whenComplete(() => fileCache.clearIdentity(scopeToClear)),
+      );
     }
     final wasVerified =
         previous is AuthAuthenticated &&
@@ -91,6 +95,8 @@ final syncQueueServiceProvider = FutureProvider<SyncQueueService>((ref) async {
       final identity = state.sessionIdentity!;
       return '${identity.userId}:${identity.organizationId ?? 0}:${identity.sessionId}';
     },
+    attachmentContextAvailable:
+        () => ref.read(authOrganizationSwitchCountProvider) == 0,
     onlineVerified: () {
       final state = ref.read(authProvider);
       return state is AuthAuthenticated &&

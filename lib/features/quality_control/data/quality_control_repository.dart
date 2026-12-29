@@ -10,6 +10,7 @@ import '../../../core/sync/sync_queue_draft.dart';
 import '../../../core/sync/sync_queue_provider.dart';
 import '../../../core/sync/sync_queue_repository.dart';
 import '../../../core/sync/sync_queue_service.dart';
+import '../../auth/domain/auth_provider.dart';
 import 'quality_defect_model.dart';
 
 final qualityControlRepositoryProvider = Provider<QualityControlRepository>((
@@ -18,6 +19,8 @@ final qualityControlRepositoryProvider = Provider<QualityControlRepository>((
   return QualityControlRepository(
     ref.read(dioProvider),
     syncQueueServiceFuture: ref.read(syncQueueServiceProvider.future),
+    currentAttachmentScope:
+        () => attachmentScopeForAuth(ref.read(authProvider)),
   );
 });
 
@@ -25,7 +28,11 @@ class QualityControlRepository extends SyncQueueAwareRepository {
   QualityControlRepository(
     this._dio, {
     Future<SyncQueueService>? syncQueueServiceFuture,
-  }) : super(syncQueueServiceFuture);
+    String? Function()? currentAttachmentScope,
+  }) : super(
+         syncQueueServiceFuture,
+         currentAttachmentScope: currentAttachmentScope,
+       );
 
   final Dio _dio;
 

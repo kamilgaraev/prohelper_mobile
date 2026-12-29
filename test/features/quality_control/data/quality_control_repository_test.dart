@@ -489,8 +489,10 @@ class _CaptureSuccessAdapter implements HttpClientAdapter {
     }
     bodyBytes = bytes.takeBytes();
     return ResponseBody.fromString(
-      '{"success":true}',
-      200,
+      options.path.endsWith('/resolve')
+          ? '{"success":true,"data":{"id":7}}'
+          : '{"success":true,"data":{"id":8,"project_id":9}}',
+      options.path.endsWith('/resolve') ? 200 : 201,
       headers: {
         Headers.contentTypeHeader: [Headers.jsonContentType],
       },
@@ -519,8 +521,10 @@ class _MultipartCaptureAdapter implements HttpClientAdapter {
     body = latin1.decode(bytes.takeBytes());
 
     return ResponseBody.fromString(
-      '{"success":true}',
-      200,
+      options.path.endsWith('/resolve')
+          ? '{"success":true,"data":{"id":7}}'
+          : '{"success":true,"data":{"id":8,"project_id":9}}',
+      options.path.endsWith('/resolve') ? 200 : 201,
       headers: {
         Headers.contentTypeHeader: [Headers.jsonContentType],
       },

@@ -5,6 +5,8 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/error/user_message.dart';
 import '../../../core/network/api_exception.dart';
+import '../../../core/sync/sync_queue_provider.dart';
+import '../../../core/sync/sync_queue_service.dart';
 import '../../../core/storage/secure_storage_service.dart';
 import '../data/auth_repository.dart';
 import '../data/auth_session_identity.dart';
@@ -101,6 +103,16 @@ AuthSessionIdentity? retainedSessionIdentity(AuthState state) =>
       _ => null,
     };
 
+String? attachmentScopeForAuth(AuthState state) =>
+    state is AuthAuthenticated
+        ? attachmentScopeOfIdentity(state.sessionIdentity)
+        : null;
+
+String? attachmentScopeOfIdentity(AuthSessionIdentity? identity) =>
+    identity == null
+        ? null
+        : '${identity.userId}:${identity.organizationId ?? 0}:${identity.sessionId}';
+
 const _sessionEndedMessage =
     'Сессия завершена. Войдите снова, чтобы продолжить работу и отправить сохранённые изменения.';
 const _connectionBackMessage =
@@ -131,6 +143,12 @@ authProvider = StateNotifierProvider<AuthNotifier, AuthState>((ref) {
     quickUnlock: ref.read(quickUnlockServiceProvider),
     biometricUnlock: ref.read(biometricUnlockProvider),
     autoCheckAuth: false,
+    beforeOrganizationSwitch: (identity) async {
+      final scope = attachmentScopeOfIdentity(identity)!;
+      final queue = await ref.read(syncQueueServiceProvider.future);
+      final pending = await queue.pendingPhotoId(scope);
+      if (pending != null) throw PendingFieldAttachmentsException(pending);
+    },
     beforeContextChange: () async {
       await (await ref.read(
         bimOfflineServiceProvider.future,
@@ -169,6 +187,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
     bool autoCheckAuth = true,
     Future<void> Function()? beforeLogout,
     Future<void> Function()? beforeContextChange,
+    Future<void> Function(AuthSessionIdentity)? beforeOrganizationSwitch,
     void Function(bool)? onOrganizationSwitching,
     Future<void> Function(AuthSessionIdentity identity)? discardLockedSession,
     void Function()? onSessionInvalidated,
@@ -177,6 +196,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
        _quickUnlock = quickUnlock ?? QuickUnlockService(_storage),
        _biometric = biometricUnlock ?? const UnavailableBiometricUnlock(),
        _beforeContextChange = beforeContextChange,
+       _beforeOrganizationSwitch = beforeOrganizationSwitch,
        _onOrganizationSwitching = onOrganizationSwitching,
        _onSessionInvalidated = onSessionInvalidated,
        _beforeLogout = beforeLogout,
@@ -193,6 +213,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
   final void Function()? _onSessionInvalidated;
   final Future<void> Function()? _beforeLogout;
   final Future<void> Function()? _beforeContextChange;
+  final Future<void> Function(AuthSessionIdentity)? _beforeOrganizationSwitch;
   final void Function(bool)? _onOrganizationSwitching;
   final Future<void> Function(AuthSessionIdentity identity)?
   _discardLockedSession;
@@ -320,32 +341,35 @@ class AuthNotifier extends StateNotifier<AuthState> {
     if (currentIdentity == null) return;
     if (currentIdentity.organizationId == organizationId) return;
     await _beforeContextChange?.call();
-    final currentAuth = state;
-    if (!mounted ||
-        currentAuth is! AuthAuthenticated ||
-        currentAuth.sessionIdentity != currentIdentity) {
-      return;
-    }
-    final operation = ++_operation;
     _onOrganizationSwitching?.call(true);
     try {
-      final updatedUser = await _repository.switchOrganization(
-        organizationId,
-        canCommit: () => _isCurrent(operation),
-      );
-      if (!_isCurrent(operation)) return;
-      final identity = _identity(updatedUser, currentIdentity.sessionId);
-      state = AuthAuthenticated(
-        updatedUser,
-        sessionIdentity: identity,
-        isOnlineVerified: true,
-      );
-      await _saveOfflineUser(updatedUser, identity, operation);
-    } catch (_) {
-      if (_isCurrent(operation)) {
-        state = auth;
+      await _beforeOrganizationSwitch?.call(currentIdentity);
+      final currentAuth = state;
+      if (!mounted ||
+          currentAuth is! AuthAuthenticated ||
+          currentAuth.sessionIdentity != currentIdentity) {
+        return;
       }
-      rethrow;
+      final operation = ++_operation;
+      try {
+        final updatedUser = await _repository.switchOrganization(
+          organizationId,
+          canCommit: () => _isCurrent(operation),
+        );
+        if (!_isCurrent(operation)) return;
+        final identity = _identity(updatedUser, currentIdentity.sessionId);
+        state = AuthAuthenticated(
+          updatedUser,
+          sessionIdentity: identity,
+          isOnlineVerified: true,
+        );
+        await _saveOfflineUser(updatedUser, identity, operation);
+      } catch (_) {
+        if (_isCurrent(operation)) {
+          state = auth;
+        }
+        rethrow;
+      }
     } finally {
       if (mounted) _onOrganizationSwitching?.call(false);
     }

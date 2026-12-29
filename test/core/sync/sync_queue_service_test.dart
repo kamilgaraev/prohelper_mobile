@@ -142,6 +142,152 @@ void main() {
     );
   }
 
+  for (final body in <Object?>[
+    null,
+    '<html>gateway</html>',
+    {
+      'success': false,
+      'data': {'id': 42},
+    },
+  ]) {
+    test(
+      'ответ без подтверждения вложения оставляет файл на сверку: $body',
+      () async {
+        final directory = await Directory.systemTemp.createTemp(
+          'most-photo-ack-',
+        );
+        final photo = await File(
+          '${directory.path}/photo.jpg',
+        ).writeAsString('photo for review');
+        addTearDown(() => directory.delete(recursive: true));
+        final store = _MemorySyncQueueStore();
+        var requests = 0;
+        final dio =
+            Dio()
+              ..interceptors.add(
+                InterceptorsWrapper(
+                  onRequest: (options, handler) {
+                    requests++;
+                    handler.resolve(
+                      Response(
+                        requestOptions: options,
+                        statusCode: 200,
+                        data: body,
+                      ),
+                    );
+                  },
+                ),
+              );
+        final repository = SiteRequestsRepository(
+          dio,
+          syncQueueServiceFuture: Future.value(
+            SyncQueueService(store: store, dio: dio),
+          ),
+        );
+        await expectLater(
+          repository.uploadFile(84, photo.path),
+          throwsA(
+            isA<SyncQueuedException>().having(
+              (error) => error.requiresReview,
+              'requiresReview',
+              true,
+            ),
+          ),
+        );
+        final saved = (await store.all()).single;
+        final identical = await File(
+          '${directory.path}/renamed.jpg',
+        ).writeAsString('photo for review');
+        await expectLater(
+          repository.uploadFile(84, identical.path),
+          throwsA(
+            isA<SyncQueuedException>().having(
+              (error) => error.queueId,
+              'queueId',
+              saved.id,
+            ),
+          ),
+        );
+        expect((await store.all()).single.id, saved.id);
+        expect(requests, 1);
+        expect(await photo.exists(), isTrue);
+      },
+    );
+  }
+
+  test(
+    'снимок владельца проверяется после ожидания и до записи фото',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'most-photo-owner-',
+      );
+      final photo = await File(
+        '${directory.path}/photo.jpg',
+      ).writeAsString('old owner');
+      addTearDown(() => directory.delete(recursive: true));
+      final queue = Completer<SyncQueueService>();
+      final store = _MemorySyncQueueStore();
+      final adapter = _QueueHttpAdapter();
+      final dio = _dio(adapter);
+      var scope = '7:9:session-a';
+      final repo = SiteRequestsRepository(
+        dio,
+        syncQueueServiceFuture: queue.future,
+        currentAttachmentScope: () => scope,
+      );
+
+      final send = repo.uploadFile(84, photo.path);
+      final checked = expectLater(send, throwsA(isA<ApiException>()));
+      scope = '8:10:session-b';
+      queue.complete(
+        SyncQueueService(store: store, dio: dio, currentScope: () => scope),
+      );
+      await checked;
+      expect(await store.all(), isEmpty);
+      expect(adapter.requests, isEmpty);
+    },
+  );
+
+  test('сверка файла не задерживает фото другой заявки', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'most-independent-photo-',
+    );
+    final photo = await File(
+      '${directory.path}/photo.jpg',
+    ).writeAsString('separate parent');
+    addTearDown(() => directory.delete(recursive: true));
+    final store = _MemorySyncQueueStore();
+    final adapter =
+        _QueueHttpAdapter()
+          ..responses.add(
+            const _AdapterResponse(
+              statusCode: 201,
+              body: '{"success":true,"data":{"id":12}}',
+            ),
+          );
+    final service = SyncQueueService(store: store, dio: _dio(adapter));
+    SyncQueueDraft upload(int id) => SyncQueueDraft(
+      moduleSlug: 'site_requests',
+      operationType: 'upload_site_request_file',
+      method: 'POST',
+      endpoint: '/site-requests/$id/files',
+      payload: {'idempotency_key': 'test-attachment-$id'},
+      attachments: [SyncAttachmentRef(field: 'file', path: photo.path)],
+    );
+    final blocked = await service.enqueue(upload(84));
+    blocked.status = SyncOperationStatuses.conflict;
+    await service.update(blocked);
+    final independent = await service.enqueue(upload(85));
+
+    final result = await service.retryDueOperations();
+
+    expect(result.blockedCount, 1);
+    expect(result.successCount, 1);
+    expect(adapter.requests.single.path, '/site-requests/85/files');
+    expect(await service.get(independent.id), isNull);
+    expect(await service.get(blocked.id), isNotNull);
+  });
+
   test('два фото дефекта сохраняются до POST и переживают два сбоя', () async {
     final directory = await Directory.systemTemp.createTemp(
       'most-defect-photos-',
@@ -219,7 +365,14 @@ void main() {
                 } else {
                   committed.add(options.headers['Idempotency-Key'] as String);
                   handler.resolve(
-                    Response(requestOptions: options, statusCode: 201),
+                    Response(
+                      requestOptions: options,
+                      statusCode: 201,
+                      data: {
+                        'success': true,
+                        'data': {'id': 42, 'project_id': 15},
+                      },
+                    ),
                   );
                 }
               },

@@ -3,6 +3,8 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
+import 'package:prohelpers_mobile/features/sync/presentation/pending_sync_screen.dart';
 import 'package:prohelpers_mobile/core/theme/app_colors.dart';
 import 'package:prohelpers_mobile/core/design/pro_status.dart';
 import 'package:prohelpers_mobile/core/theme/app_typography.dart';
@@ -618,6 +620,8 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
           .read(siteRequestsRepositoryProvider)
           .uploadFile(requestId, photo.path);
       if (sameContext()) setState(_load);
+    } on SyncQueuedException catch (error) {
+      if (mounted && sameContext()) showPendingFieldAttachment(context, error);
     } catch (error) {
       if (mounted && sameContext()) AppErrorNotice.show(context, error);
     } finally {
