@@ -47,13 +47,28 @@ void main() {
         )..httpClientAdapter = adapter;
         final queueStore = _QueueStore();
         final staged = <List<int>>[];
+        var temporaryFiles = 0;
         final queue = SyncQueueService(
           store: queueStore,
           dio: dio,
           currentScope: () => '1:4:session',
           stageQueuedAttachment: (attachment, owner, context) async {
-            staged.add(File(attachment.path).readAsBytesSync());
-            return 'durable-$context.enc';
+            final bytes = File(attachment.path).readAsBytesSync();
+            staged.add(bytes);
+            final stored = File(
+              '${directory.path}/durable-${staged.length}.enc',
+            );
+            stored.writeAsBytesSync(bytes);
+            return stored.path;
+          },
+          materializeAttachment: (attachment, owner) async {
+            final copy = File(attachment.path).copySync(
+              '${directory.path}/materialized-${++temporaryFiles}.pdf',
+            );
+            return copy.path;
+          },
+          deleteMaterializedAttachment: (path) async {
+            File(path).deleteSync();
           },
         );
         final navigator = GlobalKey<NavigatorState>();
@@ -162,6 +177,10 @@ void main() {
         expect(staged.single, 'original-passport'.codeUnits);
         final queued = (await queueStore.all()).single;
         expect(queued.attachments.single.encrypted, true);
+        expect(
+          File(queued.attachments.single.path).readAsBytesSync(),
+          'original-passport'.codeUnits,
+        );
         expect(queued.payload['project_id'].toString(), '4');
         expect(queued.payload['queue_scope'], '1:4:session');
         expect(passport.existsSync(), false);
