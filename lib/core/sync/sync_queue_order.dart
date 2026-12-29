@@ -1,6 +1,14 @@
 import 'queued_sync_operation.dart';
 
-enum SyncQueueGroup { siteRequests, machineryAndJournal, qualityDefects }
+enum SyncQueueKind {
+  siteRequests,
+  machineryAndJournal,
+  qualityDefects,
+  incomingControl,
+  attachment,
+}
+
+typedef SyncQueueGroup = (SyncQueueKind, String?);
 
 final _journalSubmitEndpoint = RegExp(r'^/journal-entries/\d+/submit$');
 
@@ -8,7 +16,14 @@ bool isSyncJournalSubmitEndpoint(String endpoint) =>
     _journalSubmitEndpoint.hasMatch(endpoint);
 
 bool syncGroupsShareOrder(SyncQueueGroup? earlier, SyncQueueGroup? later) =>
-    earlier == null || later == null || earlier == later;
+    earlier == null ||
+    later == null ||
+    (earlier.$1 == later.$1 && earlier.$1 != SyncQueueKind.attachment) ||
+    (earlier.$2 != null && earlier.$2 == later.$2);
+
+bool isStandaloneAttachmentUpload(QueuedSyncOperation operation) =>
+    operation.operationType == 'upload_site_request_file' ||
+    operation.operationType == 'upload_journal_attachment';
 
 bool canAutomaticallyRetrySyncOperation(QueuedSyncOperation operation) =>
     operation.status == SyncOperationStatuses.queued ||
@@ -19,15 +34,31 @@ SyncQueueGroup? syncQueueGroup(QueuedSyncOperation operation) {
   final module = operation.moduleSlug;
   final type = operation.operationType;
   if (operation.method.toUpperCase() == 'POST') {
+    if (module == 'site_requests' &&
+        type == 'upload_site_request_file' &&
+        RegExp(r'^/site-requests/\d+/files$').hasMatch(operation.endpoint)) {
+      return (SyncQueueKind.attachment, operation.endpoint);
+    }
+    if (module == 'construction_journal' &&
+        type == 'upload_journal_attachment' &&
+        RegExp(
+          r'^/journal-entries/\d+/attachments$',
+        ).hasMatch(operation.endpoint)) {
+      return (SyncQueueKind.attachment, operation.endpoint);
+    }
+
     if (module == 'construction_journal' &&
         type == 'submit_entry' &&
         isSyncJournalSubmitEndpoint(operation.endpoint)) {
-      return SyncQueueGroup.machineryAndJournal;
+      return (
+        SyncQueueKind.machineryAndJournal,
+        operation.endpoint.replaceFirst(RegExp(r'/submit$'), '/attachments'),
+      );
     }
     if (module == 'machinery_operations' &&
         type == 'create_shift_report' &&
         operation.endpoint == '/machinery-operations/shift-reports') {
-      return SyncQueueGroup.machineryAndJournal;
+      return const (SyncQueueKind.machineryAndJournal, null);
     }
   }
   if (!_matchesKnownIdempotentEndpoint(operation)) return null;
@@ -42,7 +73,7 @@ SyncQueueGroup? syncQueueGroup(QueuedSyncOperation operation) {
           'issue_report',
           'other',
         }.contains(payload['request_type']) =>
-      SyncQueueGroup.siteRequests,
+      const (SyncQueueKind.siteRequests, null),
     (
       'machinery_operations',
       'start_shift' || 'finish_shift' || 'submit_shift' || 'record_downtime',
@@ -50,16 +81,30 @@ SyncQueueGroup? syncQueueGroup(QueuedSyncOperation operation) {
     (
       'construction_journal',
       'create_entry' || 'create_and_submit_entry',
-    ) => SyncQueueGroup.machineryAndJournal,
+    ) => const (SyncQueueKind.machineryAndJournal, null),
     ('machinery_operations', 'record_fuel')
         when (int.tryParse(payload['shift_report_id']?.toString() ?? '') ?? 0) >
             0 =>
-      SyncQueueGroup.machineryAndJournal,
+      const (SyncQueueKind.machineryAndJournal, null),
     ('quality_control', 'create_defect')
         when payload['construction_journal_entry_id'] == null &&
             payload['completed_work_id'] == null =>
-      SyncQueueGroup.qualityDefects,
-    ('quality_control', 'resolve_defect') => SyncQueueGroup.qualityDefects,
+      const (SyncQueueKind.qualityDefects, null),
+    ('quality_control', 'resolve_defect') => const (
+      SyncQueueKind.qualityDefects,
+      null,
+    ),
+    (
+      'quality_control',
+      'create_incoming_control' ||
+          'decide_incoming_control' ||
+          'revise_incoming_control' ||
+          'revoke_incoming_control' ||
+          'attach_incoming_control' ||
+          'executive_incoming_control' ||
+          'return_incoming_control',
+    ) =>
+      const (SyncQueueKind.incomingControl, null),
     _ => null,
   };
 }

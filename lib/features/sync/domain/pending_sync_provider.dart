@@ -89,6 +89,34 @@ class PendingSyncNotifier extends StateNotifier<PendingSyncState> {
     await load();
   }
 
+  Future<void> replacePhoto(QueuedSyncOperation operation, String path) async {
+    try {
+      final queue = await _ref.read(syncQueueServiceProvider.future);
+      await queue.replacePhotoForCurrentOwner(
+        operation.id,
+        operation.payload['queue_scope'] as String,
+        path,
+      );
+    } catch (error) {
+      if (!mounted) return;
+      state = state.copyWith(error: UserMessage.fromError(error));
+      return;
+    }
+    await load();
+  }
+
+  Future<void> retryOneQueued(int id) async {
+    try {
+      final queue = await _ref.read(syncQueueServiceProvider.future);
+      await queue.retrySelectedQueuedOperation(id);
+    } catch (error) {
+      if (!mounted) return;
+      state = state.copyWith(error: UserMessage.fromError(error));
+      return;
+    }
+    await load();
+  }
+
   Future<void> retryPermissionDenied(int id) async {
     try {
       final queue = await _ref.read(syncQueueServiceProvider.future);

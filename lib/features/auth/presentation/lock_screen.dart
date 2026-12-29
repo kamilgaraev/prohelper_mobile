@@ -168,7 +168,7 @@ class LockScreen extends HookConsumerWidget {
                           ),
                           const SizedBox(height: 4),
                           Text(
-                            'Продолжите работу на телефоне. Изменения отправятся после входа с паролем.',
+                            'Изменения отправятся после входа с паролем. После последней неверной попытки неотправленные данные на этом телефоне будут удалены.',
                             style: AppTypography.caption(context),
                           ),
                           const SizedBox(height: ProSpacing.sm),

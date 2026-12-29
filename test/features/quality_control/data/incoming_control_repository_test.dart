@@ -154,6 +154,7 @@ void main() {
           handler.resolve(
             Response(
               requestOptions: options,
+              statusCode: 201,
               data: {'success': true, 'data': _row},
             ),
           );

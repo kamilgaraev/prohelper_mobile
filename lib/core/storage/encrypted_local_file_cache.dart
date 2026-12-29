@@ -387,12 +387,16 @@ class EncryptedLocalFileCache {
     final temporary = File(
       '${directory.path}${Platform.pathSeparator}most-open-${_safeName(context)}-${DateTime.now().microsecondsSinceEpoch}$extension',
     );
-    await _decryptFile(
-      encrypted,
-      temporary,
-      ownerIdentity: ownerIdentity,
-      context: context,
-    );
+    try {
+      await _decryptFile(
+        encrypted,
+        temporary,
+        ownerIdentity: ownerIdentity,
+        context: context,
+      );
+    } on SecretBoxAuthenticationError {
+      throw const FormatException('Сохранённый файл повреждён.');
+    }
     return temporary.path;
   }
 

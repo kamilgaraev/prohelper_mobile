@@ -1,6 +1,7 @@
 import 'package:dio/dio.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../storage/secure_storage_service.dart';
+import '../sync/field_attachment_contract.dart';
 import '../../features/auth/domain/auth_provider.dart';
 import '../../features/auth/domain/auth_session_provider.dart';
 
@@ -28,15 +29,28 @@ class AuthInterceptor extends Interceptor {
       return;
     }
 
+    if (!_attachmentContextCurrent(options)) {
+      handler.reject(
+        DioException(requestOptions: options, type: DioExceptionType.cancel),
+      );
+      return;
+    }
     if (_hasAuthorizationHeader(options.headers)) {
       handler.next(options);
       return;
     }
 
     final token = await _ref.read(secureStorageProvider).getToken();
+    if (!_attachmentContextCurrent(options)) {
+      handler.reject(
+        DioException(requestOptions: options, type: DioExceptionType.cancel),
+      );
+      return;
+    }
     if (token != null && token.isNotEmpty) {
       options.headers['Authorization'] = 'Bearer $token';
-    } else if (_isOfflineUnlocked()) {
+    } else if (options.extra.containsKey(attachmentScopeExtra) ||
+        _isOfflineUnlocked()) {
       handler.reject(
         DioException(
           requestOptions: options,
@@ -47,6 +61,13 @@ class AuthInterceptor extends Interceptor {
       return;
     }
     handler.next(options);
+  }
+
+  bool _attachmentContextCurrent(RequestOptions options) {
+    final expected = options.extra[attachmentScopeExtra];
+    if (expected == null) return true;
+    return _ref.read(authOrganizationSwitchCountProvider) == 0 &&
+        attachmentScopeForAuth(_ref.read(authProvider)) == expected;
   }
 
   bool _isOfflineUnlocked() {
@@ -76,6 +97,14 @@ class AuthInterceptor extends Interceptor {
     }
 
     if (err.response?.statusCode != 401) {
+      handler.next(err);
+      return;
+    }
+
+    if (requestOptions.extra.containsKey(attachmentScopeExtra)) {
+      if (_attachmentContextCurrent(requestOptions)) {
+        await _invalidateSession(requestOptions);
+      }
       handler.next(err);
       return;
     }

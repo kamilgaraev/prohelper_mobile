@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/error/user_message.dart';
+import '../../../core/sync/sync_queue_service.dart';
+import '../../sync/presentation/pending_sync_screen.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_typography.dart';
 import '../../../core/design/pro_status.dart';
@@ -826,9 +828,21 @@ class _JournalEntryDetailScreenState
           .read(journalPhotoPickerProvider)
           .pick(camera: camera);
       if (path == null || !_attachmentContextCurrent(actor)) return;
-      await ref
-          .read(constructionJournalRepositoryProvider)
-          .uploadAttachment(entry.id, path);
+      try {
+        await ref
+            .read(constructionJournalRepositoryProvider)
+            .uploadAttachment(
+              entry.id,
+              path,
+              journalId: widget.journalId,
+              projectId: _projectId,
+            );
+      } on SyncQueuedException catch (error) {
+        if (mounted && _attachmentContextCurrent(actor)) {
+          showPendingFieldAttachment(context, error);
+        }
+        return;
+      }
       if (!_attachmentContextCurrent(actor)) return;
       await notifier.load();
     });

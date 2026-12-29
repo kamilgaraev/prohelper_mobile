@@ -353,6 +353,10 @@ void main() {
 
     expect(authNotifier.logoutCalls, 0);
     expect(find.text('Выйти из аккаунта?'), findsOneWidget);
+    expect(
+      find.textContaining('фото с неподтверждённым результатом будут удалены'),
+      findsOneWidget,
+    );
     expect(find.text('Остаться'), findsOneWidget);
 
     await tester.tap(find.text('Остаться'));
@@ -363,7 +367,7 @@ void main() {
 
     await tester.tap(find.byIcon(Icons.logout_rounded));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Выйти из аккаунта'));
+    await tester.tap(find.text('Выйти и удалить'));
     await tester.pumpAndSettle();
 
     expect(authNotifier.logoutCalls, 1);

@@ -3,9 +3,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 
 import '../network/api_exception.dart';
+import 'field_attachment_contract.dart';
 import 'queued_sync_operation.dart';
 import 'sync_queue_draft.dart';
 import 'sync_queue_order.dart';
@@ -19,6 +21,7 @@ class SyncQueueMessages {
       'Недостаточно прав для отправки сохраненной операции.';
   static const unknownOutcome =
       'Неизвестно, выполнено ли действие на сервере. Проверьте его перед повторной отправкой.';
+  static const waitingForPredecessor = 'Ждёт предыдущей операции.';
   static const attachmentUnavailable =
       'Не удалось открыть вложение. Прикрепите файл повторно.';
 }
@@ -37,6 +40,15 @@ class SyncQueuedException extends ApiException {
 
   final int? queueId;
   final bool requiresReview;
+}
+
+class PendingFieldAttachmentsException extends SyncQueuedException {
+  const PendingFieldAttachmentsException(int id)
+    : super(
+        queueId: id,
+        requiresReview: true,
+        message: 'Проверьте сохранённое вложение перед сменой организации.',
+      );
 }
 
 class SyncQueueProcessResult {
@@ -58,6 +70,7 @@ class SyncQueueService {
     DateTime Function()? now,
     String? Function()? currentScope,
     bool Function()? onlineVerified,
+    bool Function()? attachmentContextAvailable,
     Future<String> Function(
       SyncAttachmentRef attachment,
       String ownerIdentity,
@@ -74,6 +87,7 @@ class SyncQueueService {
        _now = now ?? DateTime.now,
        _currentScope = currentScope,
        _onlineVerified = onlineVerified,
+       _attachmentContextAvailable = attachmentContextAvailable,
        _stageQueuedAttachment = stageQueuedAttachment,
        _materializeAttachment = materializeAttachment,
        _deleteMaterializedAttachment = deleteMaterializedAttachment,
@@ -85,6 +99,7 @@ class SyncQueueService {
   final DateTime Function() _now;
   final String? Function()? _currentScope;
   final bool Function()? _onlineVerified;
+  final bool Function()? _attachmentContextAvailable;
   final Future<String> Function(
     SyncAttachmentRef attachment,
     String ownerIdentity,
@@ -336,12 +351,10 @@ class SyncQueueService {
   }
 
   String _newAttachmentContext(SyncQueueDraft draft, int index) {
-    final idempotencyKey = draft.payload['idempotency_key']?.toString();
-    final uniqueOperation =
-        idempotencyKey != null && idempotencyKey.isNotEmpty
-            ? idempotencyKey
-            : '${_now().microsecondsSinceEpoch}-${Random.secure().nextInt(0x7fffffff)}';
-    return 'sync-queue:${draft.moduleSlug}:${draft.operationType}:$uniqueOperation:$index';
+    final key = draft.payload['idempotency_key'];
+    final entropy = Random.secure().nextInt(0x7fffffff);
+    final stagingId = '${_now().microsecondsSinceEpoch}-$entropy';
+    return 'sync-queue:${draft.moduleSlug}:${draft.operationType}:$key:$stagingId:$index';
   }
 
   Future<void> _deleteQueuedAttachments(
@@ -437,6 +450,313 @@ class SyncQueueService {
     );
   }
 
+  bool _canStartPhoto(String? scope) =>
+      scope == currentScope && _attachmentContextAvailable?.call() != false;
+
+  Future<Response<dynamic>> sendAttachmentDraft(
+    SyncQueueDraft draft, {
+    String? expectedScope,
+  }) async {
+    final scope = expectedScope ?? currentScope;
+    final draftScope = draft.payload['queue_scope'];
+    if (draftScope != null && draftScope != scope) {
+      throw const ApiException(SyncQueueMessages.permissionDenied);
+    }
+    var processing = _processing;
+    while (processing != null) {
+      await processing;
+      processing = _processing;
+    }
+    if (!_canStartPhoto(scope)) {
+      throw const ApiException(SyncQueueMessages.permissionDenied);
+    }
+
+    final completion = Completer<SyncQueueProcessResult>();
+    _processing = completion.future;
+    _RetryOutcome? outcome;
+    var staged = const <SyncAttachmentRef>[];
+    var persisted = false;
+    try {
+      final key = draft.payload['idempotency_key'];
+      final pending =
+          requiresScope ? await forCurrentOwner() : await _store.all();
+      if (!_canStartPhoto(scope)) {
+        throw const ApiException(SyncQueueMessages.permissionDenied);
+      }
+      final intent = _attachmentIntent(
+        draft.moduleSlug,
+        draft.operationType,
+        draft.method,
+        draft.endpoint,
+        draft.payload,
+      );
+      final (prepared, files) = await _stageFingerprintedPhoto(draft, scope);
+      staged = files;
+      final fingerprint =
+          prepared.payload[attachmentFingerprintField] as String;
+      for (final candidate in pending) {
+        var same = key != null && candidate.payload['idempotency_key'] == key;
+        if (!same &&
+            isFieldAttachment(candidate) &&
+            intent ==
+                _attachmentIntent(
+                  candidate.moduleSlug,
+                  candidate.operationType,
+                  candidate.method,
+                  candidate.endpoint,
+                  candidate.payload,
+                )) {
+          final recorded = candidate.payload[attachmentFingerprintField];
+          if (recorded is String && recorded.startsWith('staged:')) {
+            same = recorded == fingerprint;
+          } else {
+            try {
+              final content = await _attachmentFingerprint(
+                candidate.attachments,
+                saved: candidate,
+              );
+              same = 'staged:$content' == fingerprint;
+            } on FileSystemException {
+              same = true;
+            } on FormatException {
+              same = true;
+            }
+          }
+        }
+        if (!same) continue;
+        throw SyncQueuedException(
+          queueId: candidate.id,
+          requiresReview: candidate.status == SyncOperationStatuses.conflict,
+          message: candidate.lastBusinessError,
+        );
+      }
+      if (!_canStartPhoto(scope)) {
+        throw const ApiException(SyncQueueMessages.permissionDenied);
+      }
+      final operation = await enqueue(prepared);
+      persisted = true;
+      final operations =
+          requiresScope ? await forCurrentOwner() : await _store.all();
+      if (!_canStartPhoto(scope)) {
+        throw const ApiException(SyncQueueMessages.permissionDenied);
+      }
+      if (_waitsForPredecessor(operation, operations)) {
+        operation.lastBusinessError = SyncQueueMessages.waitingForPredecessor;
+        await _save(operation);
+      } else if (_onlineVerified?.call() != false) {
+        Response<dynamic>? accepted;
+        outcome = await _retryOperation(
+          operation,
+          verifiedScope: scope,
+          onAccepted: (response) => accepted = response,
+        );
+        if (accepted != null) return accepted!;
+      }
+
+      if (!_canStartPhoto(scope)) {
+        throw const ApiException(SyncQueueMessages.permissionDenied);
+      }
+      throw SyncQueuedException(
+        queueId: operation.id,
+        requiresReview: operation.status == SyncOperationStatuses.conflict,
+        message: operation.lastBusinessError,
+      );
+    } finally {
+      if (!persisted) await _deleteQueuedAttachments(staged);
+      _processing = null;
+      completion.complete(_singleOutcome(outcome));
+    }
+  }
+
+  Future<(SyncQueueDraft, List<SyncAttachmentRef>)> _stageFingerprintedPhoto(
+    SyncQueueDraft draft,
+    String? scope,
+  ) async {
+    final (prepared, staged) = await _stageDraftAttachments(
+      draft,
+      ownerIdentity: scope,
+    );
+    try {
+      final ownerDraft = SyncQueueDraft(
+        moduleSlug: prepared.moduleSlug,
+        operationType: prepared.operationType,
+        method: prepared.method,
+        endpoint: prepared.endpoint,
+        payload: {...prepared.payload, if (scope != null) 'queue_scope': scope},
+        attachments: prepared.attachments,
+      );
+      final stagedOperation = QueuedSyncOperation.fromDraft(
+        ownerDraft,
+        createdAt: _now(),
+      );
+      final fingerprint = await _attachmentFingerprint(
+        ownerDraft.attachments,
+        saved: stagedOperation,
+      );
+      return (
+        SyncQueueDraft(
+          moduleSlug: ownerDraft.moduleSlug,
+          operationType: ownerDraft.operationType,
+          method: ownerDraft.method,
+          endpoint: ownerDraft.endpoint,
+          payload: {
+            ...ownerDraft.payload,
+            attachmentFingerprintField: 'staged:$fingerprint',
+          },
+          attachments: ownerDraft.attachments,
+        ),
+        staged,
+      );
+    } catch (_) {
+      await _deleteQueuedAttachments(staged);
+      rethrow;
+    }
+  }
+
+  Future<void> replacePhotoForCurrentOwner(
+    int id,
+    String scope,
+    String path,
+  ) async {
+    final operation = await _store.get(id);
+    if (operation == null ||
+        operation.payload['queue_scope'] != scope ||
+        scope != currentScope ||
+        !_canStartPhoto(scope)) {
+      throw const ApiException(SyncQueueMessages.permissionDenied);
+    }
+    if (operation.status != SyncOperationStatuses.needsEdit ||
+        !isStandaloneAttachmentUpload(operation) ||
+        operation.attachments.length != 1) {
+      throw const ApiException(SyncQueueMessages.unknownOutcome);
+    }
+    final replacement = SyncAttachmentRef(
+      field: operation.attachments.single.field,
+      path: path,
+      filename: _fileName(path),
+    );
+    final (prepared, staged) = await _stageFingerprintedPhoto(
+      SyncQueueDraft(
+        moduleSlug: operation.moduleSlug,
+        operationType: operation.operationType,
+        method: operation.method,
+        endpoint: operation.endpoint,
+        payload: operation.payload,
+        attachments: [replacement],
+      ),
+      scope,
+    );
+    try {
+      await replaceDraftPayload(
+        id,
+        payload: prepared.payload,
+        attachments: prepared.attachments,
+      );
+    } catch (_) {
+      await _deleteQueuedAttachments(staged);
+      rethrow;
+    }
+  }
+
+  Future<int?> pendingPhotoId(String owner) async {
+    await _processing;
+    for (final operation in await _store.all()) {
+      if (operation.payload['queue_scope'] == owner &&
+          isFieldAttachment(operation)) {
+        return operation.id;
+      }
+    }
+    return null;
+  }
+
+  String _attachmentIntent(
+    String module,
+    String type,
+    String method,
+    String endpoint,
+    Map<String, dynamic> payload,
+  ) => jsonEncode([
+    module,
+    type,
+    method,
+    endpoint,
+    _canonicalAttachmentData(
+      Map<String, dynamic>.of(payload)
+        ..remove('idempotency_key')
+        ..remove('queue_scope')
+        ..remove('queue_journal_id')
+        ..remove('queue_project_id')
+        ..remove(attachmentFingerprintField)
+        ..remove(queuedAttachmentVersionField),
+    ),
+  ]);
+
+  Object? _canonicalAttachmentData(Object? value) {
+    if (value is Map<String, dynamic>) {
+      final keys = value.keys.toList()..sort();
+      return {
+        for (final key in keys) key: _canonicalAttachmentData(value[key]),
+      };
+    }
+    if (value is List) return value.map(_canonicalAttachmentData).toList();
+    return value;
+  }
+
+  Future<String> _attachmentFingerprint(
+    List<SyncAttachmentRef> attachments, {
+    QueuedSyncOperation? saved,
+  }) async {
+    final files = <List<String>>[];
+    final temporary = <String>[];
+    try {
+      for (final attachment in attachments) {
+        final file =
+            attachment.encrypted && saved != null
+                ? await _materializeQueuedAttachment(
+                  attachment,
+                  saved,
+                  temporary,
+                )
+                : attachment.path;
+        final digest = await sha256.bind(File(file).openRead()).first;
+        files.add([attachment.field, digest.toString()]);
+      }
+      return sha256.convert(utf8.encode(jsonEncode(files))).toString();
+    } finally {
+      await _removeTemporaryAttachments(temporary);
+    }
+  }
+
+  Future<void> _removeTemporaryAttachments(Iterable<String> paths) async {
+    for (final path in paths) {
+      try {
+        await _deleteMaterializedAttachment?.call(path);
+      } catch (_) {}
+    }
+  }
+
+  bool _waitsForPredecessor(
+    QueuedSyncOperation operation,
+    List<QueuedSyncOperation> operations,
+  ) {
+    final index = operations.indexWhere((item) => item.id == operation.id);
+    if (index < 0) return true;
+    final group = syncQueueGroup(operation);
+    return operations
+        .take(index)
+        .any(
+          (predecessor) =>
+              syncGroupsShareOrder(syncQueueGroup(predecessor), group),
+        );
+  }
+
+  SyncQueueProcessResult _singleOutcome(_RetryOutcome? outcome) =>
+      SyncQueueProcessResult(
+        successCount: outcome == _RetryOutcome.success ? 1 : 0,
+        retryCount: outcome == _RetryOutcome.retry ? 1 : 0,
+        blockedCount: outcome == _RetryOutcome.blocked ? 1 : 0,
+      );
+
   Future<SyncQueueProcessResult> retryDueOperations() {
     return _startProcessing(ignoreBackoff: false);
   }
@@ -445,15 +765,30 @@ class SyncQueueService {
     return _startProcessing(ignoreBackoff: true);
   }
 
-  Future<SyncQueueProcessResult> retryPermissionDenied(int id) async {
+  Future<SyncQueueProcessResult> retrySelectedQueuedOperation(int id) =>
+      _retrySelectedOperation(id, SyncOperationStatuses.queued);
+
+  Future<SyncQueueProcessResult> retryPermissionDenied(int id) =>
+      _retrySelectedOperation(id, SyncOperationStatuses.permissionDenied);
+
+  Future<SyncQueueProcessResult> _retrySelectedOperation(
+    int id,
+    String expectedStatus,
+  ) async {
     final processing = _processing;
     if (processing != null) await processing;
-    return _processing ??= _verifyAndRetryPermissionDenied(id).whenComplete(() {
+    return _processing ??= _verifyAndRetrySelectedOperation(
+      id,
+      expectedStatus,
+    ).whenComplete(() {
       _processing = null;
     });
   }
 
-  Future<SyncQueueProcessResult> _verifyAndRetryPermissionDenied(int id) async {
+  Future<SyncQueueProcessResult> _verifyAndRetrySelectedOperation(
+    int id,
+    String expectedStatus,
+  ) async {
     final scope = currentScope;
     if ((_verifyOnline == null && _onlineVerified?.call() == false) ||
         (requiresScope && scope == null)) {
@@ -480,8 +815,7 @@ class SyncQueueService {
     }
 
     final operation = await _store.get(id);
-    if (operation == null ||
-        operation.status != SyncOperationStatuses.permissionDenied) {
+    if (operation == null || operation.status != expectedStatus) {
       return const SyncQueueProcessResult(
         successCount: 0,
         retryCount: 0,
@@ -495,17 +829,7 @@ class SyncQueueService {
     }
 
     final operations = await forCurrentOwner();
-    final operationIndex = operations.indexWhere((item) => item.id == id);
-    final group = syncQueueGroup(operation);
-    final hasPredecessor =
-        operationIndex > 0 &&
-        operations
-            .take(operationIndex)
-            .any(
-              (predecessor) =>
-                  syncGroupsShareOrder(syncQueueGroup(predecessor), group),
-            );
-    if (operationIndex < 0 || hasPredecessor) {
+    if (_waitsForPredecessor(operation, operations)) {
       return const SyncQueueProcessResult(
         successCount: 0,
         retryCount: 0,
@@ -514,11 +838,7 @@ class SyncQueueService {
     }
 
     final outcome = await _retryOperation(operation, verifiedScope: scope);
-    return SyncQueueProcessResult(
-      successCount: outcome == _RetryOutcome.success ? 1 : 0,
-      retryCount: outcome == _RetryOutcome.retry ? 1 : 0,
-      blockedCount: outcome == _RetryOutcome.blocked ? 1 : 0,
-    );
+    return _singleOutcome(outcome);
   }
 
   Future<SyncQueueProcessResult> _startProcessing({
@@ -648,7 +968,10 @@ class SyncQueueService {
   Future<_RetryOutcome> _retryOperation(
     QueuedSyncOperation operation, {
     required String? verifiedScope,
+    void Function(Response<dynamic>)? onAccepted,
   }) async {
+    final photo = isFieldAttachment(operation);
+    if (photo && !_canStartPhoto(verifiedScope)) return _RetryOutcome.blocked;
     final operationScope = operation.payload['queue_scope']?.toString();
     if (requiresScope && verifiedScope != currentScope) {
       operation
@@ -694,11 +1017,24 @@ class SyncQueueService {
         journalCreate = false;
       }
       final idempotencyKey = operation.payload['idempotency_key']?.toString();
-      final requestData = await _requestData(operation, temporaryAttachments);
+      String? incomingAttachmentHash;
+      final requestData = await _requestData(
+        operation,
+        temporaryAttachments,
+        onIncomingAttachmentHash:
+            operation.operationType == 'attach_incoming_control'
+                ? (hash) => incomingAttachmentHash = hash
+                : null,
+      );
       if (requiresScope && verifiedScope != currentScope) {
         operation
           ..status = SyncOperationStatuses.queued
           ..lastBusinessError = SyncQueueMessages.permissionDenied;
+        await _save(operation);
+        return _RetryOutcome.blocked;
+      }
+      if (photo && !_canStartPhoto(verifiedScope)) {
+        operation.status = SyncOperationStatuses.queued;
         await _save(operation);
         return _RetryOutcome.blocked;
       }
@@ -707,6 +1043,11 @@ class SyncQueueService {
         data: requestData,
         options: Options(
           method: operation.method,
+          followRedirects: photo ? false : null,
+          extra:
+              photo && verifiedScope != null
+                  ? {attachmentScopeExtra: verifiedScope}
+                  : null,
           headers: {
             if (idempotencyKey != null && idempotencyKey.isNotEmpty)
               'Idempotency-Key': idempotencyKey,
@@ -714,9 +1055,29 @@ class SyncQueueService {
         ),
       );
       if (requiresScope && verifiedScope != currentScope) {
+        final ambiguousUpload = isStandaloneAttachmentUpload(operation);
         operation
-          ..status = SyncOperationStatuses.queued
-          ..lastBusinessError = SyncQueueMessages.permissionDenied;
+          ..status =
+              ambiguousUpload
+                  ? SyncOperationStatuses.conflict
+                  : SyncOperationStatuses.queued
+          ..lastBusinessError =
+              ambiguousUpload
+                  ? SyncQueueMessages.unknownOutcome
+                  : SyncQueueMessages.permissionDenied;
+        await _save(operation);
+        return _RetryOutcome.blocked;
+      }
+      if (photo &&
+          !confirmsFieldAttachment(
+            operation,
+            response.statusCode,
+            response.data,
+            sentAttachmentHash: incomingAttachmentHash,
+          )) {
+        operation
+          ..status = SyncOperationStatuses.conflict
+          ..lastBusinessError = SyncQueueMessages.unknownOutcome;
         await _save(operation);
         return _RetryOutcome.blocked;
       }
@@ -740,9 +1101,19 @@ class SyncQueueService {
       }
       await _remove(operation.id);
       await _deleteQueuedAttachments(operation.attachments);
+      onAccepted?.call(response);
       return _RetryOutcome.success;
     } on DioException catch (error) {
       final statusCode = error.response?.statusCode;
+      if (photo &&
+          (error.type == DioExceptionType.cancel || statusCode == 401)) {
+        operation
+          ..status = SyncOperationStatuses.queued
+          ..lastBusinessError = SyncQueueMessages.permissionDenied
+          ..nextAttemptAt = _now().add(_backoff(operation.attemptCount));
+        await _save(operation);
+        return _RetryOutcome.retry;
+      }
       if ((statusCode == 403 || statusCode == 422) &&
           operation.moduleSlug == 'construction_journal' &&
           isSyncJournalSubmitEndpoint(operation.endpoint) &&
@@ -770,11 +1141,7 @@ class SyncQueueService {
       await _save(operation);
       return _RetryOutcome.blocked;
     } finally {
-      for (final path in temporaryAttachments) {
-        try {
-          await _deleteMaterializedAttachment?.call(path);
-        } catch (_) {}
-      }
+      await _removeTemporaryAttachments(temporaryAttachments);
     }
   }
 
@@ -946,8 +1313,9 @@ class SyncQueueService {
 
   Future<Object?> _requestData(
     QueuedSyncOperation operation,
-    List<String> temporaryAttachments,
-  ) async {
+    List<String> temporaryAttachments, {
+    void Function(String)? onIncomingAttachmentHash,
+  }) async {
     final attachments = operation.attachments;
     final payload =
         operation.moduleSlug == 'quality_control' &&
@@ -961,6 +1329,10 @@ class SyncQueueService {
     payload.remove('queue_organization_id');
     payload.remove('queue_document_id');
     payload.remove('queue_encrypted_attachment');
+    payload.remove(attachmentFingerprintField);
+    payload.remove(queuedAttachmentVersionField);
+    payload.remove('queue_journal_id');
+    payload.remove('queue_project_id');
     if (operation.moduleSlug == 'construction_journal') {
       if (isSyncJournalSubmitEndpoint(operation.endpoint)) {
         return {'idempotency_key': payload['idempotency_key']};
@@ -997,29 +1369,50 @@ class SyncQueueService {
         )) {
       payload.remove('idempotency_key');
     }
+    if (isStandaloneAttachmentUpload(operation)) {
+      payload.remove('idempotency_key');
+    }
     if (attachments.isEmpty) {
       return payload;
     }
 
-    final formData = FormData();
-    payload.forEach((key, value) {
-      if (value != null) {
-        formData.fields.add(MapEntry(key, _formValue(value)));
-      }
-    });
+    final formData =
+        operation.moduleSlug == 'quality_control' &&
+                operation.operationType == 'create_defect'
+            ? FormData.fromMap(
+              payload.map(
+                (key, value) =>
+                    MapEntry(key, value is bool ? (value ? '1' : '0') : value),
+              ),
+            )
+            : FormData();
+    if (operation.moduleSlug != 'quality_control' ||
+        operation.operationType != 'create_defect') {
+      payload.forEach((key, value) {
+        if (value != null) {
+          formData.fields.add(MapEntry(key, _formValue(value)));
+        }
+      });
+    }
 
     for (final attachment in attachments) {
+      final path =
+          attachment.encrypted
+              ? await _materializeQueuedAttachment(
+                attachment,
+                operation,
+                temporaryAttachments,
+              )
+              : attachment.path;
+      if (onIncomingAttachmentHash != null && attachments.length == 1) {
+        final digest = await sha256.bind(File(path).openRead()).first;
+        onIncomingAttachmentHash(digest.toString());
+      }
       formData.files.add(
         MapEntry(
           attachment.field,
           await MultipartFile.fromFile(
-            attachment.encrypted
-                ? await _materializeQueuedAttachment(
-                  attachment,
-                  operation,
-                  temporaryAttachments,
-                )
-                : attachment.path,
+            path,
             filename: attachment.filename ?? _fileName(attachment.path),
           ),
         ),

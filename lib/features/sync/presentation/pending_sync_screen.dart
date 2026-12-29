@@ -1,48 +1,100 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/sync/queued_sync_operation.dart';
+import '../../../core/sync/field_attachment_contract.dart';
+import '../../../core/sync/sync_queue_service.dart';
+import '../../site_requests/presentation/screens/site_request_detail_screen.dart';
+import '../../construction_journal/presentation/journal_entry_detail_screen.dart';
 import '../../../core/sync/sync_operation_presentation.dart';
+import '../../../core/sync/sync_queue_order.dart';
 import '../../../core/theme/app_typography.dart';
 import '../../../core/widgets/app_error_state.dart';
 import '../../../core/widgets/pro_page_scaffold.dart';
 import '../domain/pending_sync_provider.dart';
 
+void showPendingFieldAttachment(
+  BuildContext context,
+  SyncQueuedException error,
+) {
+  final id = error.queueId;
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(
+      content: Text(error.message),
+      action:
+          id == null
+              ? null
+              : SnackBarAction(
+                label: 'Проверить',
+                onPressed: () {
+                  if (!context.mounted) return;
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => PendingSyncScreen(operationId: id),
+                    ),
+                  );
+                },
+              ),
+    ),
+  );
+}
+
 class PendingSyncScreen extends ConsumerWidget {
-  const PendingSyncScreen({super.key});
+  const PendingSyncScreen({super.key, this.operationId});
+
+  final int? operationId;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(pendingSyncProvider);
+    final current = ref.watch(pendingSyncProvider);
+    final state =
+        operationId == null
+            ? current
+            : current.copyWith(
+              operations:
+                  current.operations
+                      .where((operation) => operation.id == operationId)
+                      .toList(),
+            );
     final hasQueued = state.operations.any(
       (operation) => operation.status == SyncOperationStatuses.queued,
     );
     final notifier = ref.read(pendingSyncProvider.notifier);
 
     return ProPageScaffold(
-      title: 'Не отправлено',
+      title: operationId == null ? 'Не отправлено' : 'Проверка отправки',
       subtitle: 'Сохранённые на устройство операции',
       onRefresh: notifier.load,
       actions: [
-        if (hasQueued)
+        if (hasQueued && operationId == null)
           IconButton(
             tooltip: 'Повторить отправку',
             onPressed: () => unawaited(notifier.retryQueued()),
             icon: const Icon(Icons.sync_rounded),
           ),
       ],
-      body: _PendingSyncBody(state: state, notifier: notifier),
+      body: _PendingSyncBody(
+        state: state,
+        notifier: notifier,
+        focused: operationId != null,
+      ),
     );
   }
 }
 
 class _PendingSyncBody extends StatelessWidget {
-  const _PendingSyncBody({required this.state, required this.notifier});
+  const _PendingSyncBody({
+    required this.state,
+    required this.notifier,
+    required this.focused,
+  });
 
   final PendingSyncState state;
   final PendingSyncNotifier notifier;
+  final bool focused;
 
   @override
   Widget build(BuildContext context) {
@@ -90,10 +142,26 @@ class _PendingSyncBody extends StatelessWidget {
             operation: operation,
             onRetry:
                 operation.status == SyncOperationStatuses.queued
-                    ? () => unawaited(notifier.retryQueued())
+                    ? () => unawaited(
+                      focused
+                          ? notifier.retryOneQueued(operation.id)
+                          : notifier.retryQueued(),
+                    )
                     : operation.status == SyncOperationStatuses.permissionDenied
                     ? () =>
                         unawaited(notifier.retryPermissionDenied(operation.id))
+                    : null,
+            onReplacePhoto:
+                operation.status == SyncOperationStatuses.needsEdit &&
+                        isStandaloneAttachmentUpload(operation)
+                    ? () async {
+                      final photo = await ImagePicker().pickImage(
+                        source: ImageSource.gallery,
+                      );
+                      if (photo != null) {
+                        await notifier.replacePhoto(operation, photo.path);
+                      }
+                    }
                     : null,
             onDiscard:
                 operation.status == SyncOperationStatuses.conflict ||
@@ -166,11 +234,13 @@ class _PendingSyncTile extends StatelessWidget {
     required this.operation,
     this.onRetry,
     this.onDiscard,
+    this.onReplacePhoto,
   });
 
   final QueuedSyncOperation operation;
   final VoidCallback? onRetry;
   final VoidCallback? onDiscard;
+  final VoidCallback? onReplacePhoto;
 
   @override
   Widget build(BuildContext context) {
@@ -215,6 +285,46 @@ class _PendingSyncTile extends StatelessWidget {
                 SyncOperationPresentation.statusLabel(operation.status),
               ),
             ),
+            if (isFieldAttachment(operation)) ...[
+              if (_fieldAttachmentTarget(operation) case final target?)
+                Text(target),
+              for (final attachment in operation.attachments)
+                Text(
+                  attachment.filename ??
+                      attachment.path.replaceAll(r'\', '/').split('/').last,
+                ),
+              if (_siteFileRequestId(operation) case final requestId?)
+                TextButton(
+                  onPressed:
+                      () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder:
+                              (_) => SiteRequestDetailScreen(id: requestId),
+                        ),
+                      ),
+                  child: const Text('Открыть заявку'),
+                ),
+              if (_journalFileTarget(operation) case final journal?)
+                TextButton(
+                  onPressed:
+                      () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder:
+                              (_) => JournalEntryDetailScreen(
+                                journalId: journal.journal,
+                                entryId: journal.entry,
+                                projectId: journal.project,
+                              ),
+                        ),
+                      ),
+                  child: const Text('Открыть запись журнала'),
+                ),
+            ],
+            if (onReplacePhoto != null)
+              TextButton(
+                onPressed: onReplacePhoto,
+                child: const Text('Выбрать другое фото'),
+              ),
             if (operation.lastBusinessError != null)
               Text(
                 operation.lastBusinessError!,
@@ -250,4 +360,50 @@ class _PendingSyncTile extends StatelessWidget {
       ),
     );
   }
+}
+
+String? _fieldAttachmentTarget(QueuedSyncOperation operation) {
+  final segments = Uri.tryParse(operation.endpoint)?.pathSegments ?? [];
+  if (segments.length >= 2 &&
+      int.tryParse(segments[segments.length - 2]) != null) {
+    final id = segments[segments.length - 2];
+    return switch (operation.operationType) {
+      'upload_site_request_file' => 'Заявка №$id',
+      'upload_journal_attachment' => 'Запись журнала №$id',
+      'resolve_defect' => 'Дефект №$id',
+      'decide_incoming_control' ||
+      'revise_incoming_control' ||
+      'attach_incoming_control' => 'Входной контроль №$id',
+      _ => null,
+    };
+  }
+  final projectId = operation.payload['project_id'];
+  final title = operation.payload['title']?.toString();
+  if (projectId == null) return title;
+  return title == null ? 'Объект №$projectId' : '$title · объект №$projectId';
+}
+
+int? _siteFileRequestId(QueuedSyncOperation operation) =>
+    operation.operationType == 'upload_site_request_file'
+        ? int.tryParse(
+          Uri.tryParse(operation.endpoint)?.pathSegments.elementAtOrNull(1) ??
+              '',
+        )
+        : null;
+
+({int journal, int entry, int? project})? _journalFileTarget(
+  QueuedSyncOperation operation,
+) {
+  if (operation.operationType != 'upload_journal_attachment') return null;
+  final journal = int.tryParse(
+    operation.payload['queue_journal_id']?.toString() ?? '',
+  );
+  final entry = int.tryParse(
+    Uri.tryParse(operation.endpoint)?.pathSegments.elementAtOrNull(1) ?? '',
+  );
+  if (journal == null || entry == null) return null;
+  final project = int.tryParse(
+    operation.payload['queue_project_id']?.toString() ?? '',
+  );
+  return (journal: journal, entry: entry, project: project);
 }

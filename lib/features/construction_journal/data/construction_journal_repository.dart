@@ -13,6 +13,7 @@ import '../../../core/sync/queued_sync_operation.dart';
 import '../../../core/sync/sync_queue_provider.dart';
 import '../../../core/sync/sync_queue_repository.dart';
 import '../../../core/sync/sync_queue_service.dart';
+import '../../auth/domain/auth_provider.dart';
 import 'construction_journal_models.dart';
 import 'journal_entry_operation_recovery.dart';
 
@@ -21,6 +22,8 @@ final constructionJournalRepositoryProvider =
       return ConstructionJournalRepository(
         ref.read(dioProvider),
         syncQueueServiceFuture: ref.read(syncQueueServiceProvider.future),
+        currentAttachmentScope:
+            () => attachmentScopeForAuth(ref.read(authProvider)),
       );
     });
 
@@ -31,7 +34,11 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
   ConstructionJournalRepository(
     this._dio, {
     Future<SyncQueueService>? syncQueueServiceFuture,
-  }) : super(syncQueueServiceFuture);
+    String? Function()? currentAttachmentScope,
+  }) : super(
+         syncQueueServiceFuture,
+         currentAttachmentScope: currentAttachmentScope,
+       );
 
   final Dio _dio;
 
@@ -300,7 +307,13 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
     }
   }
 
-  Future<void> uploadAttachment(int entryId, String path) async {
+  Future<void> uploadAttachment(
+    int entryId,
+    String path, {
+    int? journalId,
+    int? projectId,
+  }) async {
+    final scope = captureAttachmentScope();
     final file = File(path);
     if (await file.length() > 10 * 1024 * 1024) {
       throw const ApiException('Размер фото не должен превышать 10 МиБ.');
@@ -309,17 +322,38 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
     if (!const ['jpg', 'jpeg', 'png', 'webp'].contains(extension)) {
       throw const ApiException('Выберите фото JPEG, PNG или WebP.');
     }
-    try {
-      await _dio.post(
-        '/journal-entries/$entryId/attachments',
-        data: FormData.fromMap({'file': await MultipartFile.fromFile(path)}),
-      );
-    } on DioException catch (error) {
-      throw ApiException.fromDio(
-        error,
-        fallbackMessage: 'Не удалось добавить фото.',
-      );
-    }
+    final endpoint = '/journal-entries/$entryId/attachments';
+    final key = _newIdempotencyKey();
+    await executeWithDurableAttachments(
+      request:
+          () async => _dio.post(
+            endpoint,
+            data: FormData.fromMap({
+              'file': await MultipartFile.fromFile(path),
+            }),
+            options: Options(headers: {'Idempotency-Key': key}),
+          ),
+      draft: SyncQueueDraft(
+        moduleSlug: 'construction_journal',
+        operationType: 'upload_journal_attachment',
+        method: 'POST',
+        endpoint: endpoint,
+        payload: {
+          'idempotency_key': key,
+          if (journalId != null) 'queue_journal_id': journalId,
+          if (projectId != null) 'queue_project_id': projectId,
+        },
+        attachments: [
+          SyncAttachmentRef(
+            field: 'file',
+            path: path,
+            filename: path.replaceAll('\\', '/').split('/').last,
+          ),
+        ],
+      ),
+      businessMessage: 'Не удалось добавить фото.',
+      expectedScope: scope,
+    );
   }
 
   Future<ConstructionJournalAttachmentDownload> attachmentDownload(

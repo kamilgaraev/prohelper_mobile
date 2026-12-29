@@ -10,6 +10,7 @@ import '../../../core/sync/sync_queue_draft.dart';
 import '../../../core/sync/sync_queue_provider.dart';
 import '../../../core/sync/sync_queue_repository.dart';
 import '../../../core/sync/sync_queue_service.dart';
+import '../../auth/domain/auth_provider.dart';
 import '../domain/site_requests_scope.dart';
 import 'site_request_model.dart';
 
@@ -17,6 +18,8 @@ final siteRequestsRepositoryProvider = Provider<SiteRequestsRepository>((ref) {
   return SiteRequestsRepository(
     ref.read(dioProvider),
     syncQueueServiceFuture: ref.read(syncQueueServiceProvider.future),
+    currentAttachmentScope:
+        () => attachmentScopeForAuth(ref.read(authProvider)),
   );
 });
 
@@ -24,7 +27,11 @@ class SiteRequestsRepository extends SyncQueueAwareRepository {
   SiteRequestsRepository(
     this._dio, {
     Future<SyncQueueService>? syncQueueServiceFuture,
-  }) : super(syncQueueServiceFuture);
+    String? Function()? currentAttachmentScope,
+  }) : super(
+         syncQueueServiceFuture,
+         currentAttachmentScope: currentAttachmentScope,
+       );
 
   final Dio _dio;
 
@@ -195,17 +202,33 @@ class SiteRequestsRepository extends SyncQueueAwareRepository {
   }
 
   Future<void> uploadFile(int requestId, String path) async {
-    try {
-      await _dio.post(
-        '/site-requests/$requestId/files',
-        data: FormData.fromMap({'file': await MultipartFile.fromFile(path)}),
-      );
-    } on DioException catch (error) {
-      throw ApiException.fromDio(
-        error,
-        fallbackMessage: 'Не удалось загрузить файл.',
-      );
-    }
+    final endpoint = '/site-requests/$requestId/files';
+    final key = _newIdempotencyKey();
+    await executeWithDurableAttachments(
+      request:
+          () async => _dio.post(
+            endpoint,
+            data: FormData.fromMap({
+              'file': await MultipartFile.fromFile(path),
+            }),
+            options: Options(headers: {'Idempotency-Key': key}),
+          ),
+      draft: SyncQueueDraft(
+        moduleSlug: 'site_requests',
+        operationType: 'upload_site_request_file',
+        method: 'POST',
+        endpoint: endpoint,
+        payload: {'idempotency_key': key},
+        attachments: [
+          SyncAttachmentRef(
+            field: 'file',
+            path: path,
+            filename: path.replaceAll('\\', '/').split('/').last,
+          ),
+        ],
+      ),
+      businessMessage: 'Не удалось загрузить файл.',
+    );
   }
 
   Future<void> deleteFile(int requestId, int fileId) async {

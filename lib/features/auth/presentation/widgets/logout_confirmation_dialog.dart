@@ -1,4 +1,4 @@
-﻿import 'package:flutter/material.dart';
+import 'package:flutter/material.dart';
 
 Future<bool> showLogoutConfirmationDialog(BuildContext context) async {
   final theme = Theme.of(context);
@@ -8,7 +8,7 @@ Future<bool> showLogoutConfirmationDialog(BuildContext context) async {
         (dialogContext) => AlertDialog(
           title: const Text('Выйти из аккаунта?'),
           content: const Text(
-            'Текущая сессия будет завершена. Для продолжения работы потребуется снова войти в приложение.',
+            'Неотправленные файлы и фото с неподтверждённым результатом будут удалены с этого телефона. Чтобы проверить их, останьтесь в аккаунте и откройте «Не отправлено».',
           ),
           actions: [
             TextButton(
@@ -22,7 +22,7 @@ Future<bool> showLogoutConfirmationDialog(BuildContext context) async {
                 foregroundColor: theme.colorScheme.onError,
               ),
               icon: const Icon(Icons.logout_rounded),
-              label: const Text('Выйти из аккаунта'),
+              label: const Text('Выйти и удалить'),
             ),
           ],
         ),

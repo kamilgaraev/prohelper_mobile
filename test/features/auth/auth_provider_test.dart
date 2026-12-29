@@ -57,6 +57,12 @@ class _FakeAuthRepository extends AuthRepository {
   }
 }
 
+class _DifferentQueueOwnerRepository extends _FakeAuthRepository {
+  @override
+  Future<User> getMe({String? token}) async =>
+      (await super.getMe(token: token))..currentOrganizationId = 99;
+}
+
 class _SwitchingRepository extends _FakeAuthRepository {
   final started = Completer<void>();
   final finish = Completer<void>();
@@ -300,6 +306,28 @@ class _BlockingClearStorage extends _MemoryStorage {
 }
 
 void main() {
+  test(
+    'фоновая проверка другой организации сохраняет исходную заблокированную сессию',
+    () async {
+      final storage = _MemoryStorage();
+      final notifier = AuthNotifier(
+        _DifferentQueueOwnerRepository(),
+        storage,
+        autoCheckAuth: false,
+      );
+      addTearDown(notifier.dispose);
+      await notifier.login('foreman@example.test', 'password');
+      final original = (notifier.state as AuthAuthenticated).sessionIdentity;
+
+      expect(await notifier.verifyOnlineForQueue(), isFalse);
+
+      expect(notifier.state, isA<AuthLocked>());
+      expect(retainedSessionIdentity(notifier.state), original);
+      expect(storage.token, isNull);
+      expect(storage.clearCalls, 0);
+    },
+  );
+
   test(
     'chat and knowledge scopes are absent throughout organization token transition',
     () async {

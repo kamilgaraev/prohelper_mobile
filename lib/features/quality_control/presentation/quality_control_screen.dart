@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../sync/presentation/pending_sync_screen.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/error/user_message.dart';
@@ -529,9 +530,9 @@ class _QualityControlScreenState extends ConsumerState<QualityControlScreen> {
                                     }
                                   } on SyncQueuedException catch (error) {
                                     if (context.mounted) {
-                                      _showQueuedOperationNotice(
+                                      showPendingFieldAttachment(
                                         context,
-                                        message: error.message,
+                                        error,
                                       );
                                     }
                                     if (sheetContext.mounted) {
@@ -805,9 +806,9 @@ class _QualityControlScreenState extends ConsumerState<QualityControlScreen> {
                                     }
                                   } on SyncQueuedException catch (error) {
                                     if (context.mounted) {
-                                      _showQueuedOperationNotice(
+                                      showPendingFieldAttachment(
                                         context,
-                                        message: error.message,
+                                        error,
                                       );
                                     }
                                     if (sheetContext.mounted) {
@@ -835,13 +836,6 @@ class _QualityControlScreenState extends ConsumerState<QualityControlScreen> {
           ),
     );
   }
-}
-
-void _showQueuedOperationNotice(
-  BuildContext context, {
-  required String message,
-}) {
-  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
 }
 
 class _QualitySheetFrame extends StatelessWidget {

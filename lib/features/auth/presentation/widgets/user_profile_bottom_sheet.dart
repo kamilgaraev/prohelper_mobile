@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import '../../../../core/sync/sync_queue_service.dart';
+import '../../../sync/presentation/pending_sync_screen.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../../core/theme/app_colors.dart';
@@ -86,6 +88,10 @@ class UserProfileBottomSheet extends ConsumerWidget {
                         .switchOrganization(orgId);
                     if (context.mounted) {
                       Navigator.pop(context);
+                    }
+                  } on PendingFieldAttachmentsException catch (error) {
+                    if (context.mounted) {
+                      showPendingFieldAttachment(context, error);
                     }
                   } catch (error) {
                     if (!context.mounted) {

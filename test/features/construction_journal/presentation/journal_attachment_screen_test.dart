@@ -233,7 +233,12 @@ class _Repository extends ConstructionJournalRepository {
         ],
       );
   @override
-  Future<void> uploadAttachment(int entryId, String path) async {
+  Future<void> uploadAttachment(
+    int entryId,
+    String path, {
+    int? journalId,
+    int? projectId,
+  }) async {
     expect(entryId, 84);
     uploads++;
     withPhoto = true;

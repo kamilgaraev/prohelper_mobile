@@ -3,6 +3,8 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
+import 'package:prohelpers_mobile/features/sync/presentation/pending_sync_screen.dart';
 import 'package:prohelpers_mobile/core/theme/app_colors.dart';
 import 'package:prohelpers_mobile/core/design/pro_status.dart';
 import 'package:prohelpers_mobile/core/theme/app_typography.dart';
@@ -13,6 +15,8 @@ import 'package:prohelpers_mobile/core/widgets/mesh_background.dart';
 import 'package:prohelpers_mobile/core/widgets/pro_button.dart';
 import 'package:prohelpers_mobile/core/widgets/pro_card.dart';
 import 'package:prohelpers_mobile/core/widgets/pro_status_banner.dart';
+import 'package:prohelpers_mobile/features/auth/domain/auth_provider.dart';
+import 'package:prohelpers_mobile/features/projects/domain/projects_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/data/site_request_model.dart';
 import 'package:prohelpers_mobile/features/site_requests/domain/site_request_detail_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/domain/site_requests_provider.dart';
@@ -595,19 +599,31 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
   }
 
   Future<void> _takePhoto() async {
-    final photo = await ImagePicker().pickImage(
-      source: ImageSource.camera,
-      imageQuality: 85,
-    );
-    if (photo == null) return;
+    final requestId = widget.requestId;
+    final owner = retainedSessionIdentity(ref.read(authProvider));
+    final projectId = ref.read(projectsProvider).selectedProject?.serverId;
+    if (owner == null) return;
+    bool sameContext() =>
+        mounted &&
+        widget.requestId == requestId &&
+        retainedSessionIdentity(ref.read(authProvider)) == owner &&
+        ref.read(projectsProvider).selectedProject?.serverId == projectId;
+
     setState(() => _uploading = true);
     try {
+      final photo = await ImagePicker().pickImage(
+        source: ImageSource.camera,
+        imageQuality: 85,
+      );
+      if (photo == null || !sameContext()) return;
       await ref
           .read(siteRequestsRepositoryProvider)
-          .uploadFile(widget.requestId, photo.path);
-      if (mounted) setState(_load);
+          .uploadFile(requestId, photo.path);
+      if (sameContext()) setState(_load);
+    } on SyncQueuedException catch (error) {
+      if (mounted && sameContext()) showPendingFieldAttachment(context, error);
     } catch (error) {
-      if (mounted) AppErrorNotice.show(context, error);
+      if (mounted && sameContext()) AppErrorNotice.show(context, error);
     } finally {
       if (mounted) setState(() => _uploading = false);
     }
