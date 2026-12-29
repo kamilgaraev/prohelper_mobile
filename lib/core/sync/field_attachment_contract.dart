@@ -1,8 +1,13 @@
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
+
 import '../network/mobile_api_response.dart';
 import 'queued_sync_operation.dart';
 
 const attachmentScopeExtra = 'queued_attachment_scope';
 const attachmentFingerprintField = 'queue_attachment_fingerprint';
+const queuedAttachmentVersionField = 'queue_attachment_record_version';
 
 bool isFieldAttachment(QueuedSyncOperation operation) =>
     operation.attachments.isNotEmpty &&
@@ -24,8 +29,9 @@ bool isFieldAttachment(QueuedSyncOperation operation) =>
 bool confirmsFieldAttachment(
   QueuedSyncOperation operation,
   int? status,
-  Object? body,
-) {
+  Object? body, {
+  String? sentAttachmentHash,
+}) {
   if (body is! Map || body['success'] != true || body['data'] is! Map) {
     return false;
   }
@@ -65,7 +71,10 @@ bool confirmsFieldAttachment(
 
   final version = int.tryParse(data['version']?.toString() ?? '');
   final expectedVersion = int.tryParse(
-    operation.payload['expected_version']?.toString() ?? '',
+    (operation.payload[queuedAttachmentVersionField] ??
+                operation.payload['expected_version'])
+            ?.toString() ??
+        '',
   );
   if (version == null ||
       version <= 0 ||
@@ -80,7 +89,32 @@ bool confirmsFieldAttachment(
     'revise_incoming_control' =>
       status == 200 && path == '$base/$returnedId/revise',
     'attach_incoming_control' =>
-      status == 200 && path == '$base/$returnedId/attachments',
+      status == 200 &&
+          path == '$base/$returnedId/attachments' &&
+          _confirmsIncomingAttachment(operation, data, sentAttachmentHash),
     _ => false,
   };
+}
+
+bool _confirmsIncomingAttachment(
+  QueuedSyncOperation operation,
+  Map<String, dynamic> data,
+  String? sentHash,
+) {
+  final scope = operation.payload['queue_scope']?.toString();
+  final actor = int.tryParse(scope?.split(':').first ?? '');
+  final key = operation.payload['idempotency_key']?.toString();
+  final attachments = data['attachments'];
+  if (actor == null ||
+      actor <= 0 ||
+      key == null ||
+      key.isEmpty ||
+      sentHash == null ||
+      attachments is! List) {
+    return false;
+  }
+  final expectedId = sha256.convert(utf8.encode('$actor:$key')).toString();
+  return attachments.whereType<Map>().any(
+    (file) => file['id'] == expectedId && file['content_hash'] == sentHash,
+  );
 }

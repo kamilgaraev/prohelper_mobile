@@ -692,6 +692,16 @@ class _IncomingControlDetailScreenState
     bool document = false,
   }) async {
     if (_busy) return;
+    final scope = ref.read(incomingControlOwnerScopeProvider);
+    final entryId = widget.id;
+    final projectId = ref.read(projectsProvider).selectedProject?.serverId;
+    if (scope == null || record.id != entryId) return;
+    bool sameContext() =>
+        mounted &&
+        widget.id == entryId &&
+        scope == ref.read(incomingControlOwnerScopeProvider) &&
+        projectId == ref.read(projectsProvider).selectedProject?.serverId;
+
     final file =
         document
             ? await pickIncomingControlDocument(
@@ -704,7 +714,7 @@ class _IncomingControlDetailScreenState
         document
             ? file?.path
             : await ref.read(qualityPhotoPickerProvider).pickInitialPhoto();
-    if (path == null || !mounted) return;
+    if (path == null || !sameContext()) return;
     setState(() => _busy = true);
     try {
       await ref
@@ -715,15 +725,15 @@ class _IncomingControlDetailScreenState
             kind: file?.kind ?? 'inspection_photo',
             metadata: file?.metadata ?? const {},
             idempotencyKey: _operationKeys.putIfAbsent(
-              'photo:$path',
+              'photo:$entryId:$path',
               newIncomingControlOperationKey,
             ),
           );
-      _refresh();
+      if (sameContext()) _refresh();
     } on SyncQueuedException catch (error) {
-      if (mounted) _queued(context, error);
+      if (mounted && sameContext()) _queued(context, error);
     } catch (error) {
-      if (mounted) AppErrorNotice.show(context, error);
+      if (mounted && sameContext()) AppErrorNotice.show(context, error);
     } finally {
       if (mounted) setState(() => _busy = false);
     }

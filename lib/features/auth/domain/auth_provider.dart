@@ -115,6 +115,8 @@ String? attachmentScopeOfIdentity(AuthSessionIdentity? identity) =>
 
 const _sessionEndedMessage =
     'Сессия завершена. Войдите снова, чтобы продолжить работу и отправить сохранённые изменения.';
+const _scopeChangedMessage =
+    'Организация или пользователь на сервере изменились. Войдите в прежнюю сессию, чтобы проверить неотправленные данные.';
 const _connectionBackMessage =
     'Связь появилась. Войдите с паролем, чтобы отправить сохранённые изменения.';
 const _pinExhaustedMessage =
@@ -135,48 +137,52 @@ const unlockPromptText = BiometricPromptText(
   cancel: 'Ввести PIN-код',
 );
 
-final StateNotifierProvider<AuthNotifier, AuthState>
-authProvider = StateNotifierProvider<AuthNotifier, AuthState>((ref) {
-  final notifier = AuthNotifier(
-    ref.read(authRepositoryProvider),
-    ref.read(secureStorageProvider),
-    quickUnlock: ref.read(quickUnlockServiceProvider),
-    biometricUnlock: ref.read(biometricUnlockProvider),
-    autoCheckAuth: false,
-    beforeOrganizationSwitch: (identity) async {
-      final scope = attachmentScopeOfIdentity(identity)!;
-      final queue = await ref.read(syncQueueServiceProvider.future);
-      final pending = await queue.pendingPhotoId(scope);
-      if (pending != null) throw PendingFieldAttachmentsException(pending);
-    },
-    beforeContextChange: () async {
-      await (await ref.read(
-        bimOfflineServiceProvider.future,
-      )).prepareContextChange();
-    },
-    discardLockedSession: (identity) async {
-      await (await ref.read(bimOfflineServiceProvider.future)).discardScope(
-        '${identity.userId}:${identity.organizationId ?? 0}:${identity.sessionId}',
+final StateNotifierProvider<AuthNotifier, AuthState> authProvider =
+    StateNotifierProvider<AuthNotifier, AuthState>((ref) {
+      final notifier = AuthNotifier(
+        ref.read(authRepositoryProvider),
+        ref.read(secureStorageProvider),
+        quickUnlock: ref.read(quickUnlockServiceProvider),
+        biometricUnlock: ref.read(biometricUnlockProvider),
+        autoCheckAuth: false,
+        beforeOrganizationSwitch: (identity) async {
+          final scope = attachmentScopeOfIdentity(identity)!;
+          final queue = await ref.read(syncQueueServiceProvider.future);
+          final pending = await queue.pendingPhotoId(scope);
+          if (pending != null) throw PendingFieldAttachmentsException(pending);
+        },
+        beforeContextChange: () async {
+          await (await ref.read(
+            bimOfflineServiceProvider.future,
+          )).prepareContextChange();
+        },
+        discardLockedSession: (identity) async {
+          final scope = attachmentScopeOfIdentity(identity)!;
+          await Future.wait([
+            discardSyncScope(ref, scope),
+            ref
+                .read(bimOfflineServiceProvider.future)
+                .then((service) => service.discardScope(scope)),
+          ]);
+        },
+        beforeLogout:
+            () => ref.read(mobilePushServiceProvider).setAuthenticated(false),
+        onOrganizationSwitching: (switching) {
+          ref
+              .read(authOrganizationSwitchCountProvider.notifier)
+              .update((count) => switching ? count + 1 : count - 1);
+        },
+        onSessionInvalidated: () {
+          ref.read(authSessionVersionProvider.notifier).state++;
+        },
       );
-    },
-    beforeLogout:
-        () => ref.read(mobilePushServiceProvider).setAuthenticated(false),
-    onOrganizationSwitching: (switching) {
-      ref
-          .read(authOrganizationSwitchCountProvider.notifier)
-          .update((count) => switching ? count + 1 : count - 1);
-    },
-    onSessionInvalidated: () {
-      ref.read(authSessionVersionProvider.notifier).state++;
-    },
-  );
 
-  ref.listen<int>(authSessionVersionProvider, (_, __) {
-    notifier.handleSessionInvalidation();
-  });
+      ref.listen<int>(authSessionVersionProvider, (_, __) {
+        notifier.handleSessionInvalidation();
+      });
 
-  return notifier;
-});
+      return notifier;
+    });
 
 class AuthNotifier extends StateNotifier<AuthState> {
   AuthNotifier(
@@ -436,14 +442,23 @@ class AuthNotifier extends StateNotifier<AuthState> {
         verifiedUser,
         originalIdentity.sessionId,
       );
-      final sameOwner = verifiedIdentity == originalIdentity;
+      if (verifiedIdentity != originalIdentity) {
+        _enterLocked(
+          auth.user,
+          originalIdentity,
+          ++_operation,
+          _scopeChangedMessage,
+        );
+        await _queueOfflineMutation(_storage.clearAccessToken);
+        return false;
+      }
       state = AuthAuthenticated(
         verifiedUser,
         sessionIdentity: verifiedIdentity,
         isOnlineVerified: true,
       );
       await _saveOfflineUser(verifiedUser, verifiedIdentity, operation);
-      return sameOwner && _isCurrent(operation);
+      return _isCurrent(operation);
     } catch (error) {
       if (!_isCurrent(operation)) return false;
       if (_isConfirmedRejection(error)) {
@@ -550,17 +565,13 @@ class AuthNotifier extends StateNotifier<AuthState> {
       if (!_isCurrent(operation)) return;
       final lockedIdentity = current.sessionIdentity;
       if (user.serverId != lockedIdentity.userId) {
-        await _queueOfflineMutation(_storage.clearOfflineAuth);
-        await _clearQuickUnlock();
+        await _queueOfflineMutation(_storage.clearAccessToken);
         if (!_isCurrent(operation)) return;
-        final sessionId = await _storage.ensureSessionId();
-        final identity = _identity(user, sessionId);
-        state = AuthAuthenticated(
-          user,
-          sessionIdentity: identity,
-          isOnlineVerified: true,
+        state = current.copyWith(
+          isSubmitting: false,
+          message: _scopeChangedMessage,
+          messageIsError: true,
         );
-        await _saveOfflineUser(user, identity, operation);
         return;
       }
       final lockedOrganizationId = lockedIdentity.organizationId;

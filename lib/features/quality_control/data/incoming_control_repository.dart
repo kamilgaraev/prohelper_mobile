@@ -5,6 +5,7 @@ import '../../../core/network/api_exception.dart';
 import '../../../core/network/dio_client.dart';
 import '../../../core/network/mobile_api_response.dart';
 import '../../../core/sync/sync_queue_draft.dart';
+import '../../../core/sync/field_attachment_contract.dart';
 import '../../../core/sync/sync_queue_provider.dart';
 import '../../../core/sync/sync_queue_repository.dart';
 import '../../../core/sync/sync_queue_service.dart';
@@ -339,7 +340,11 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
         operationType: 'attach_incoming_control',
         method: 'POST',
         endpoint: target,
-        payload: {...payload, if (scope != null) 'queue_scope': scope},
+        payload: {
+          ...payload,
+          queuedAttachmentVersionField: record.version,
+          if (scope != null) 'queue_scope': scope,
+        },
         attachments: [
           SyncAttachmentRef(field: 'file', path: path, filename: filename),
         ],

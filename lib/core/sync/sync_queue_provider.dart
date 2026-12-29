@@ -34,6 +34,15 @@ String? queueScopeToClearOnAuthTransition(AuthState previous, AuthState next) {
   return oldScope;
 }
 
+Future<void> discardSyncScope(Ref ref, String scope) async {
+  final files = ref.read(encryptedLocalFileCacheProvider);
+  try {
+    await (await ref.read(syncQueueServiceProvider.future)).clearScope(scope);
+  } finally {
+    await files.clearIdentity(scope);
+  }
+}
+
 final syncQueueStoreProvider = FutureProvider<SyncQueueStore>((ref) async {
   final isar = await ref.watch(isarProvider.future);
   return IsarSyncQueueStore(isar);

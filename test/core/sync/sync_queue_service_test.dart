@@ -6,12 +6,14 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:isar/isar.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
 import 'package:prohelpers_mobile/core/storage/encrypted_local_file_cache.dart';
 import 'package:prohelpers_mobile/core/sync/isar_sync_queue_store.dart';
 import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
+import 'package:prohelpers_mobile/core/sync/field_attachment_contract.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_draft.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_repository.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
@@ -22,6 +24,200 @@ import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repo
 import 'package:prohelpers_mobile/features/quality_control/data/quality_control_repository.dart';
 
 void main() {
+  test('входной контроль подтверждает то же вложение, хеш и рост версии', () {
+    final operation = QueuedSyncOperation.fromDraft(
+      const SyncQueueDraft(
+        moduleSlug: 'quality_control',
+        operationType: 'attach_incoming_control',
+        method: 'POST',
+        endpoint: '/quality-control/incoming-controls/11/attachments',
+        payload: {
+          'project_id': 4,
+          'idempotency_key': 'attachment-test',
+          'queue_scope': '7:4:old',
+          queuedAttachmentVersionField: 2,
+        },
+        attachments: [SyncAttachmentRef(field: 'file', path: 'photo.jpg')],
+      ),
+      createdAt: DateTime.utc(2026, 12, 29),
+    );
+    final id = sha256.convert(utf8.encode('7:attachment-test')).toString();
+    final hash = sha256.convert(utf8.encode('photo bytes')).toString();
+    bool confirms(String returnedId, String returnedHash, int version) =>
+        confirmsFieldAttachment(operation, 200, {
+          'success': true,
+          'data': {
+            'id': 11,
+            'project_id': 4,
+            'version': version,
+            'attachments': [
+              {'id': returnedId, 'content_hash': returnedHash},
+            ],
+          },
+        }, sentAttachmentHash: hash);
+
+    expect(confirms(id, hash, 3), isTrue);
+    expect(confirms('unrelated attachment', hash, 3), isFalse);
+    expect(confirms(id, 'other hash', 3), isFalse);
+    expect(confirms(id, hash, 2), isFalse);
+  });
+
+  test(
+    'отпечаток фото соответствует сохранённым байтам при изменении исходника',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'most-photo-snapshot-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final photo = await File(
+        '${directory.path}/photo.jpg',
+      ).writeAsString('old bytes');
+      final store = _MemorySyncQueueStore();
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.add(
+              const _AdapterResponse(
+                statusCode: 200,
+                body: '{"success":false}',
+              ),
+            );
+      final dio = _dio(adapter);
+      var copies = 0;
+      final service = SyncQueueService(
+        store: store,
+        dio: dio,
+        currentScope: () => '7:4:old',
+        stageQueuedAttachment: (attachment, owner, context) async {
+          if (copies == 0) await photo.writeAsString('new bytes');
+          return (await File(
+            attachment.path,
+          ).copy('${directory.path}/snapshot-${++copies}.jpg')).path;
+        },
+        materializeAttachment: (attachment, owner) async => attachment.path,
+        deleteQueuedAttachment:
+            (attachment) async => File(attachment.path).delete(),
+      );
+      final repository = SiteRequestsRepository(
+        dio,
+        syncQueueServiceFuture: Future.value(service),
+      );
+
+      await expectLater(
+        repository.uploadFile(84, photo.path),
+        throwsA(isA<SyncQueuedException>()),
+      );
+      final original = (await store.all()).single;
+      expect(
+        await File(original.attachments.single.path).readAsString(),
+        'new bytes',
+      );
+      final renamed = await File(
+        '${directory.path}/renamed.jpg',
+      ).writeAsString('new bytes');
+      await expectLater(
+        repository.uploadFile(84, renamed.path),
+        throwsA(
+          isA<SyncQueuedException>().having(
+            (error) => error.queueId,
+            'queueId',
+            original.id,
+          ),
+        ),
+      );
+      expect((await store.all()).single.id, original.id);
+      expect(adapter.requests, hasLength(1));
+    },
+  );
+
+  test('снимок входного контроля без вложения не подтверждает загрузку', () {
+    final operation = QueuedSyncOperation.fromDraft(
+      const SyncQueueDraft(
+        moduleSlug: 'quality_control',
+        operationType: 'attach_incoming_control',
+        method: 'POST',
+        endpoint: '/quality-control/incoming-controls/11/attachments',
+        payload: {
+          'project_id': 4,
+          'idempotency_key': 'attachment-test',
+          'queue_scope': '7:4:old',
+        },
+        attachments: [SyncAttachmentRef(field: 'file', path: 'photo.jpg')],
+      ),
+      createdAt: DateTime.utc(2026, 12, 29),
+    );
+    expect(
+      confirmsFieldAttachment(operation, 200, {
+        'success': true,
+        'data': {'id': 11, 'project_id': 4, 'version': 2, 'attachments': []},
+      }),
+      isFalse,
+    );
+  });
+
+  test('подтверждение фото не разбирает необязательное сообщение', () {
+    final operation = QueuedSyncOperation.fromDraft(
+      const SyncQueueDraft(
+        moduleSlug: 'site_requests',
+        operationType: 'upload_site_request_file',
+        method: 'POST',
+        endpoint: '/site-requests/84/files',
+        payload: {},
+        attachments: [SyncAttachmentRef(field: 'file', path: 'photo.jpg')],
+      ),
+      createdAt: DateTime.utc(2026, 12, 29),
+    );
+    expect(
+      confirmsFieldAttachment(operation, 201, {
+        'success': true,
+        'data': {'id': 12},
+        'message': ['changed format'],
+      }),
+      isTrue,
+    );
+  });
+
+  test(
+    'конфликт фото входного контроля задерживает своё решение и пропускает заявку',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.add(
+              const _AdapterResponse(
+                statusCode: 201,
+                body: '{"success":true,"data":{"id":12}}',
+              ),
+            );
+      final service = SyncQueueService(store: store, dio: _dio(adapter));
+      final blocked = await service.enqueue(
+        const SyncQueueDraft(
+          moduleSlug: 'quality_control',
+          operationType: 'attach_incoming_control',
+          method: 'POST',
+          endpoint: '/quality-control/incoming-controls/11/attachments',
+          payload: {'idempotency_key': 'attachment-test'},
+          attachments: [SyncAttachmentRef(field: 'file', path: 'unneeded.jpg')],
+        ),
+      );
+      blocked.status = SyncOperationStatuses.conflict;
+      await service.update(blocked);
+      final decision = await service.enqueue(
+        const SyncQueueDraft(
+          moduleSlug: 'quality_control',
+          operationType: 'decide_incoming_control',
+          method: 'POST',
+          endpoint: '/quality-control/incoming-controls/11/decision',
+          payload: {'expected_version': 2, 'idempotency_key': 'decision-test'},
+        ),
+      );
+      await service.enqueue(_siteRequestDraft(idempotencyKey: 'request-15'));
+
+      expect((await service.retryDueOperations()).successCount, 1);
+      expect(adapter.requests.single.path, '/site-requests');
+      expect((await service.get(decision.id))?.attemptCount, 0);
+    },
+  );
+
   for (final (label, route, upload) in <
     (String, String, Future<void> Function(Dio, SyncQueueService, String))
   >[

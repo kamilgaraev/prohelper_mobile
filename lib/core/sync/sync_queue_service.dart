@@ -458,6 +458,10 @@ class SyncQueueService {
     String? expectedScope,
   }) async {
     final scope = expectedScope ?? currentScope;
+    final draftScope = draft.payload['queue_scope'];
+    if (draftScope != null && draftScope != scope) {
+      throw const ApiException(SyncQueueMessages.permissionDenied);
+    }
     var processing = _processing;
     while (processing != null) {
       await processing;
@@ -470,6 +474,8 @@ class SyncQueueService {
     final completion = Completer<SyncQueueProcessResult>();
     _processing = completion.future;
     _RetryOutcome? outcome;
+    var staged = const <SyncAttachmentRef>[];
+    var persisted = false;
     try {
       final key = draft.payload['idempotency_key'];
       final pending =
@@ -484,7 +490,10 @@ class SyncQueueService {
         draft.endpoint,
         draft.payload,
       );
-      final fingerprint = await _attachmentFingerprint(draft.attachments);
+      final (prepared, files) = await _stageFingerprintedPhoto(draft, scope);
+      staged = files;
+      final fingerprint =
+          prepared.payload[attachmentFingerprintField] as String;
       for (final candidate in pending) {
         var same = key != null && candidate.payload['idempotency_key'] == key;
         if (!same &&
@@ -498,16 +507,15 @@ class SyncQueueService {
                   candidate.payload,
                 )) {
           final recorded = candidate.payload[attachmentFingerprintField];
-          if (recorded != null) {
+          if (recorded is String && recorded.startsWith('staged:')) {
             same = recorded == fingerprint;
           } else {
             try {
-              same =
-                  await _attachmentFingerprint(
-                    candidate.attachments,
-                    saved: candidate,
-                  ) ==
-                  fingerprint;
+              final content = await _attachmentFingerprint(
+                candidate.attachments,
+                saved: candidate,
+              );
+              same = 'staged:$content' == fingerprint;
             } on FileSystemException {
               same = true;
             } on FormatException {
@@ -525,16 +533,8 @@ class SyncQueueService {
       if (!_canStartPhoto(scope)) {
         throw const ApiException(SyncQueueMessages.permissionDenied);
       }
-      final operation = await enqueue(
-        SyncQueueDraft(
-          moduleSlug: draft.moduleSlug,
-          operationType: draft.operationType,
-          method: draft.method,
-          endpoint: draft.endpoint,
-          payload: {...draft.payload, attachmentFingerprintField: fingerprint},
-          attachments: draft.attachments,
-        ),
-      );
+      final operation = await enqueue(prepared);
+      persisted = true;
       final operations =
           requiresScope ? await forCurrentOwner() : await _store.all();
       if (!_canStartPhoto(scope)) {
@@ -562,8 +562,54 @@ class SyncQueueService {
         message: operation.lastBusinessError,
       );
     } finally {
+      if (!persisted) await _deleteQueuedAttachments(staged);
       _processing = null;
       completion.complete(_singleOutcome(outcome));
+    }
+  }
+
+  Future<(SyncQueueDraft, List<SyncAttachmentRef>)> _stageFingerprintedPhoto(
+    SyncQueueDraft draft,
+    String? scope,
+  ) async {
+    final (prepared, staged) = await _stageDraftAttachments(
+      draft,
+      ownerIdentity: scope,
+    );
+    try {
+      final ownerDraft = SyncQueueDraft(
+        moduleSlug: prepared.moduleSlug,
+        operationType: prepared.operationType,
+        method: prepared.method,
+        endpoint: prepared.endpoint,
+        payload: {...prepared.payload, if (scope != null) 'queue_scope': scope},
+        attachments: prepared.attachments,
+      );
+      final stagedOperation = QueuedSyncOperation.fromDraft(
+        ownerDraft,
+        createdAt: _now(),
+      );
+      final fingerprint = await _attachmentFingerprint(
+        ownerDraft.attachments,
+        saved: stagedOperation,
+      );
+      return (
+        SyncQueueDraft(
+          moduleSlug: ownerDraft.moduleSlug,
+          operationType: ownerDraft.operationType,
+          method: ownerDraft.method,
+          endpoint: ownerDraft.endpoint,
+          payload: {
+            ...ownerDraft.payload,
+            attachmentFingerprintField: 'staged:$fingerprint',
+          },
+          attachments: ownerDraft.attachments,
+        ),
+        staged,
+      );
+    } catch (_) {
+      await _deleteQueuedAttachments(staged);
+      rethrow;
     }
   }
 
@@ -589,12 +635,27 @@ class SyncQueueService {
       path: path,
       filename: _fileName(path),
     );
-    final fingerprint = await _attachmentFingerprint([replacement]);
-    await replaceDraftPayload(
-      id,
-      payload: {...operation.payload, attachmentFingerprintField: fingerprint},
-      attachments: [replacement],
+    final (prepared, staged) = await _stageFingerprintedPhoto(
+      SyncQueueDraft(
+        moduleSlug: operation.moduleSlug,
+        operationType: operation.operationType,
+        method: operation.method,
+        endpoint: operation.endpoint,
+        payload: operation.payload,
+        attachments: [replacement],
+      ),
+      scope,
     );
+    try {
+      await replaceDraftPayload(
+        id,
+        payload: prepared.payload,
+        attachments: prepared.attachments,
+      );
+    } catch (_) {
+      await _deleteQueuedAttachments(staged);
+      rethrow;
+    }
   }
 
   Future<int?> pendingPhotoId(String owner) async {
@@ -625,7 +686,8 @@ class SyncQueueService {
         ..remove('queue_scope')
         ..remove('queue_journal_id')
         ..remove('queue_project_id')
-        ..remove(attachmentFingerprintField),
+        ..remove(attachmentFingerprintField)
+        ..remove(queuedAttachmentVersionField),
     ),
   ]);
 
@@ -955,7 +1017,15 @@ class SyncQueueService {
         journalCreate = false;
       }
       final idempotencyKey = operation.payload['idempotency_key']?.toString();
-      final requestData = await _requestData(operation, temporaryAttachments);
+      String? incomingAttachmentHash;
+      final requestData = await _requestData(
+        operation,
+        temporaryAttachments,
+        onIncomingAttachmentHash:
+            operation.operationType == 'attach_incoming_control'
+                ? (hash) => incomingAttachmentHash = hash
+                : null,
+      );
       if (requiresScope && verifiedScope != currentScope) {
         operation
           ..status = SyncOperationStatuses.queued
@@ -1003,6 +1073,7 @@ class SyncQueueService {
             operation,
             response.statusCode,
             response.data,
+            sentAttachmentHash: incomingAttachmentHash,
           )) {
         operation
           ..status = SyncOperationStatuses.conflict
@@ -1242,8 +1313,9 @@ class SyncQueueService {
 
   Future<Object?> _requestData(
     QueuedSyncOperation operation,
-    List<String> temporaryAttachments,
-  ) async {
+    List<String> temporaryAttachments, {
+    void Function(String)? onIncomingAttachmentHash,
+  }) async {
     final attachments = operation.attachments;
     final payload =
         operation.moduleSlug == 'quality_control' &&
@@ -1258,6 +1330,7 @@ class SyncQueueService {
     payload.remove('queue_document_id');
     payload.remove('queue_encrypted_attachment');
     payload.remove(attachmentFingerprintField);
+    payload.remove(queuedAttachmentVersionField);
     payload.remove('queue_journal_id');
     payload.remove('queue_project_id');
     if (operation.moduleSlug == 'construction_journal') {
@@ -1323,17 +1396,23 @@ class SyncQueueService {
     }
 
     for (final attachment in attachments) {
+      final path =
+          attachment.encrypted
+              ? await _materializeQueuedAttachment(
+                attachment,
+                operation,
+                temporaryAttachments,
+              )
+              : attachment.path;
+      if (onIncomingAttachmentHash != null && attachments.length == 1) {
+        final digest = await sha256.bind(File(path).openRead()).first;
+        onIncomingAttachmentHash(digest.toString());
+      }
       formData.files.add(
         MapEntry(
           attachment.field,
           await MultipartFile.fromFile(
-            attachment.encrypted
-                ? await _materializeQueuedAttachment(
-                  attachment,
-                  operation,
-                  temporaryAttachments,
-                )
-                : attachment.path,
+            path,
             filename: attachment.filename ?? _fileName(attachment.path),
           ),
         ),

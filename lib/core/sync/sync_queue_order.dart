@@ -4,6 +4,7 @@ enum SyncQueueKind {
   siteRequests,
   machineryAndJournal,
   qualityDefects,
+  incomingControl,
   attachment,
 }
 
@@ -93,6 +94,17 @@ SyncQueueGroup? syncQueueGroup(QueuedSyncOperation operation) {
       SyncQueueKind.qualityDefects,
       null,
     ),
+    (
+      'quality_control',
+      'create_incoming_control' ||
+          'decide_incoming_control' ||
+          'revise_incoming_control' ||
+          'revoke_incoming_control' ||
+          'attach_incoming_control' ||
+          'executive_incoming_control' ||
+          'return_incoming_control',
+    ) =>
+      const (SyncQueueKind.incomingControl, null),
     _ => null,
   };
 }

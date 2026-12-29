@@ -1,4 +1,4 @@
-﻿class MobileApiResponse<T> {
+class MobileApiResponse<T> {
   const MobileApiResponse({
     required this.success,
     required this.data,
@@ -18,7 +18,10 @@
     return MobileApiResponse<Map<String, dynamic>>(
       success: root['success'] == true,
       data: _asMap(data),
-      message: root['message'] as String?,
+      message: switch (root['message']) {
+        String message => message,
+        _ => null,
+      },
       meta: _meta(root, data),
     );
   }
@@ -33,7 +36,10 @@
     return MobileApiResponse<List<Map<String, dynamic>>>(
       success: root['success'] == true,
       data: _asMapList(listPayload),
-      message: root['message'] as String?,
+      message: switch (root['message']) {
+        String message => message,
+        _ => null,
+      },
       meta: _meta(root, payload),
     );
   }
