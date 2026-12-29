@@ -55,6 +55,103 @@ void main() {
     expect(notifier.retryCount, 1);
   });
 
+  for (final (module, type, path, title, action) in [
+    (
+      'site_requests',
+      'upload_site_request_file',
+      '/site-requests/84/files',
+      'Заявка №84',
+      'Открыть заявку',
+    ),
+    (
+      'construction_journal',
+      'upload_journal_attachment',
+      '/journal-entries/84/attachments',
+      'Запись журнала №84',
+      'Открыть запись журнала',
+    ),
+  ]) {
+    testWidgets('сверка старого фото: $title', (tester) async {
+      final operation = QueuedSyncOperation.fromDraft(
+        SyncQueueDraft(
+          moduleSlug: module,
+          operationType: type,
+          method: 'POST',
+          endpoint: path,
+          payload: const {
+            'queue_scope': '7:10:session-a',
+            'queue_journal_id': 3,
+            'queue_project_id': 10,
+          },
+          attachments: const [
+            SyncAttachmentRef(
+              field: 'file',
+              path: 'local',
+              filename: 'photo.jpg',
+            ),
+          ],
+        ),
+        createdAt: DateTime(2026, 9, 18, 10),
+      )..status = SyncOperationStatuses.conflict;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            pendingSyncProvider.overrideWith(
+              (ref) => _StubPendingSyncNotifier(ref, [operation]),
+            ),
+          ],
+          child: MaterialApp(
+            theme: MostTheme.lightTheme,
+            home: const PendingSyncScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text(title), findsOneWidget);
+      expect(find.text('photo.jpg'), findsOneWidget);
+      expect(find.widgetWithText(TextButton, action), findsOneWidget);
+      expect(find.textContaining('Найдите файл во вложениях'), findsOneWidget);
+      expect(find.byTooltip('Повторить отправку'), findsNothing);
+    });
+  }
+
+  testWidgets('недоступный маршрут фото повторяет выбранную операцию', (
+    tester,
+  ) async {
+    final waiting = _operation(
+      moduleSlug: 'site_requests',
+      operationType: 'upload_site_request_file',
+      status: SyncOperationStatuses.attachmentRouteUnavailable,
+      error: SyncQueueMessages.attachmentRouteUnavailable,
+    );
+    late _StubPendingSyncNotifier notifier;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          pendingSyncProvider.overrideWith((ref) {
+            notifier = _StubPendingSyncNotifier(ref, [waiting]);
+            return notifier;
+          }),
+        ],
+        child: MaterialApp(
+          theme: MostTheme.lightTheme,
+          home: const PendingSyncScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Нужно повторить отправку'), findsOneWidget);
+    expect(
+      find.text(SyncQueueMessages.attachmentRouteUnavailable),
+      findsOneWidget,
+    );
+    await tester.tap(find.byTooltip('Повторить отправку'));
+    expect(notifier.selectedIds, [waiting.id]);
+    expect(notifier.retryCount, 0);
+  });
+
   testWidgets('keeps operations visible when queue status refresh fails', (
     tester,
   ) async {
@@ -274,6 +371,7 @@ class _StubPendingSyncNotifier extends PendingSyncNotifier {
   final List<QueuedSyncOperation> _operations;
   final String? error;
   int retryCount = 0;
+  final selectedIds = <int>[];
   final permissionRetryIds = <int>[];
   final discardedIds = <int>[];
 
@@ -285,6 +383,11 @@ class _StubPendingSyncNotifier extends PendingSyncNotifier {
   @override
   Future<void> retryQueued() async {
     retryCount++;
+  }
+
+  @override
+  Future<void> retryOneQueued(int id) async {
+    selectedIds.add(id);
   }
 
   @override
