@@ -8,6 +8,8 @@ class SyncOperationPresentation {
     SyncOperationStatuses.conflict => 'Нужно проверить результат',
     SyncOperationStatuses.needsEdit => 'Нужно исправить',
     SyncOperationStatuses.permissionDenied => 'Недостаточно прав',
+    SyncOperationStatuses.attachmentRouteUnavailable =>
+      'Нужно повторить отправку',
     _ => 'Ждёт отправки',
   };
 

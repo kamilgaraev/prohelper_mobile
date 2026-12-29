@@ -12,6 +12,7 @@ class SyncOperationStatuses {
   static const needsEdit = 'needs_edit';
   static const conflict = 'conflict';
   static const permissionDenied = 'permission_denied';
+  static const attachmentRouteUnavailable = 'attachment_route_unavailable';
 }
 
 @collection

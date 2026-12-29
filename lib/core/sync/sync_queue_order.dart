@@ -1,3 +1,4 @@
+import 'field_attachment_contract.dart';
 import 'queued_sync_operation.dart';
 
 enum SyncQueueKind {
@@ -34,16 +35,7 @@ SyncQueueGroup? syncQueueGroup(QueuedSyncOperation operation) {
   final module = operation.moduleSlug;
   final type = operation.operationType;
   if (operation.method.toUpperCase() == 'POST') {
-    if (module == 'site_requests' &&
-        type == 'upload_site_request_file' &&
-        RegExp(r'^/site-requests/\d+/files$').hasMatch(operation.endpoint)) {
-      return (SyncQueueKind.attachment, operation.endpoint);
-    }
-    if (module == 'construction_journal' &&
-        type == 'upload_journal_attachment' &&
-        RegExp(
-          r'^/journal-entries/\d+/attachments$',
-        ).hasMatch(operation.endpoint)) {
+    if (matchesStandaloneAttachmentEndpoint(operation)) {
       return (SyncQueueKind.attachment, operation.endpoint);
     }
 
@@ -110,6 +102,7 @@ SyncQueueGroup? syncQueueGroup(QueuedSyncOperation operation) {
 }
 
 bool hasConfirmedSyncIdempotencyContract(QueuedSyncOperation operation) {
+  if (hasStandaloneAttachmentReplay(operation)) return true;
   final key = operation.payload['idempotency_key']?.toString().trim();
   return key != null &&
       key.isNotEmpty &&

@@ -21,6 +21,8 @@ class SyncQueueMessages {
       'Недостаточно прав для отправки сохраненной операции.';
   static const unknownOutcome =
       'Неизвестно, выполнено ли действие на сервере. Проверьте его перед повторной отправкой.';
+  static const attachmentRouteUnavailable =
+      'Сервер не подтвердил загрузку фото. Файл сохранён для повтора.';
   static const waitingForPredecessor = 'Ждёт предыдущей операции.';
   static const attachmentUnavailable =
       'Не удалось открыть вложение. Прикрепите файл повторно.';
@@ -71,6 +73,7 @@ class SyncQueueService {
     String? Function()? currentScope,
     bool Function()? onlineVerified,
     bool Function()? attachmentContextAvailable,
+    bool standaloneAttachmentReplayEnabled = false,
     Future<String> Function(
       SyncAttachmentRef attachment,
       String ownerIdentity,
@@ -88,6 +91,7 @@ class SyncQueueService {
        _currentScope = currentScope,
        _onlineVerified = onlineVerified,
        _attachmentContextAvailable = attachmentContextAvailable,
+       _standaloneAttachmentReplayEnabled = standaloneAttachmentReplayEnabled,
        _stageQueuedAttachment = stageQueuedAttachment,
        _materializeAttachment = materializeAttachment,
        _deleteMaterializedAttachment = deleteMaterializedAttachment,
@@ -100,6 +104,7 @@ class SyncQueueService {
   final String? Function()? _currentScope;
   final bool Function()? _onlineVerified;
   final bool Function()? _attachmentContextAvailable;
+  final bool _standaloneAttachmentReplayEnabled;
   final Future<String> Function(
     SyncAttachmentRef attachment,
     String ownerIdentity,
@@ -267,7 +272,8 @@ class SyncQueueService {
     }
     if (operation.status != SyncOperationStatuses.conflict &&
         operation.status != SyncOperationStatuses.needsEdit &&
-        operation.status != SyncOperationStatuses.permissionDenied) {
+        operation.status != SyncOperationStatuses.permissionDenied &&
+        operation.status != SyncOperationStatuses.attachmentRouteUnavailable) {
       return false;
     }
     if (requiresScope && scope != currentScope) {
@@ -490,7 +496,11 @@ class SyncQueueService {
         draft.endpoint,
         draft.payload,
       );
-      final (prepared, files) = await _stageFingerprintedPhoto(draft, scope);
+      final (prepared, files) = await _stageFingerprintedPhoto(
+        draft,
+        scope,
+        newUpload: true,
+      );
       staged = files;
       final fingerprint =
           prepared.payload[attachmentFingerprintField] as String;
@@ -570,8 +580,9 @@ class SyncQueueService {
 
   Future<(SyncQueueDraft, List<SyncAttachmentRef>)> _stageFingerprintedPhoto(
     SyncQueueDraft draft,
-    String? scope,
-  ) async {
+    String? scope, {
+    bool newUpload = false,
+  }) async {
     final (prepared, staged) = await _stageDraftAttachments(
       draft,
       ownerIdentity: scope,
@@ -593,16 +604,25 @@ class SyncQueueService {
         ownerDraft.attachments,
         saved: stagedOperation,
       );
+      final payload = {
+        ...ownerDraft.payload,
+        attachmentFingerprintField: 'staged:$fingerprint',
+      };
+      if (newUpload) {
+        payload.remove(queuedAttachmentReplayField);
+        if (_standaloneAttachmentReplayEnabled &&
+            matchesStandaloneAttachmentEndpoint(stagedOperation)) {
+          payload[queuedAttachmentReplayField] =
+              standaloneAttachmentReplayContract;
+        }
+      }
       return (
         SyncQueueDraft(
           moduleSlug: ownerDraft.moduleSlug,
           operationType: ownerDraft.operationType,
           method: ownerDraft.method,
           endpoint: ownerDraft.endpoint,
-          payload: {
-            ...ownerDraft.payload,
-            attachmentFingerprintField: 'staged:$fingerprint',
-          },
+          payload: payload,
           attachments: ownerDraft.attachments,
         ),
         staged,
@@ -687,6 +707,7 @@ class SyncQueueService {
         ..remove('queue_journal_id')
         ..remove('queue_project_id')
         ..remove(attachmentFingerprintField)
+        ..remove(queuedAttachmentReplayField)
         ..remove(queuedAttachmentVersionField),
     ),
   ]);
@@ -766,20 +787,25 @@ class SyncQueueService {
   }
 
   Future<SyncQueueProcessResult> retrySelectedQueuedOperation(int id) =>
-      _retrySelectedOperation(id, SyncOperationStatuses.queued);
+      _retrySelectedOperation(id, const {
+        SyncOperationStatuses.queued,
+        SyncOperationStatuses.attachmentRouteUnavailable,
+      });
 
   Future<SyncQueueProcessResult> retryPermissionDenied(int id) =>
-      _retrySelectedOperation(id, SyncOperationStatuses.permissionDenied);
+      _retrySelectedOperation(id, const {
+        SyncOperationStatuses.permissionDenied,
+      });
 
   Future<SyncQueueProcessResult> _retrySelectedOperation(
     int id,
-    String expectedStatus,
+    Set<String> expectedStatuses,
   ) async {
     final processing = _processing;
     if (processing != null) await processing;
     return _processing ??= _verifyAndRetrySelectedOperation(
       id,
-      expectedStatus,
+      expectedStatuses,
     ).whenComplete(() {
       _processing = null;
     });
@@ -787,7 +813,7 @@ class SyncQueueService {
 
   Future<SyncQueueProcessResult> _verifyAndRetrySelectedOperation(
     int id,
-    String expectedStatus,
+    Set<String> expectedStatuses,
   ) async {
     final scope = currentScope;
     if ((_verifyOnline == null && _onlineVerified?.call() == false) ||
@@ -815,7 +841,7 @@ class SyncQueueService {
     }
 
     final operation = await _store.get(id);
-    if (operation == null || operation.status != expectedStatus) {
+    if (operation == null || !expectedStatuses.contains(operation.status)) {
       return const SyncQueueProcessResult(
         successCount: 0,
         retryCount: 0,
@@ -993,6 +1019,17 @@ class SyncQueueService {
       await _save(operation);
       return _RetryOutcome.blocked;
     }
+    final attachmentReplay = hasStandaloneAttachmentReplay(operation);
+    if (!attachmentReplay &&
+        (operation.status == SyncOperationStatuses.attachmentRouteUnavailable ||
+            operation.payload.containsKey(queuedAttachmentReplayField))) {
+      operation
+        ..status = SyncOperationStatuses.conflict
+        ..nextAttemptAt = null
+        ..lastBusinessError = SyncQueueMessages.unknownOutcome;
+      await _save(operation);
+      return _RetryOutcome.blocked;
+    }
     operation
       ..status = SyncOperationStatuses.sending
       ..attemptCount = operation.attemptCount + 1
@@ -1039,7 +1076,9 @@ class SyncQueueService {
         return _RetryOutcome.blocked;
       }
       final response = await _dio.request<dynamic>(
-        operation.endpoint,
+        attachmentReplay
+            ? '${operation.endpoint}/idempotent'
+            : operation.endpoint,
         data: requestData,
         options: Options(
           method: operation.method,
@@ -1105,6 +1144,14 @@ class SyncQueueService {
       return _RetryOutcome.success;
     } on DioException catch (error) {
       final statusCode = error.response?.statusCode;
+      if (attachmentReplay && (statusCode == 404 || statusCode == 405)) {
+        operation
+          ..status = SyncOperationStatuses.attachmentRouteUnavailable
+          ..nextAttemptAt = null
+          ..lastBusinessError = SyncQueueMessages.attachmentRouteUnavailable;
+        await _save(operation);
+        return _RetryOutcome.blocked;
+      }
       if (photo &&
           (error.type == DioExceptionType.cancel || statusCode == 401)) {
         operation
@@ -1330,6 +1377,7 @@ class SyncQueueService {
     payload.remove('queue_document_id');
     payload.remove('queue_encrypted_attachment');
     payload.remove(attachmentFingerprintField);
+    payload.remove(queuedAttachmentReplayField);
     payload.remove(queuedAttachmentVersionField);
     payload.remove('queue_journal_id');
     payload.remove('queue_project_id');

@@ -96,6 +96,7 @@ final syncQueueServiceProvider = FutureProvider<SyncQueueService>((ref) async {
   service = SyncQueueService(
     store: store,
     dio: ref.read(dioProvider),
+    standaloneAttachmentReplayEnabled: true,
     currentScope: () {
       final state = ref.read(authProvider);
       if (state is! AuthAuthenticated || state.sessionIdentity == null) {

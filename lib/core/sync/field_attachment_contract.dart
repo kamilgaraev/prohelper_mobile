@@ -9,6 +9,42 @@ const attachmentScopeExtra = 'queued_attachment_scope';
 const attachmentFingerprintField = 'queue_attachment_fingerprint';
 const queuedAttachmentVersionField = 'queue_attachment_record_version';
 
+const queuedAttachmentReplayField = 'queue_standalone_attachment_replay';
+const standaloneAttachmentReplayContract = 'erp-063-v1';
+
+bool matchesStandaloneAttachmentEndpoint(QueuedSyncOperation operation) =>
+    operation.method.toUpperCase() == 'POST' &&
+    (switch ((operation.moduleSlug, operation.operationType)) {
+      ('site_requests', 'upload_site_request_file') => RegExp(
+        r'^/site-requests/\d+/files$',
+      ).hasMatch(operation.endpoint),
+      ('construction_journal', 'upload_journal_attachment') => RegExp(
+        r'^/journal-entries/\d+/attachments$',
+      ).hasMatch(operation.endpoint),
+      _ => false,
+    });
+
+bool _supportsStandaloneAttachmentReplay(QueuedSyncOperation operation) {
+  final payload = operation.payload;
+  final key = payload['idempotency_key'];
+  final scope = payload['queue_scope'];
+  final attachment = operation.attachments.singleOrNull;
+  return matchesStandaloneAttachmentEndpoint(operation) &&
+      key is String &&
+      RegExp(r'^[A-Za-z0-9_-]{16,128}$').hasMatch(key) &&
+      scope is String &&
+      scope.isNotEmpty &&
+      attachment != null &&
+      attachment.encrypted &&
+      attachment.field == 'file' &&
+      (attachment.filename?.isNotEmpty ?? false);
+}
+
+bool hasStandaloneAttachmentReplay(QueuedSyncOperation operation) =>
+    operation.payload[queuedAttachmentReplayField] ==
+        standaloneAttachmentReplayContract &&
+    _supportsStandaloneAttachmentReplay(operation);
+
 bool isFieldAttachment(QueuedSyncOperation operation) =>
     operation.attachments.isNotEmpty &&
     (switch ((operation.moduleSlug, operation.operationType)) {

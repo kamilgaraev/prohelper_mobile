@@ -147,6 +147,9 @@ class _PendingSyncBody extends StatelessWidget {
                           ? notifier.retryOneQueued(operation.id)
                           : notifier.retryQueued(),
                     )
+                    : operation.status ==
+                        SyncOperationStatuses.attachmentRouteUnavailable
+                    ? () => unawaited(notifier.retryOneQueued(operation.id))
                     : operation.status == SyncOperationStatuses.permissionDenied
                     ? () =>
                         unawaited(notifier.retryPermissionDenied(operation.id))
@@ -167,7 +170,9 @@ class _PendingSyncBody extends StatelessWidget {
                 operation.status == SyncOperationStatuses.conflict ||
                         operation.status == SyncOperationStatuses.needsEdit ||
                         operation.status ==
-                            SyncOperationStatuses.permissionDenied
+                            SyncOperationStatuses.permissionDenied ||
+                        operation.status ==
+                            SyncOperationStatuses.attachmentRouteUnavailable
                     ? () =>
                         unawaited(_confirmDiscard(context, notifier, operation))
                     : null,
@@ -339,7 +344,9 @@ class _PendingSyncTile extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.only(top: 8),
                 child: Text(
-                  operation.lastBusinessError == null
+                  isStandaloneAttachmentUpload(operation)
+                      ? 'Найдите файл во вложениях исходной карточки. После сверки удалите эту операцию с устройства.'
+                      : operation.lastBusinessError == null
                       ? 'Проверьте состояние операции на объекте, затем решите, нужно ли повторить действие.'
                       : 'Проверьте состояние операции на объекте. Не отправляйте её повторно, пока не убедитесь, что действие не выполнено.',
                   style: AppTypography.caption(context),
