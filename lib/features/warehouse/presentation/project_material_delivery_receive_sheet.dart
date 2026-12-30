@@ -34,7 +34,7 @@ class _ProjectMaterialDeliveryReceiveSheetState
   );
   final _notesController = TextEditingController();
   final _controlKey = GlobalKey<IncomingControlFieldsState>();
-  String _operationKey = newIncomingControlOperationKey();
+  String _operationKey = newWarehouseIdempotencyKey();
   String _controlOperationKey = newIncomingControlOperationKey();
   bool _submitting = false;
   late final String? _ownerScope;

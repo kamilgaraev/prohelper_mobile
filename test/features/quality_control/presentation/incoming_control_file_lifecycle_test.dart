@@ -32,7 +32,7 @@ import '../../../helpers/memory_entity_snapshot_store.dart';
 void main() {
   for (final flow in ['editor', 'warehouse', 'delivery']) {
     testWidgets(
-      '$flow удерживает восстановленный паспорт после закрытия до timeout и durable staging',
+      '$flow хранит восстановленный паспорт в очереди до первого POST',
       (tester) async {
         final directory = Directory.systemTemp.createTempSync(
           'most-receive-lifetime-',
@@ -174,12 +174,17 @@ void main() {
         expect(tester.widget<FilledButton>(submit).onPressed, isNotNull);
         await tester.tap(submit);
         await _until(tester, () => adapter.started);
+        final savedBeforeReply = await queueStore.all();
+        final savedStatusBeforeReply = savedBeforeReply.singleOrNull?.status;
+        final stagedBeforeReply = staged.toList();
         navigator.currentState!.pop();
         await tester.pump(const Duration(seconds: 1));
         expect(passport.existsSync(), true);
         expect(drafts.releaseCalls, 0);
         adapter.finish.complete();
         await _until(tester, () => drafts.releaseCalls == 1);
+        expect(savedStatusBeforeReply, SyncOperationStatuses.sending);
+        expect(stagedBeforeReply.single, 'original-passport'.codeUnits);
         expect(staged.single, 'original-passport'.codeUnits);
         final queued = (await queueStore.all()).single;
         expect(queued.attachments.single.encrypted, true);
@@ -189,6 +194,16 @@ void main() {
         );
         expect(queued.payload['project_id'].toString(), '4');
         expect(queued.payload['queue_scope'], '1:4:session');
+        if (flow != 'editor') {
+          expect(
+            queued.payload['idempotency_key'],
+            matches(
+              RegExp(
+                r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+              ),
+            ),
+          );
+        }
         expect(passport.existsSync(), false);
         expect(tester.takeException(), isNull);
       },

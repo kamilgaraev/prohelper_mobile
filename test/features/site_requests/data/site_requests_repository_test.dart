@@ -44,13 +44,17 @@ void main() {
       var now = DateTime(2026, 9, 27, 12);
       String? scope = _scope;
       final requests = <RequestOptions>[];
+      final savedAtFirstSend = <QueuedSyncOperation>[];
       Map<String, Object?>? response;
       var switchOrganizationAfterSend = false;
       final dio = Dio(BaseOptions(baseUrl: 'https://mobile-api.test'));
       dio.interceptors.add(
         InterceptorsWrapper(
-          onRequest: (options, handler) {
+          onRequest: (options, handler) async {
             requests.add(options);
+            if (requests.length == 1) {
+              savedAtFirstSend.addAll(await IsarSyncQueueStore(isar).all());
+            }
             if (response == null) {
               if (switchOrganizationAfterSend) scope = '6:11:session-new';
               handler.reject(
@@ -98,6 +102,9 @@ void main() {
       final initial = (await queue().forCurrentOwner()).single;
       final id = initial.id;
       final key = initial.payload['idempotency_key'];
+      expect(savedAtFirstSend.single.id, id);
+      expect(savedAtFirstSend.single.payload['queue_scope'], _scope);
+      expect(savedAtFirstSend.single.payload['idempotency_key'], key);
       expect(requests.single.headers['Idempotency-Key'], key);
 
       await isar.close();
@@ -144,7 +151,7 @@ void main() {
       );
       expect(next.endpoint, '/site-requests');
       expect(next.attemptCount, 0);
-      expect(next.payload, {
+      final expectedDraft = {
         'project_id': 15,
         'title': 'Арматура для фундамента',
         'request_type': 'material_request',
@@ -153,7 +160,10 @@ void main() {
         'material_unit': 'шт',
         'idempotency_key': 'next-material-request',
         'queue_scope': _scope,
-      });
+      };
+      for (final entry in expectedDraft.entries) {
+        expect(next.payload, containsPair(entry.key, entry.value));
+      }
       await queue().delete(next.id);
 
       expect((await queue().retryDueOperations()).successCount, 1);
@@ -269,6 +279,34 @@ void main() {
       expect((await queue().retryDueOperations()).successCount, 1);
       expect(await queue().siteRequestCreationReceipts(active), hasLength(1));
 
+      response = {
+        'data': {
+          'id': 103,
+          'project_id': 15,
+          'title': _title,
+          'status': 'draft',
+          'priority': 'medium',
+          'request_type': 'material_request',
+        },
+      };
+      final direct = await SiteRequestsRepository(
+        dio,
+        syncQueueServiceFuture: Future.value(queue()),
+        currentAttachmentScope: () => scope,
+      ).createSiteRequest({
+        'project_id': 15,
+        'title': _title,
+        'request_type': 'material_request',
+      });
+      expect(direct.serverId, 103);
+      expect(await queue().forCurrentOwner(), isEmpty);
+      expect(
+        (await queue().siteRequestCreationReceipts(
+          active,
+        )).map((receipt) => receipt.serverId),
+        unorderedEquals([102, 103]),
+      );
+
       response = null;
       switchOrganizationAfterSend = true;
       await expectLater(
@@ -285,9 +323,10 @@ void main() {
           ),
         ),
       );
-      expect(await queue().all(), isEmpty);
+      expect(await queue().forCurrentOwner(), isEmpty);
       expect(await queue().siteRequestCreationReceipts(active), isEmpty);
       await queue().clearScope(_scope);
+      expect(await queue().all(), isEmpty);
       expect(await isar.cachedEntities.where().count(), 0);
     },
   );

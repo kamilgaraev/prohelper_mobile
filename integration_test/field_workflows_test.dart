@@ -141,8 +141,9 @@ void main() {
       _FieldMachineryOperationsRepository(),
     );
 
-    notifier.syncProject(15);
+    notifier.syncContext(owner: 'field-test', projectId: 15);
     await notifier.load();
+    expect(notifier.state.projectFilter, 15);
     await notifier.createShiftReport(
       notifier.state.assets.single,
       reportDate: DateTime(2026, 5, 22),

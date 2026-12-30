@@ -142,34 +142,25 @@ class SiteRequestsRepository extends SyncQueueAwareRepository {
       endpoint: '/site-requests',
       payload: {...payload, if (ownerScope != null) 'queue_scope': ownerScope},
     );
-    await queueIfWaitingForPredecessor(draft);
-
-    try {
-      final response = await _dio.post(
-        draft.endpoint,
-        data: payload,
-        options: Options(
-          headers: {'Idempotency-Key': idempotencyKey},
-          extra:
-              ownerScope == null
-                  ? null
-                  : {siteRequestCreationScopeExtra: ownerScope},
-          followRedirects: false,
-        ),
-      );
-      return _parseSiteRequestResponse(
-        MobileApiResponse.payload(response.data),
-      );
-    } on DioException catch (error) {
-      if (SyncQueueService.shouldQueueDioException(error)) {
-        await queueAndThrow(draft, cause: error);
-      }
-
-      throw ApiException.fromDio(
-        error,
-        fallbackMessage: 'Не удалось создать заявку.',
-      );
-    }
+    final response = await executeDurableCommand(
+      draft: draft,
+      expectedScope: ownerScope,
+      businessMessage: 'Не удалось создать заявку.',
+      request:
+          () => _dio.post(
+            draft.endpoint,
+            data: payload,
+            options: Options(
+              headers: {'Idempotency-Key': idempotencyKey},
+              extra:
+                  ownerScope == null
+                      ? null
+                      : {siteRequestCreationScopeExtra: ownerScope},
+              followRedirects: false,
+            ),
+          ),
+    );
+    return _parseSiteRequestResponse(MobileApiResponse.payload(response.data));
   }
 
   Future<List<Map<String, dynamic>>> fetchAssignees(int requestId) async {

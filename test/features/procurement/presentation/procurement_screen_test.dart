@@ -58,7 +58,7 @@ class _LifetimeDraftStore extends IncomingControlDraftStore {
           'inspection_result': 'compliant',
           'documents_result': 'compliant',
           'context': {
-            'operation_key': 'po-operation',
+            'operation_key': '501d272010c7415da81c2445109309cf',
             'control_operation_key': 'po-line',
             'warehouse_id': 44,
             'receipt_date': '2026-11-03',
@@ -752,6 +752,14 @@ void main() {
     expect(repository.receivedWarehouseId, 44);
     expect(repository.receivedReceiptDate, '2026-05-22');
     expect(repository.receivedItems.single.itemId, 701);
+    expect(
+      repository.receivedOperationKey,
+      matches(
+        RegExp(
+          r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+        ),
+      ),
+    );
     expect(repository.receivedItems.single.quantityReceived, 3);
     expect(repository.receivedItems.single.price, 80000);
   });
@@ -962,7 +970,7 @@ void main() {
             method: 'POST',
             endpoint: '/procurement/purchase-orders/61/receive-materials',
             payload: {
-              'idempotency_key': 'po-operation',
+              'idempotency_key': '501d272010c7415da81c2445109309cf',
               'project_id': 9,
               ...file.fields(prefix),
             },
@@ -990,7 +998,10 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Принять материалы').last);
       await tester.pumpAndSettle();
-      expect(repository.receivedOperationKey, 'po-operation');
+      expect(
+        repository.receivedOperationKey,
+        '501d272010c7415da81c2445109309cf',
+      );
       expect(draftStore.releaseCalls, 0);
       expect(passport.existsSync(), true);
       gate.complete();

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
 import 'package:prohelpers_mobile/features/machinery_operations/data/machinery_operations_model.dart';
 import 'package:prohelpers_mobile/features/machinery_operations/data/machinery_operations_repository.dart';
 import 'package:prohelpers_mobile/features/machinery_operations/domain/machinery_action.dart';
@@ -15,12 +16,21 @@ class _Repository extends MachineryOperationsRepository {
   _Repository() : super(Dio());
 }
 
+class _QueueingRepository extends _Repository {
+  @override
+  Future<Map<String, dynamic>?> executeAction(MachineryAction action) async {
+    throw SyncQueuedException(queueId: 1);
+  }
+}
+
 class _Notifier extends MachineryOperationsNotifier {
   _Notifier({
     MachineryAssetModel? asset,
     bool activeShift = false,
     bool completedShift = false,
-  }) : super(_Repository()) {
+    MachineryOperationsRepository? repository,
+  }) : _useRealExecution = repository != null,
+       super(repository ?? _Repository()) {
     state = MachineryOperationsState(
       assets: [
         asset ??
@@ -59,6 +69,7 @@ class _Notifier extends MachineryOperationsNotifier {
     );
   }
 
+  final bool _useRealExecution;
   MachineryAction? action;
   final attemptedActions = <MachineryAction>[];
   int failedExecutionsRemaining = 0;
@@ -66,7 +77,13 @@ class _Notifier extends MachineryOperationsNotifier {
   int loadCalls = 0;
 
   @override
-  Future<void> execute(MachineryAction action) async {
+  Future<MachineryActionResult> execute(
+    MachineryAction action, {
+    bool throwOnFailure = false,
+  }) async {
+    if (_useRealExecution) {
+      return super.execute(action, throwOnFailure: throwOnFailure);
+    }
     attemptedActions.add(action);
     final pending = pendingExecution;
     if (pending != null) await pending.future;
@@ -76,6 +93,7 @@ class _Notifier extends MachineryOperationsNotifier {
     }
     this.action = action;
     await load();
+    return MachineryActionResult.confirmed;
   }
 
   @override
@@ -334,6 +352,45 @@ void main() {
     expect(notifier.loadCalls, 1);
     expect(find.text('Завершение смены'), findsNothing);
     expect(find.text('Смена завершена'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a queued finish never confirms a completed shift', (
+    tester,
+  ) async {
+    final notifier = _Notifier(
+      activeShift: true,
+      repository: _QueueingRepository(),
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          machineryOperationsProvider.overrideWith((ref) => notifier),
+        ],
+        child: const MaterialApp(home: OperatorShiftScreen()),
+      ),
+    );
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('finish-shift-button')),
+      180,
+    );
+    await tester.tap(find.byKey(const Key('finish-shift-button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('finish-dialog-submit')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Завершение смены'), findsNothing);
+    expect(find.text('Смена завершена'), findsNothing);
+    expect(
+      find.text('Завершение смены сохранено на устройстве.'),
+      findsOneWidget,
+    );
+    notifier.syncContext(owner: '6:10:next-session', projectId: 30);
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Завершение смены сохранено на устройстве.'),
+      findsNothing,
+    );
     expect(tester.takeException(), isNull);
   });
 

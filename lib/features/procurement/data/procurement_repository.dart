@@ -1,6 +1,6 @@
-import 'package:dio/dio.dart';
 import 'dart:math';
 
+import 'package:dio/dio.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/network/api_exception.dart';
@@ -10,13 +10,16 @@ import '../../../core/sync/sync_queue_draft.dart';
 import '../../../core/sync/sync_queue_provider.dart';
 import '../../../core/sync/sync_queue_repository.dart';
 import '../../../core/sync/sync_queue_service.dart';
-import 'procurement_model.dart';
+import '../../auth/domain/auth_provider.dart';
 import '../../quality_control/data/incoming_control_upload.dart';
+import 'procurement_model.dart';
 
 final procurementRepositoryProvider = Provider<ProcurementRepository>((ref) {
   return ProcurementRepository(
     ref.read(dioProvider),
     syncQueueServiceFuture: ref.read(syncQueueServiceProvider.future),
+    currentAttachmentScope:
+        () => attachmentScopeForAuth(ref.read(authProvider)),
   );
 });
 
@@ -24,6 +27,7 @@ class ProcurementRepository extends SyncQueueAwareRepository {
   ProcurementRepository(
     this._dio, {
     Future<SyncQueueService>? syncQueueServiceFuture,
+    super.currentAttachmentScope,
   }) : super(syncQueueServiceFuture);
 
   final Dio _dio;
@@ -219,8 +223,11 @@ class ProcurementRepository extends SyncQueueAwareRepository {
 
     final trimmedNotes = notes?.trim();
     final endpoint = '/procurement/purchase-orders/$orderId/receive-materials';
-    final idempotencyKey = operationKey ?? _newIdempotencyKey();
-    final scope = (await syncQueueServiceFuture)?.currentScope;
+    final scope = captureAttachmentScope();
+    final idempotencyKey =
+        (operationKey ?? '').trim().isEmpty
+            ? newProcurementReceiptIdempotencyKey()
+            : operationKey!;
     final payload = <String, dynamic>{
       'warehouse_id': warehouseId,
       if (projectId != null) 'project_id': projectId,
@@ -242,30 +249,29 @@ class ProcurementRepository extends SyncQueueAwareRepository {
         attachments.add(files[fileIndex].attachment(prefix));
       }
     }
-    return executeOrQueue(
-      request: () async {
-        final response = await _dio.post(
-          endpoint,
-          data:
-              attachments.isEmpty
-                  ? wirePayload
-                  : await incomingControlMultipart(wirePayload, attachments),
-          options: Options(headers: {'Idempotency-Key': idempotencyKey}),
-        );
-
-        return ProcurementPurchaseOrderModel.fromJson(
-          MobileApiResponse.dataMap(response.data),
-        );
-      },
+    final response = await executeDurableCommand(
+      request:
+          () async => _dio.post(
+            endpoint,
+            data:
+                attachments.isEmpty
+                    ? wirePayload
+                    : await incomingControlMultipart(wirePayload, attachments),
+            options: Options(headers: {'Idempotency-Key': idempotencyKey}),
+          ),
       draft: SyncQueueDraft(
         moduleSlug: 'procurement',
         operationType: 'receive_materials',
         method: 'POST',
         endpoint: endpoint,
-        payload: {...wirePayload, if (scope != null) 'queue_scope': scope},
+        payload: wirePayload,
         attachments: attachments,
       ),
       businessMessage: 'Не удалось принять материалы.',
+      expectedScope: scope,
+    );
+    return ProcurementPurchaseOrderModel.fromJson(
+      MobileApiResponse.dataMap(response.data),
     );
   }
 
@@ -341,7 +347,7 @@ class ProcurementRepository extends SyncQueueAwareRepository {
 
 final Random _secureRandom = Random.secure();
 
-String _newIdempotencyKey() {
+String newProcurementReceiptIdempotencyKey() {
   final bytes = List<int>.generate(16, (_) => _secureRandom.nextInt(256));
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;

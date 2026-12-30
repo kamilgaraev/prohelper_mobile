@@ -1,17 +1,281 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:isar/isar.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
 import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_draft.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_provider.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_store.dart';
+import 'package:prohelpers_mobile/features/machinery_operations/data/machinery_operations_model.dart';
 import 'package:prohelpers_mobile/features/machinery_operations/data/machinery_operations_repository.dart';
 import 'package:prohelpers_mobile/features/machinery_operations/domain/machinery_action.dart';
+import 'package:prohelpers_mobile/features/machinery_operations/domain/machinery_operations_provider.dart';
+import 'package:prohelpers_mobile/features/machinery_operations/presentation/widgets/machinery_sync_status_panel.dart';
+import 'package:prohelpers_mobile/features/projects/data/project_model.dart';
+import 'package:prohelpers_mobile/features/projects/data/projects_repository.dart';
+import 'package:prohelpers_mobile/features/projects/domain/projects_provider.dart';
 
 void main() {
+  test(
+    'first machinery POST is durable and a late timeout stays with its owner',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final dio = Dio(BaseOptions(baseUrl: 'https://mobile-api.test'));
+      final started = Completer<RequestOptions>();
+      final releaseResponse = Completer<void>();
+      const formerOwner = '6:10:session-a';
+      const newOwner = '7:11:session-b';
+      const key = 'finish-durable-00045';
+      var owner = formerOwner;
+      dio.interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (options, handler) async {
+            started.complete(options);
+            await releaseResponse.future;
+            handler.reject(
+              DioException(
+                requestOptions: options,
+                type: DioExceptionType.receiveTimeout,
+              ),
+            );
+          },
+        ),
+      );
+      final queue = SyncQueueService(
+        store: store,
+        dio: dio,
+        currentScope: () => owner,
+      );
+      final repository = MachineryOperationsRepository(
+        dio,
+        syncQueueServiceFuture: Future.value(queue),
+        currentAttachmentScope: () => owner,
+      );
+      final creation = repository.executeAction(
+        FinishShiftAction(
+          10,
+          shiftId: 45,
+          projectId: 30,
+          actualHours: 8,
+          fuelConsumed: 0,
+          meterEnd: 200,
+          postShiftInspection: const {'result': 'serviceable'},
+          idempotencyKey: key,
+        ),
+      );
+      final outcome = creation.then<Object?>(
+        (_) => null,
+        onError: (Object error) => error,
+      );
+      final request = await started.future;
+      final savedBeforeResponse = await store.all();
+      owner = newOwner;
+      releaseResponse.complete();
+      final error = await outcome;
+
+      expect(savedBeforeResponse.single.payload['queue_scope'], formerOwner);
+      expect(savedBeforeResponse.single.payload['idempotency_key'], key);
+      expect(request.headers['Idempotency-Key'], key);
+      expect(await queue.forCurrentOwner(), isEmpty);
+      expect(
+        (await store.all()).map(
+          (operation) => operation.payload['queue_scope'],
+        ),
+        everyElement(formerOwner),
+      );
+      expect(error, isA<ApiException>());
+    },
+  );
+
+  testWidgets('queue panel follows owner, organization and project', (
+    tester,
+  ) async {
+    const activeOwner = '6:10:session-a';
+    const newOrganization = '6:11:session-b';
+    const newUser = '7:10:session-c';
+    var owner = activeOwner;
+    final adapter = _ContractAdapter(
+      (_) => _jsonResponse({
+        'errors': {
+          'actual_hours': ['Проверьте фактические часы.'],
+        },
+      }, 422),
+    );
+    final dio = _dio(adapter);
+    final store = _MemorySyncQueueStore();
+    final queue = SyncQueueService(
+      store: store,
+      dio: dio,
+      currentScope: () => owner,
+    );
+    final ownerProvider = StateProvider((_) => activeOwner);
+    final projects = ProjectsNotifier(ProjectsRepository(dio));
+    final container = ProviderContainer(
+      overrides: [
+        machineryOwnerScopeProvider.overrideWith(
+          (ref) => ref.watch(ownerProvider),
+        ),
+        machineryOperationsRepositoryProvider.overrideWithValue(
+          _EmptyMachineryRepository(),
+        ),
+        syncQueueServiceProvider.overrideWith((_) => queue),
+        projectsProvider.overrideWith((_) => projects),
+      ],
+    );
+    addTearDown(container.dispose);
+    Project project(int id) =>
+        Project()
+          ..serverId = id
+          ..name = 'Объект $id';
+    var shiftId = 40;
+    Future<QueuedSyncOperation> seed(String label, {int? projectId}) async {
+      final id = shiftId++;
+      final operation = await queue.enqueue(
+        SyncQueueDraft(
+          moduleSlug: 'machinery_operations',
+          operationType: 'finish_shift',
+          method: 'POST',
+          endpoint: '/machinery-operations/shift-reports/$id/finish',
+          payload: {
+            'idempotency_key': 'test-finish-shift-$id',
+            'queue_machinery_asset_id': id,
+            if (projectId != null) 'queue_project_id': projectId,
+          },
+        ),
+      );
+      operation.lastBusinessError = label;
+      await queue.update(operation);
+      return operation;
+    }
+
+    final active = await seed('Текущий объект', projectId: 30);
+    await seed('Другой объект', projectId: 31);
+    await seed('Объект не известен');
+    owner = newOrganization;
+    await seed('Другая организация', projectId: 30);
+    owner = newUser;
+    await seed('Другой пользователь', projectId: 30);
+    owner = activeOwner;
+    projects.selectProject(project(30));
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(
+          home: Scaffold(body: MachinerySyncStatusPanel()),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Текущий объект'), findsOneWidget);
+    expect(find.text('Другой объект'), findsNothing);
+    expect(find.text('Объект не известен'), findsNothing);
+    expect(find.text('Другая организация'), findsNothing);
+    expect(find.text('Другой пользователь'), findsNothing);
+
+    await tester.tap(find.text('Повторить безопасно'));
+    await tester.pumpAndSettle();
+    expect(adapter.requests.single.path, active.endpoint);
+    expect(find.text('Отклонено сервером'), findsOneWidget);
+    expect(find.text('Проверьте фактические часы.'), findsOneWidget);
+
+    projects.selectProject(project(31));
+    await tester.pumpAndSettle();
+    expect(find.text('Проверьте фактические часы.'), findsNothing);
+    expect(find.text('Другой объект'), findsOneWidget);
+
+    owner = newOrganization;
+    container.read(ownerProvider.notifier).state = owner;
+    projects.selectProject(project(30));
+    await tester.pumpAndSettle();
+    expect(find.text('Другой объект'), findsNothing);
+    expect(find.text('Другая организация'), findsOneWidget);
+
+    owner = newUser;
+    container.read(ownerProvider.notifier).state = owner;
+    await tester.pumpAndSettle();
+    expect(find.text('Другая организация'), findsNothing);
+    expect(find.text('Другой пользователь'), findsOneWidget);
+
+    projects.clearSelection();
+    await tester.pumpAndSettle();
+    expect(find.text('Синхронизация'), findsNothing);
+  });
+
+  test('a late machinery rejection never enters a new context', () async {
+    final response = Completer<Map<String, dynamic>?>();
+    final repository = _PendingMachineryRepository(response.future);
+    final notifier = MachineryOperationsNotifier(repository);
+    final container = ProviderContainer(
+      overrides: [machineryOperationsProvider.overrideWith((_) => notifier)],
+    );
+    addTearDown(container.dispose);
+    container.listen(machineryOperationsProvider, (_, _) {});
+    const owner = '6:10:session-a';
+    notifier.syncContext(owner: owner, projectId: 30);
+    final result = notifier.execute(
+      SubmitShiftAction(10, shiftId: 45, projectId: 30),
+      throwOnFailure: true,
+    );
+
+    notifier.syncContext(owner: '6:11:session-b', projectId: 30);
+    response.completeError(
+      const ApiException('Отказ в старой организации.', statusCode: 422),
+    );
+    expect(await result, MachineryActionResult.stale);
+    expect(container.read(machineryOperationsProvider).error, isNull);
+  });
+
+  test('an immediate validation error allows a corrected finish', () async {
+    var accepts = false;
+    final adapter = _ContractAdapter(
+      (_) =>
+          accepts
+              ? _jsonResponse({
+                'data': {'id': 45, 'status': 'completed'},
+              })
+              : _errorResponse(422, {}),
+    );
+    final dio = _dio(adapter);
+    final store = _MemorySyncQueueStore();
+    final repository = MachineryOperationsRepository(
+      dio,
+      syncQueueServiceFuture: Future.value(
+        SyncQueueService(store: store, dio: dio),
+      ),
+    );
+    FinishShiftAction finish(double hours) => FinishShiftAction(
+      10,
+      shiftId: 45,
+      projectId: 30,
+      actualHours: hours,
+      fuelConsumed: 0,
+      meterEnd: 200,
+      postShiftInspection: const {'result': 'serviceable'},
+    );
+
+    await expectLater(
+      repository.executeAction(finish(0)),
+      throwsA(
+        isA<ApiException>().having((error) => error.statusCode, 'status', 422),
+      ),
+    );
+    expect(await store.all(), isEmpty);
+
+    accepts = true;
+    expect(await repository.executeAction(finish(8)), containsPair('id', 45));
+    expect(adapter.requests, hasLength(2));
+    expect(adapter.requests.last.data, containsPair('actual_hours', 8));
+    expect(await store.all(), isEmpty);
+  });
+
   test(
     'operator start shift sends the inspected start action to mobile API',
     () async {
@@ -197,7 +461,7 @@ void main() {
       const key = 'operator-finish-shift-replay-00045';
       final queue = SyncQueueService(
         store: store,
-        dio: _successDio(<RequestOptions>[]),
+        dio: firstDio,
         now: () => DateTime(2026, 9, 28),
       );
       final repository = MachineryOperationsRepository(
@@ -227,7 +491,7 @@ void main() {
       final queued = (await store.all()).single;
       expect(queued.operationType, 'finish_shift');
       expect(queued.endpoint, '/machinery-operations/shift-reports/45/finish');
-      expect(queued.payload, {
+      final expectedWireData = <String, dynamic>{
         'actual_hours': 7.5,
         'fuel_consumed': 12.25,
         'meter_end': 142.75,
@@ -237,9 +501,13 @@ void main() {
           'defects': <Map<String, dynamic>>[],
         },
         'idempotency_key': key,
-        'queue_machinery_asset_id': 10,
-        'queue_project_id': 30,
-      });
+      };
+      expect(failed.single.data, expectedWireData);
+      expect(queued.payload['queue_machinery_asset_id'], 10);
+      expect(queued.payload['queue_project_id'], 30);
+      for (final entry in expectedWireData.entries) {
+        expect(queued.payload[entry.key], entry.value);
+      }
       expect(failed.single.headers['Idempotency-Key'], key);
     },
   );
@@ -255,7 +523,7 @@ void main() {
       const key = 'operator-shift-replay-key-00081';
       final queue = SyncQueueService(
         store: store,
-        dio: _successDio(<RequestOptions>[]),
+        dio: firstDio,
         now: () => DateTime(2026, 9, 28),
       );
       final repository = MachineryOperationsRepository(
@@ -326,14 +594,12 @@ void main() {
         final failed = <RequestOptions>[];
         final replayed = <RequestOptions>[];
         var now = DateTime.utc(2026, 9, 28);
-        final queue = SyncQueueService(
-          store: store,
-          dio: _successDio(replayed),
-          now: () => now,
-        );
+        final dio = Dio(
+          BaseOptions(baseUrl: 'https://mobile-api.test/api/v1/mobile'),
+        )..httpClientAdapter = _OfflineAdapter(failed);
+        final queue = SyncQueueService(store: store, dio: dio, now: () => now);
         final repository = MachineryOperationsRepository(
-          Dio(BaseOptions(baseUrl: 'https://mobile-api.test/api/v1/mobile'))
-            ..httpClientAdapter = _OfflineAdapter(failed),
+          dio,
           syncQueueServiceFuture: Future.value(queue),
         );
         Future<void> queueAction(MachineryAction action) => expectLater(
@@ -357,6 +623,7 @@ void main() {
         await queueAction(start(10));
         await queueAction(start(11));
 
+        dio.httpClientAdapter = _SuccessAdapter(replayed);
         now = now.add(const Duration(minutes: 5));
         expect((await queue.retryDueOperations()).successCount, 1);
         expect(replayed.single.headers['Idempotency-Key'], 'queued-start-11');
@@ -373,6 +640,33 @@ void main() {
       },
     );
   }
+}
+
+class _PendingMachineryRepository extends MachineryOperationsRepository {
+  _PendingMachineryRepository(this.response) : super(Dio());
+
+  final Future<Map<String, dynamic>?> response;
+
+  @override
+  Future<Map<String, dynamic>?> executeAction(MachineryAction action) =>
+      response;
+}
+
+class _EmptyMachineryRepository extends MachineryOperationsRepository {
+  _EmptyMachineryRepository() : super(Dio());
+
+  @override
+  Future<List<MachineryAssetModel>> fetchAssets({int? projectId}) async => [];
+
+  @override
+  Future<List<MachineryShiftReportModel>> fetchShiftReports({
+    int? projectId,
+  }) async => [];
+
+  @override
+  Future<List<MachineryMaintenanceOrderModel>> fetchMaintenanceOrders({
+    int? projectId,
+  }) async => [];
 }
 
 Dio _dio(_ContractAdapter adapter) =>

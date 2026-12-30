@@ -11,14 +11,22 @@ import '../../../core/sync/sync_queue_order.dart';
 import '../../../core/sync/sync_queue_provider.dart';
 import '../../../core/sync/sync_queue_repository.dart';
 import '../../../core/sync/sync_queue_service.dart';
+import '../../auth/domain/auth_provider.dart';
+import '../../auth/domain/auth_session_provider.dart';
 import '../domain/machinery_action.dart';
 import 'machinery_operations_model.dart';
+
+final machineryOwnerScopeProvider = Provider<String?>((ref) {
+  if (ref.watch(authOrganizationSwitchCountProvider) != 0) return null;
+  return ref.watch(authProvider.select(attachmentScopeForAuth));
+});
 
 final machineryOperationsRepositoryProvider =
     Provider<MachineryOperationsRepository>((ref) {
       return MachineryOperationsRepository(
         ref.read(dioProvider),
         syncQueueServiceFuture: ref.read(syncQueueServiceProvider.future),
+        currentAttachmentScope: () => ref.read(machineryOwnerScopeProvider),
       );
     });
 
@@ -29,7 +37,11 @@ class MachineryOperationsRepository extends SyncQueueAwareRepository {
   MachineryOperationsRepository(
     this._dio, {
     Future<SyncQueueService>? syncQueueServiceFuture,
-  }) : super(syncQueueServiceFuture);
+    String? Function()? currentAttachmentScope,
+  }) : super(
+         syncQueueServiceFuture,
+         currentAttachmentScope: currentAttachmentScope,
+       );
 
   final Dio _dio;
 
@@ -148,24 +160,24 @@ class MachineryOperationsRepository extends SyncQueueAwareRepository {
         if (projectId != null && projectId > 0) 'queue_project_id': projectId,
       },
     );
-    await queueIfWaitingForPredecessor(draft);
-
     try {
-      final response = await _dio.request<dynamic>(
-        draft.endpoint,
-        data: payload,
-        options: Options(
-          method: draft.method,
-          headers: {'Idempotency-Key': action.idempotencyKey},
-        ),
+      final response = await executeDurableCommand(
+        draft: draft,
+        businessMessage: 'Не удалось выполнить действие с техникой.',
+        request:
+            () => _dio.request<dynamic>(
+              draft.endpoint,
+              data: payload,
+              options: Options(
+                method: draft.method,
+                headers: {'Idempotency-Key': action.idempotencyKey},
+              ),
+            ),
       );
       final data = MobileApiResponse.dataMap(response.data);
       return data.isEmpty ? null : data;
-    } on DioException catch (error) {
-      if (SyncQueueService.shouldQueueDioException(error)) {
-        await queueAndThrow(draft, cause: error);
-      }
-      throw ApiException.fromDio(error);
+    } on ApiException {
+      rethrow;
     } catch (_) {
       throw const ApiException('Не удалось выполнить действие с техникой.');
     }
@@ -180,6 +192,7 @@ class MachineryOperationsRepository extends SyncQueueAwareRepository {
     required double fuelConsumed,
     String? workDescription,
   }) async {
+    final idempotencyKey = MachineryAction.newIdempotencyKey(assetId);
     final payload = <String, dynamic>{
       'asset_id': assetId,
       'project_id': projectId,
@@ -189,6 +202,7 @@ class MachineryOperationsRepository extends SyncQueueAwareRepository {
       'fuel_consumed': fuelConsumed,
       if (workDescription != null && workDescription.trim().isNotEmpty)
         'work_description': workDescription.trim(),
+      'idempotency_key': idempotencyKey,
     };
     final draft = SyncQueueDraft(
       moduleSlug: 'machinery_operations',
@@ -197,18 +211,20 @@ class MachineryOperationsRepository extends SyncQueueAwareRepository {
       endpoint: '/machinery-operations/shift-reports',
       payload: payload,
     );
-    await queueIfWaitingForPredecessor(draft);
-
     try {
-      final response = await _dio.post(draft.endpoint, data: payload);
-
+      final response = await executeDurableCommand(
+        draft: draft,
+        businessMessage: 'Не удалось создать сменный рапорт.',
+        request:
+            () => _dio.post(
+              draft.endpoint,
+              data: payload,
+              options: Options(headers: {'Idempotency-Key': idempotencyKey}),
+            ),
+      );
       return MachineryShiftReportModel.fromJson(_object(response.data));
-    } on DioException catch (error) {
-      if (SyncQueueService.shouldQueueDioException(error)) {
-        await queueAndThrow(draft, cause: error);
-      }
-
-      throw ApiException.fromDio(error);
+    } on ApiException {
+      rethrow;
     } catch (_) {
       throw const ApiException('Не удалось создать сменный рапорт.');
     }

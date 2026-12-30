@@ -3,37 +3,17 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/providers/module_provider.dart';
 import '../../../core/widgets/app_permission_state.dart';
-import '../../projects/domain/projects_provider.dart';
 import '../domain/machinery_operations_provider.dart';
 import 'foreman/foreman_machinery_screen.dart';
 import 'mechanic/maintenance_queue_screen.dart';
 import 'operator/operator_shift_screen.dart';
 
-class MachineryOperationsScreen extends ConsumerStatefulWidget {
+class MachineryOperationsScreen extends ConsumerWidget {
   const MachineryOperationsScreen({super.key});
 
   @override
-  ConsumerState<MachineryOperationsScreen> createState() =>
-      _MachineryOperationsScreenState();
-}
-
-class _MachineryOperationsScreenState
-    extends ConsumerState<MachineryOperationsScreen> {
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
-  }
-
-  void _load() {
-    final projectId = ref.read(projectsProvider).selectedProject?.serverId;
-    final notifier = ref.read(machineryOperationsProvider.notifier);
-    notifier.syncProject(projectId);
-    notifier.load();
-  }
-
-  @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    ref.watch(machineryOperationsProvider.notifier);
     final modules =
         ref
             .watch(supportedMobileModulesProvider)
@@ -115,7 +95,8 @@ List<MachineryOperationsDestination> machineryOperationsDestinationsFor(
       MachineryOperationsDestination.shiftReview,
     if (hasFullAccess || grants.contains('machinery-operations.shifts.create'))
       MachineryOperationsDestination.shift,
-    if (hasFullAccess || grants.contains('machinery-operations.downtime.manage'))
+    if (hasFullAccess ||
+        grants.contains('machinery-operations.downtime.manage'))
       MachineryOperationsDestination.maintenance,
   ];
 }

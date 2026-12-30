@@ -92,6 +92,24 @@ abstract class SyncQueueAwareRepository {
     }
   }
 
+  Future<Response<dynamic>> executeDurableCommand({
+    required Future<Response<dynamic>> Function() request,
+    required SyncQueueDraft draft,
+    required String businessMessage,
+    String? expectedScope,
+  }) async {
+    final queue = syncQueueServiceFuture;
+    final scope = expectedScope ?? captureAttachmentScope();
+    try {
+      if (queue == null) return await request();
+      return await (await queue).sendCommandDraft(draft, expectedScope: scope);
+    } on DioException catch (error) {
+      throw ApiException.fromDio(error, fallbackMessage: businessMessage);
+    } on FileSystemException {
+      throw const ApiException(SyncQueueMessages.attachmentUnavailable);
+    }
+  }
+
   Future<Never> queueAndThrow(
     SyncQueueDraft draft, {
     DioException? cause,

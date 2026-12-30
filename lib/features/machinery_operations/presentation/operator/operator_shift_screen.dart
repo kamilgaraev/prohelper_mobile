@@ -34,38 +34,43 @@ class OperatorShiftScreen extends ConsumerWidget {
                 )
                 .firstOrNull;
 
-    return _RoleScaffold(
-      title: 'Смена оператора',
-      onRefresh: () => ref.read(machineryOperationsProvider.notifier).load(),
-      children: [
-        const MachinerySyncStatusPanel(),
-        if (state.error != null)
-          _MessageCard(icon: Icons.error_outline, text: state.error!),
-        if (state.isLoading && asset == null)
-          const Center(child: CircularProgressIndicator())
-        else if (asset == null)
-          const _MessageCard(
-            icon: Icons.precision_manufacturing_outlined,
-            text:
-                'Нет назначенной техники. Обратитесь к ответственному за технику.',
-          )
-        else ...[
-          _AssetHeader(asset: asset),
-          const SizedBox(height: 12),
-          if (blockedShift != null)
+    return ScaffoldMessenger(
+      key: ValueKey(
+        ref.read(machineryOperationsProvider.notifier).contextRevision,
+      ),
+      child: _RoleScaffold(
+        title: 'Смена оператора',
+        onRefresh: () => ref.read(machineryOperationsProvider.notifier).load(),
+        children: [
+          const MachinerySyncStatusPanel(),
+          if (state.error != null)
+            _MessageCard(icon: Icons.error_outline, text: state.error!),
+          if (state.isLoading && asset == null)
+            const Center(child: CircularProgressIndicator())
+          else if (asset == null)
             const _MessageCard(
-              icon: Icons.block_rounded,
+              icon: Icons.precision_manufacturing_outlined,
               text:
-                  'Предсменный осмотр запретил эксплуатацию. Передайте технику механику или диспетчеру.',
+                  'Нет назначенной техники. Обратитесь к ответственному за технику.',
             )
-          else if (shift == null)
-            _StartShiftCard(asset: asset)
-          else if (shift.meterEnd == null)
-            _ActiveShiftCard(asset: asset, shift: shift)
-          else
-            _SubmitShiftCard(asset: asset, shift: shift),
+          else ...[
+            _AssetHeader(asset: asset),
+            const SizedBox(height: 12),
+            if (blockedShift != null)
+              const _MessageCard(
+                icon: Icons.block_rounded,
+                text:
+                    'Предсменный осмотр запретил эксплуатацию. Передайте технику механику или диспетчеру.',
+              )
+            else if (shift == null)
+              _StartShiftCard(asset: asset)
+            else if (shift.meterEnd == null)
+              _ActiveShiftCard(asset: asset, shift: shift)
+            else
+              _SubmitShiftCard(asset: asset, shift: shift),
+          ],
         ],
-      ],
+      ),
     );
   }
 }
@@ -201,6 +206,8 @@ class _ActiveShiftCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final notifier = ref.read(machineryOperationsProvider.notifier);
+    final revision = notifier.contextRevision;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -219,7 +226,7 @@ class _ActiveShiftCard extends ConsumerWidget {
               width: double.infinity,
               child: FilledButton(
                 key: const Key('finish-shift-button'),
-                onPressed: () => _showFinishDialog(context, ref),
+                onPressed: () => _showFinishDialog(context, notifier, revision),
                 child: const Text('Завершить смену'),
               ),
             ),
@@ -236,7 +243,7 @@ class _ActiveShiftCard extends ConsumerWidget {
     );
   }
 
-  Future<void> _recordDowntime(WidgetRef ref) {
+  Future<MachineryActionResult> _recordDowntime(WidgetRef ref) {
     return ref
         .read(machineryOperationsProvider.notifier)
         .execute(
@@ -252,25 +259,37 @@ class _ActiveShiftCard extends ConsumerWidget {
         );
   }
 
-  Future<void> _showFinishDialog(BuildContext context, WidgetRef ref) async {
-    final accepted = await showDialog<bool>(
+  Future<void> _showFinishDialog(
+    BuildContext context,
+    MachineryOperationsNotifier notifier,
+    int revision,
+  ) async {
+    if (!notifier.isCurrentContext(revision)) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final result = await showDialog<MachineryActionResult>(
       context: context,
       builder:
           (_) => _FinishShiftDialog(
             assetId: asset.id,
             shiftId: shift.id,
             projectId: shift.projectId,
-            onSubmit:
-                (action) => ref
-                    .read(machineryOperationsProvider.notifier)
-                    .execute(action),
+            onSubmit: (action) async {
+              if (!notifier.isCurrentContext(revision)) {
+                return MachineryActionResult.stale;
+              }
+              return notifier.execute(action, throwOnFailure: true);
+            },
           ),
     );
-    if (accepted == true && context.mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Смена завершена')));
-    }
+    if (!messenger.mounted || !notifier.isCurrentContext(revision)) return;
+    final message = switch (result) {
+      MachineryActionResult.confirmed => 'Смена завершена',
+      MachineryActionResult.queued =>
+        'Завершение смены сохранено на устройстве.',
+      _ => null,
+    };
+    if (message == null) return;
+    messenger.showSnackBar(SnackBar(content: Text(message)));
   }
 }
 
@@ -285,7 +304,8 @@ class _FinishShiftDialog extends StatefulWidget {
   final int assetId;
   final int shiftId;
   final int projectId;
-  final Future<void> Function(FinishShiftAction action) onSubmit;
+  final Future<MachineryActionResult> Function(FinishShiftAction action)
+  onSubmit;
 
   @override
   State<_FinishShiftDialog> createState() => _FinishShiftDialogState();
@@ -317,7 +337,7 @@ class _FinishShiftDialogState extends State<_FinishShiftDialog> {
     });
 
     try {
-      await widget.onSubmit(
+      final result = await widget.onSubmit(
         FinishShiftAction(
           widget.assetId,
           shiftId: widget.shiftId,
@@ -334,7 +354,7 @@ class _FinishShiftDialogState extends State<_FinishShiftDialog> {
         ),
       );
       if (!mounted) return;
-      Navigator.of(context).pop(true);
+      Navigator.of(context).pop(result);
     } catch (error) {
       if (!mounted) return;
       setState(() {

@@ -1,14 +1,20 @@
+import 'dart:async';
+
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/error/user_message.dart';
 import '../../../core/sync/queued_sync_operation.dart';
+import '../../../core/sync/sync_queue_order.dart';
 import '../../../core/sync/sync_queue_provider.dart';
 import '../../../core/sync/sync_queue_service.dart';
+import '../../projects/domain/projects_provider.dart';
 import '../data/machinery_operations_model.dart';
 import '../data/machinery_operations_repository.dart';
 import 'machinery_action.dart';
 
 const _errorSentinel = Object();
+
+enum MachineryActionResult { confirmed, queued, failed, stale }
 
 class MachineryOperationsState {
   const MachineryOperationsState({
@@ -31,7 +37,6 @@ class MachineryOperationsState {
 
   MachineryOperationsState copyWith({
     bool? isLoading,
-    int? projectFilter,
     List<MachineryAssetModel>? assets,
     List<MachineryShiftReportModel>? shiftReports,
     List<MachineryMaintenanceOrderModel>? maintenanceOrders,
@@ -40,7 +45,7 @@ class MachineryOperationsState {
   }) {
     return MachineryOperationsState(
       isLoading: isLoading ?? this.isLoading,
-      projectFilter: projectFilter ?? this.projectFilter,
+      projectFilter: projectFilter,
       assets: assets ?? this.assets,
       shiftReports: shiftReports ?? this.shiftReports,
       maintenanceOrders: maintenanceOrders ?? this.maintenanceOrders,
@@ -57,87 +62,189 @@ class MachineryOperationsNotifier
 
   final MachineryOperationsRepository _repository;
   final Future<SyncQueueService>? _syncQueueFuture;
+  ({String? owner, int? projectId})? _context;
+  StreamSubscription<int>? _queueChanges;
+  int _contextRevision = 0;
+  int _loadRevision = 0;
+  int _queueRevision = 0;
 
-  void syncProject(int? projectId) {
-    if (state.projectFilter == projectId) {
-      return;
-    }
+  int get contextRevision => _contextRevision;
 
-    state = state.copyWith(projectFilter: projectId);
+  bool isCurrentContext(int revision) =>
+      mounted && _contextRevision == revision;
+
+  bool get _hasActiveOwner => _context == null || _context!.owner != null;
+
+  void syncContext({required String? owner, required int? projectId}) {
+    final next = (owner: owner, projectId: projectId);
+    if (_context == next) return;
+    _context = next;
+    _contextRevision++;
+    state = MachineryOperationsState(projectFilter: projectId);
+    unawaited(_refreshSyncOperations());
   }
 
   Future<void> load() async {
+    if (!_hasActiveOwner) return;
+    final context = contextRevision;
+    final revision = ++_loadRevision;
+    final projectId = state.projectFilter;
+    bool isCurrent() => isCurrentContext(context) && _loadRevision == revision;
     state = state.copyWith(isLoading: true, error: null);
 
     try {
-      final assets = await _repository.fetchAssets(
-        projectId: state.projectFilter,
-      );
-      final results = await Future.wait<dynamic>([
-        _repository.fetchShiftReports(projectId: state.projectFilter),
-        _repository.fetchMaintenanceOrders(projectId: state.projectFilter),
-        _loadSyncOperations(),
+      final assets = await _repository.fetchAssets(projectId: projectId);
+      if (!isCurrent()) return;
+      final results = await Future.wait<Object>([
+        _repository.fetchShiftReports(projectId: projectId),
+        _repository.fetchMaintenanceOrders(projectId: projectId),
       ]);
+      if (!isCurrent()) return;
       state = state.copyWith(
         isLoading: false,
         assets: assets,
         shiftReports: results[0] as List<MachineryShiftReportModel>,
         maintenanceOrders: results[1] as List<MachineryMaintenanceOrderModel>,
-        syncOperations: results[2] as List<QueuedSyncOperation>,
       );
     } catch (error) {
+      if (!isCurrent()) return;
       state = state.copyWith(
         isLoading: false,
-        error: UserMessage.fromError(error),
-        syncOperations: await _loadSyncOperations(),
+        error: state.error ?? UserMessage.fromError(error),
       );
     }
   }
 
-  Future<void> execute(MachineryAction action) async {
+  Future<MachineryActionResult> execute(
+    MachineryAction action, {
+    bool throwOnFailure = false,
+  }) async {
+    final context = contextRevision;
+    final projectId = state.projectFilter;
+    if (!_hasActiveOwner ||
+        (projectId != null &&
+            action.projectId != null &&
+            projectId != action.projectId)) {
+      return MachineryActionResult.stale;
+    }
+    if (state.error != null) state = state.copyWith(error: null);
+
     try {
       await _repository.executeAction(action);
     } on SyncQueuedException {
-      await load();
-      return;
+      if (!isCurrentContext(context)) return MachineryActionResult.stale;
+      await _refreshSyncOperations();
+      return isCurrentContext(context)
+          ? MachineryActionResult.queued
+          : MachineryActionResult.stale;
     } catch (error) {
+      if (!isCurrentContext(context)) return MachineryActionResult.stale;
       state = state.copyWith(error: UserMessage.fromError(error));
-      rethrow;
+      if (throwOnFailure) rethrow;
+      return MachineryActionResult.failed;
     }
+    if (!isCurrentContext(context)) return MachineryActionResult.stale;
     await load();
+    return isCurrentContext(context)
+        ? MachineryActionResult.confirmed
+        : MachineryActionResult.stale;
   }
 
   Future<void> approveShiftReport(int shiftReportId) async {
+    final context = contextRevision;
     await _repository.approveShiftReport(shiftReportId);
-    await load();
+    if (isCurrentContext(context)) await load();
   }
 
   Future<void> rejectShiftReport(int shiftReportId, String reason) async {
+    final context = contextRevision;
     await _repository.rejectShiftReport(shiftReportId, reason);
-    await load();
+    if (isCurrentContext(context)) await load();
   }
 
   Future<void> retryQueuedOperations() async {
     final future = _syncQueueFuture;
-    if (future == null) {
-      return;
+    final owner = _context?.owner;
+    if (future == null || owner == null) return;
+    final context = contextRevision;
+    final pending = state.syncOperations.reversed.where(
+      canRetryMachineryOperation,
+    );
+    try {
+      final queue = await future;
+      bool isCurrent() =>
+          isCurrentContext(context) && queue.currentScope == owner;
+      var hasAccepted = false;
+      for (final operation in pending) {
+        if (!isCurrent()) return;
+        final result = await queue.retrySelectedQueuedOperation(
+          operation.id,
+          canRetry: isCurrent,
+        );
+        hasAccepted = hasAccepted || result.successCount > 0;
+      }
+      if (isCurrent()) {
+        await _refreshSyncOperations();
+        if (hasAccepted && isCurrent()) await load();
+      }
+    } catch (error) {
+      if (isCurrentContext(context)) {
+        state = state.copyWith(error: UserMessage.fromError(error));
+      }
     }
-    final queue = await future;
-    await queue.retryDueOperations();
-    state = state.copyWith(syncOperations: await _loadSyncOperations());
   }
 
-  Future<List<QueuedSyncOperation>> _loadSyncOperations() async {
+  Future<void> _refreshSyncOperations() async {
     final future = _syncQueueFuture;
-    if (future == null) {
-      return const [];
+    final owner = _context?.owner;
+    final projectId = _context?.projectId;
+    if (future == null ||
+        owner == null ||
+        projectId == null ||
+        projectId <= 0) {
+      return;
     }
-    final queue = await future;
-    final operations = await queue.all();
-    return operations
-        .where((item) => item.moduleSlug == 'machinery_operations')
-        .toList()
-      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    final context = contextRevision;
+    final revision = ++_queueRevision;
+    bool isCurrent() => isCurrentContext(context) && _queueRevision == revision;
+    try {
+      final queue = await future;
+      if (!isCurrent() || queue.currentScope != owner) return;
+      _queueChanges ??= queue.changes.listen(
+        (_) => unawaited(_refreshSyncOperations()),
+      );
+      final operations = await queue.forCurrentOwner();
+      if (!isCurrent() || queue.currentScope != owner) return;
+      state = state.copyWith(
+        syncOperations:
+            operations
+                .where((operation) => _matchesProject(operation, projectId))
+                .toList()
+              ..sort((a, b) => b.createdAt.compareTo(a.createdAt)),
+      );
+    } catch (error) {
+      if (isCurrent()) {
+        state = state.copyWith(
+          error: state.error ?? UserMessage.fromError(error),
+        );
+      }
+    }
+  }
+
+  static bool _matchesProject(QueuedSyncOperation operation, int projectId) {
+    if (operation.moduleSlug != 'machinery_operations') return false;
+    final payload = operation.payload;
+    final wireProject = payload['project_id'];
+    final queueProject = payload['queue_project_id'];
+    return (wireProject != null || queueProject != null) &&
+        (wireProject == null || int.tryParse('$wireProject') == projectId) &&
+        (queueProject == null || int.tryParse('$queueProject') == projectId);
+  }
+
+  @override
+  void dispose() {
+    unawaited(_queueChanges?.cancel());
+    super.dispose();
   }
 
   Future<void> createShiftReport(
@@ -247,12 +354,33 @@ class MachineryOperationsNotifier
   }
 }
 
-final machineryOperationsProvider = StateNotifierProvider<
+bool canRetryMachineryOperation(QueuedSyncOperation operation) =>
+    operation.status == SyncOperationStatuses.queued &&
+    hasConfirmedSyncIdempotencyContract(operation);
+
+final _machineryContextProvider = Provider((ref) {
+  return (
+    owner: ref.watch(machineryOwnerScopeProvider),
+    projectId: ref.watch(
+      projectsProvider.select((state) => state.selectedProject?.serverId),
+    ),
+  );
+});
+
+final machineryOperationsProvider = StateNotifierProvider.autoDispose<
   MachineryOperationsNotifier,
   MachineryOperationsState
 >((ref) {
-  return MachineryOperationsNotifier(
+  final notifier = MachineryOperationsNotifier(
     ref.read(machineryOperationsRepositoryProvider),
     ref.read(syncQueueServiceProvider.future),
   );
+  void loadContext(({String? owner, int? projectId}) context) {
+    notifier.syncContext(owner: context.owner, projectId: context.projectId);
+    unawaited(notifier.load());
+  }
+
+  loadContext(ref.read(_machineryContextProvider));
+  ref.listen(_machineryContextProvider, (_, next) => loadContext(next));
+  return notifier;
 });

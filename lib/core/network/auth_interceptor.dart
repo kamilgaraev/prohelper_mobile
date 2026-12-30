@@ -3,6 +3,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../storage/secure_storage_service.dart';
 import '../sync/field_attachment_contract.dart';
 import '../sync/site_request_creation.dart';
+import '../sync/sync_queue_draft.dart';
 import '../../features/auth/domain/auth_provider.dart';
 import '../../features/auth/domain/auth_session_provider.dart';
 
@@ -61,7 +62,8 @@ class AuthInterceptor extends Interceptor {
 
   Object? _expectedScope(RequestOptions options) =>
       options.extra[attachmentScopeExtra] ??
-      options.extra[siteRequestCreationScopeExtra];
+      options.extra[siteRequestCreationScopeExtra] ??
+      options.extra[durableCommandScopeExtra];
 
   bool _requestContextCurrent(RequestOptions options) {
     final expected = _expectedScope(options);
@@ -88,7 +90,8 @@ class AuthInterceptor extends Interceptor {
     ResponseInterceptorHandler handler,
   ) {
     final options = response.requestOptions;
-    if (options.extra.containsKey(siteRequestCreationScopeExtra) &&
+    if ((options.extra.containsKey(siteRequestCreationScopeExtra) ||
+            options.extra.containsKey(durableCommandScopeExtra)) &&
         !_requestContextCurrent(options)) {
       handler.reject(_contextChanged(options));
       return;
@@ -136,6 +139,15 @@ class AuthInterceptor extends Interceptor {
                     .trim()
                     .isNotEmpty !=
                 true)) {
+      handler.next(err);
+      return;
+    }
+    if (requestOptions.extra.containsKey(durableCommandScopeExtra) &&
+        requestOptions.headers['Idempotency-Key']
+                ?.toString()
+                .trim()
+                .isNotEmpty !=
+            true) {
       handler.next(err);
       return;
     }
@@ -198,6 +210,10 @@ class AuthInterceptor extends Interceptor {
       if (!_requestContextCurrent(requestOptions)) {
         handler.next(_contextChanged(requestOptions));
         return;
+      }
+      if (requestOptions.data case final FormData form
+          when requestOptions.extra.containsKey(durableCommandScopeExtra)) {
+        requestOptions.data = form.clone();
       }
       final response = await retryClient.fetch<dynamic>(requestOptions);
       if (!_requestContextCurrent(requestOptions)) {

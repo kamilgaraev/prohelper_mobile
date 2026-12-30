@@ -1,15 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:isar/isar.dart';
+import 'package:prohelpers_mobile/core/network/api_exception.dart';
 import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_store.dart';
 import 'package:prohelpers_mobile/features/procurement/data/procurement_model.dart';
 import 'package:prohelpers_mobile/features/procurement/data/procurement_repository.dart';
+
+import 'package:prohelpers_mobile/features/quality_control/data/incoming_control_upload.dart';
 
 import '../procurement_test_data.dart';
 
@@ -245,27 +249,125 @@ void main() {
   });
 
   test(
-    'queues receipt with the same idempotency key after network error',
+    'rejects a purchase receipt when scope changes while opening the queue',
     () async {
+      final dio = Dio(BaseOptions(baseUrl: 'https://api.example.test'))
+        ..httpClientAdapter = _JsonAdapter((_) => fail('Unexpected POST'));
       final store = _MemorySyncQueueStore();
-      final dio = Dio(BaseOptions(baseUrl: 'https://api.example.test'));
-      dio.httpClientAdapter = _NetworkErrorAdapter();
-      final service = SyncQueueService(store: store, dio: dio);
+      var scope = '1:2:session';
+      final pendingQueue = Completer<SyncQueueService>();
       final repository = ProcurementRepository(
         dio,
-        syncQueueServiceFuture: Future.value(service),
+        syncQueueServiceFuture: pendingQueue.future,
+        currentAttachmentScope: () => scope,
+      );
+
+      final receipt = repository.receiveMaterials(
+        orderId: 61,
+        warehouseId: 44,
+        receiptDate: '2026-05-22',
+        items: const [
+          ProcurementReceiveItemPayload(
+            itemId: 701,
+            quantityReceived: 3,
+            price: 80000,
+          ),
+        ],
+      );
+      scope = '1:3:other-session';
+      pendingQueue.complete(
+        SyncQueueService(store: store, dio: dio, currentScope: () => scope),
+      );
+
+      await expectLater(receipt, throwsA(isA<ApiException>()));
+      expect(await store.all(), isEmpty);
+    },
+  );
+
+  test(
+    'persists a purchase receipt with its original passport before the first POST',
+    () async {
+      const receiptKey = '501d272010c7415da81c2445109309cf';
+      final directory = await Directory.systemTemp.createTemp(
+        'purchase-receipt-',
+      );
+      addTearDown(() async {
+        await for (final file in directory.list()) {
+          await file.delete();
+        }
+        await directory.delete();
+      });
+      final passport = await File(
+        '${directory.path}/picked.pdf',
+      ).writeAsString('purchase-passport');
+      final store = _MemorySyncQueueStore();
+      String? firstSavedStatus;
+      final sent = <({String path, String? key, String body})>[];
+      final dio = Dio(BaseOptions(baseUrl: 'https://api.example.test'));
+      dio.httpClientAdapter = _ReceiptAdapter((options, stream) async {
+        final form = options.data as FormData;
+        final body = utf8.decode(
+          await stream.expand((chunk) => chunk).toList(),
+        );
+        sent.add((
+          path: options.path,
+          key: options.headers['Idempotency-Key'] as String?,
+          body: body.replaceAll(form.boundary, '{boundary}'),
+        ));
+        if (sent.length == 1) {
+          firstSavedStatus = (await store.all()).singleOrNull?.status;
+          throw DioException(
+            requestOptions: options,
+            type: DioExceptionType.receiveTimeout,
+          );
+        }
+        return _responseData(
+          procurementPurchaseOrderJson(
+            status: 'partially_delivered',
+            receivedQuantity: 3,
+            remainingQuantity: 2,
+          ),
+        );
+      });
+      SyncQueueService newQueue() => SyncQueueService(
+        store: store,
+        dio: dio,
+        currentScope: () => '1:2:session',
+        stageQueuedAttachment:
+            (attachment, _, _) async =>
+                (await File(
+                  attachment.path,
+                ).copy('${directory.path}/staged')).path,
+        materializeAttachment: (attachment, _) async => attachment.path,
+        deleteQueuedAttachment:
+            (attachment) async => File(attachment.path).delete(),
+      );
+      final repository = ProcurementRepository(
+        dio,
+        syncQueueServiceFuture: Future.value(newQueue()),
       );
 
       await expectLater(
         repository.receiveMaterials(
           orderId: 61,
           warehouseId: 44,
+          projectId: 19,
           receiptDate: '2026-05-22',
-          items: const [
+          operationKey: receiptKey,
+          items: [
             ProcurementReceiveItemPayload(
               itemId: 701,
               quantityReceived: 3,
               price: 80000,
+              incomingControl: const {'complete': true},
+              incomingControlFiles: [
+                IncomingControlUpload(
+                  path: passport.path,
+                  kind: 'quality_document',
+                  originalFilename: 'original-passport.pdf',
+                  metadata: const {'document_number': 'P-61'},
+                ),
+              ],
             ),
           ],
         ),
@@ -273,13 +375,36 @@ void main() {
       );
 
       final queued = (await store.all()).single;
-      expect(queued.moduleSlug, 'procurement');
-      expect(queued.operationType, 'receive_materials');
+      final attachment = queued.attachments.single;
+      expect(firstSavedStatus, SyncOperationStatuses.sending);
+      expect(queued.payload['idempotency_key'], receiptKey);
+      expect(attachment.encrypted, true);
+      expect(attachment.path, isNot(passport.path));
+      await passport.delete();
+      expect((await newQueue().retryQueuedOperations()).successCount, 1);
+      expect(await store.all(), isEmpty);
+      expect(await File(attachment.path).exists(), false);
+
+      final [first, retry] = sent;
+      expect(first.path, '/procurement/purchase-orders/61/receive-materials');
+      expect(first.key, receiptKey);
       expect(
-        queued.endpoint,
-        '/procurement/purchase-orders/61/receive-materials',
+        first.body,
+        contains('name="items[0][incoming_control][complete]"'),
       );
-      expect(queued.payload['idempotency_key'], isNotEmpty);
+      expect(
+        first.body,
+        contains(
+          'name="items[0][incoming_control][files][0][document_number]"',
+        ),
+      );
+      expect(
+        first.body,
+        contains('name="items[0][incoming_control][files][0][file]"'),
+      );
+      expect(first.body, contains('filename="original-passport.pdf"'));
+      expect(first.body, contains('purchase-passport'));
+      expect(retry, first);
     },
   );
 }
@@ -308,7 +433,15 @@ class _JsonAdapter implements HttpClientAdapter {
   }
 }
 
-class _NetworkErrorAdapter implements HttpClientAdapter {
+class _ReceiptAdapter implements HttpClientAdapter {
+  _ReceiptAdapter(this.handler);
+
+  final Future<Map<String, dynamic>> Function(
+    RequestOptions options,
+    Stream<Uint8List> stream,
+  )
+  handler;
+
   @override
   void close({bool force = false}) {}
 
@@ -317,12 +450,13 @@ class _NetworkErrorAdapter implements HttpClientAdapter {
     RequestOptions options,
     Stream<Uint8List>? requestStream,
     Future<void>? cancelFuture,
-  ) {
-    throw DioException(
-      requestOptions: options,
-      type: DioExceptionType.connectionError,
-    );
-  }
+  ) async => ResponseBody.fromString(
+    jsonEncode(await handler(options, requestStream!)),
+    200,
+    headers: {
+      Headers.contentTypeHeader: [Headers.jsonContentType],
+    },
+  );
 }
 
 class _MemorySyncQueueStore implements SyncQueueStore {

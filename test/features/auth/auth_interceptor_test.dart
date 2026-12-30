@@ -21,6 +21,90 @@ import 'package:prohelpers_mobile/features/auth/domain/auth_session_provider.dar
 import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repository.dart';
 
 void main() {
+  test('durable multipart is sent again with the same key after 401', () async {
+    final storage = _MemorySecureStorage()..token = 'expired-token';
+    final auth = _ScopedAuthNotifier(storage);
+    final adapter = _AuthHttpAdapter();
+    final forms = <FormData>[];
+    adapter.respond = (options) async {
+      if (options.path == '/auth/refresh') {
+        return const _AdapterResponse(
+          statusCode: 200,
+          body: '{"data":{"token":"fresh-token"}}',
+        );
+      }
+      expect(options.headers['Idempotency-Key'], _siteRequestKey);
+      final form = options.data as FormData;
+      expect(Map.fromEntries(form.fields), {'name': 'receipt'});
+      expect(form.files.single.value.filename, 'photo.jpg');
+      forms.add(form);
+      return _AdapterResponse(
+        statusCode: forms.length == 1 ? 401 : 200,
+        body: '{}',
+      );
+    };
+    final container = _container(adapter, storage, auth: auth);
+    addTearDown(container.dispose);
+    final dio =
+        container.read(dioProvider)
+          ..options.baseUrl = 'https://mobile-api.test'
+          ..httpClientAdapter = adapter;
+    final result = await dio.post<dynamic>(
+      '/scoped-command',
+      data: FormData.fromMap({
+        'name': 'receipt',
+        'photos[]': MultipartFile.fromBytes([2, 5], filename: 'photo.jpg'),
+      }),
+      options: Options(
+        extra: {durableCommandScopeExtra: auth.scope},
+        headers: {'Idempotency-Key': _siteRequestKey},
+      ),
+    );
+    expect(result.statusCode, 200);
+    expect(forms, hasLength(2));
+    expect(identical(forms.first, forms.last), isFalse);
+    expect(storage.token, 'fresh-token');
+  });
+
+  test(
+    'durable command suppresses a late 200 after organization switch',
+    () async {
+      final storage = _MemorySecureStorage()..token = 'token';
+      final auth = _ScopedAuthNotifier(storage);
+      final adapter =
+          _AuthHttpAdapter()
+            ..respond = (_) async {
+              auth.useOrganization(44);
+              return const _AdapterResponse(statusCode: 200, body: '{}');
+            };
+      final container = _container(adapter, storage, auth: auth);
+      addTearDown(container.dispose);
+      final dio =
+          container.read(dioProvider)
+            ..options.baseUrl = 'https://mobile-api.test'
+            ..httpClientAdapter = adapter;
+      await expectLater(
+        dio.post<dynamic>(
+          '/scoped-command',
+          data: const {'asset_id': 3},
+          options: Options(
+            extra: {durableCommandScopeExtra: auth.scope},
+            headers: {'Idempotency-Key': _siteRequestKey},
+          ),
+        ),
+        throwsA(
+          isA<DioException>().having(
+            (error) => error.type,
+            'type',
+            DioExceptionType.cancel,
+          ),
+        ),
+      );
+      expect(adapter.requests, hasLength(1));
+      expect(storage.token, 'token');
+    },
+  );
+
   for (final queued in [false, true]) {
     test(
       'site request ${queued ? 'replay' : 'creation'} refreshes once with the same key',

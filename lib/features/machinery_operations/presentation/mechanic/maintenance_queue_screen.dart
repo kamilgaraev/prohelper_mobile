@@ -19,6 +19,13 @@ class MaintenanceQueueScreen extends ConsumerWidget {
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
           children: [
             const MachinerySyncStatusPanel(),
+            if (state.error case final error?)
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.error_outline_rounded),
+                  title: Text(error),
+                ),
+              ),
             if (state.maintenanceOrders.isEmpty && !state.isLoading)
               const Card(
                 child: ListTile(

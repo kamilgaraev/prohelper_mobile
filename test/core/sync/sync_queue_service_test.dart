@@ -25,6 +25,770 @@ import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repo
 import 'package:prohelpers_mobile/features/quality_control/data/quality_control_repository.dart';
 
 void main() {
+  test('изменение команды с тем же ключом сохраняет исходные данные', () async {
+    final service = SyncQueueService(
+      store: _MemorySyncQueueStore(),
+      dio: Dio(),
+      currentScope: () => '7:9:session-a',
+      onlineVerified: () => false,
+    );
+    Future<Response<dynamic>> issue(int materialId) => service.sendCommandDraft(
+      SyncQueueDraft(
+        moduleSlug: 'warehouse',
+        operationType: 'write_off',
+        method: 'POST',
+        endpoint: '/warehouse/operations/write-off',
+        payload: {'idempotency_key': 'request-1', 'material_id': materialId},
+      ),
+    );
+    await expectLater(issue(3), throwsA(isA<SyncQueuedException>()));
+    await expectLater(issue(3), throwsA(isA<SyncQueuedException>()));
+    await expectLater(
+      issue(4),
+      throwsA(
+        isA<ApiException>().having((error) => error.statusCode, 'код', 409),
+      ),
+    );
+    expect((await service.all()).single.payload['material_id'], 3);
+  });
+
+  test(
+    'недоступный безопасный маршрут остатка не вызывает legacy POST',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'most-balance-photo-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final photo = await File(
+        '${directory.path}/photo.jpg',
+      ).writeAsString('photo');
+      final store = _MemorySyncQueueStore();
+      final cache = EncryptedLocalFileCache(
+        keyStore: _MemoryFileKeyStore(),
+        directoryProvider: () async => directory,
+        temporaryDirectoryProvider: () async => directory,
+      );
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.add(
+              const _AdapterResponse(
+                statusCode: 200,
+                body: '{"success":true,"data":[]}',
+              ),
+            );
+      final service = SyncQueueService(
+        store: store,
+        dio: _dio(adapter),
+        currentScope: () => '7:9:session-a',
+        stageQueuedAttachment:
+            (file, owner, context) => cache.stageQueuedAttachment(
+              ownerIdentity: owner,
+              context: context,
+              sourcePath: file.path,
+            ),
+        materializeAttachment:
+            (file, owner) => cache.materialize(
+              ownerIdentity: owner,
+              encryptedPath: file.path,
+              context: file.context!,
+              fileName: file.filename,
+            ),
+        deleteMaterializedAttachment: cache.deleteStagedUpload,
+      );
+      await expectLater(
+        service.sendAttachmentDraft(
+          SyncQueueDraft(
+            moduleSlug: 'warehouse',
+            operationType: 'upload_photos',
+            method: 'POST',
+            endpoint: '/warehouse/balances/3/7/photos',
+            payload: const {
+              'idempotency_key': '16536ea1-b22c-4c00-9793-91e78ebd7863',
+            },
+            attachments: [
+              SyncAttachmentRef(field: 'photos[]', path: photo.path),
+            ],
+          ),
+        ),
+        throwsA(isA<SyncQueuedException>()),
+      );
+      expect(adapter.requests.single.method, 'GET');
+      final saved = (await service.all()).single;
+      expect(saved.status, SyncOperationStatuses.attachmentRouteUnavailable);
+      expect(saved.attemptCount, 0);
+      expect(saved.attachments.single.encrypted, isTrue);
+      expect(await File(saved.attachments.single.path).exists(), isTrue);
+    },
+  );
+
+  for (final (status, expected, isQueued) in [
+    (401, SyncOperationStatuses.queued, true),
+    (403, SyncOperationStatuses.permissionDenied, false),
+    (409, SyncOperationStatuses.conflict, false),
+    (422, null, false),
+  ]) {
+    test('первый http $status сохраняет семантику очереди', () async {
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.add(
+              _AdapterResponse(statusCode: status, body: '{"message":"Отказ"}'),
+            );
+      final service = SyncQueueService(
+        store: _MemorySyncQueueStore(),
+        dio: _dio(adapter),
+        currentScope: () => '7:9:session-a',
+      );
+      final repository = _QueueAwareHarness(Future.value(service));
+      await expectLater(
+        repository.executeDurableCommand(
+          draft: const SyncQueueDraft(
+            moduleSlug: 'warehouse',
+            operationType: 'write_off',
+            method: 'POST',
+            endpoint: '/warehouse/operations/write-off',
+            payload: {'idempotency_key': 'request-1', 'material_id': 3},
+          ),
+          request: () => throw StateError('Отправку выполняет очередь'),
+          businessMessage: 'Списание',
+        ),
+        throwsA(
+          isQueued
+              ? isA<SyncQueuedException>()
+              : isA<ApiException>().having(
+                (error) => error.statusCode,
+                'код',
+                status,
+              ),
+        ),
+      );
+      expect((await service.all()).singleOrNull?.status, expected);
+    });
+  }
+
+  test('пустой multipart прихода остаётся FormData', () async {
+    final adapter =
+        _QueueHttpAdapter()
+          ..responses.add(
+            const _AdapterResponse(
+              statusCode: 200,
+              body: '{"success":true,"data":{"movement_id":63}}',
+            ),
+          );
+    final service = SyncQueueService(
+      store: _MemorySyncQueueStore(),
+      dio: _dio(adapter),
+      currentScope: () => '7:9:session-a',
+    );
+    final response = await service.sendCommandDraft(
+      const SyncQueueDraft(
+        moduleSlug: 'warehouse',
+        operationType: 'create_receipt',
+        method: 'POST',
+        endpoint: '/warehouse/operations/receipt',
+        payload: {'idempotency_key': 'receipt-1', 'quantity': '2'},
+        multipart: true,
+      ),
+    );
+    expect(response.data['data']['movement_id'], 63);
+    expect(Map.fromEntries((adapter.requests.single.data as FormData).fields), {
+      'idempotency_key': 'receipt-1',
+      'quantity': '2',
+    });
+    expect(await service.all(), isEmpty);
+  });
+
+  test('ошибка маршрута прихода с фото сохраняет ту же копию и ключ', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'most-receipt-photo-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    const bytes = [18, 19, 20, 200];
+    final input = await File('${directory.path}/photo.jpg').writeAsBytes(bytes);
+    final store = _MemorySyncQueueStore();
+    final cache = EncryptedLocalFileCache(
+      keyStore: _MemoryFileKeyStore(),
+      directoryProvider: () async => directory,
+      temporaryDirectoryProvider: () async => directory,
+    );
+    final adapter =
+        _QueueHttpAdapter()
+          ..responses.add(const _AdapterResponse(statusCode: 404, body: '{}'));
+    final service = SyncQueueService(
+      store: store,
+      dio: _dio(adapter),
+      currentScope: () => '7:9:session-a',
+      stageQueuedAttachment:
+          (file, owner, context) => cache.stageQueuedAttachment(
+            ownerIdentity: owner,
+            context: context,
+            sourcePath: file.path,
+          ),
+      materializeAttachment:
+          (file, owner) => cache.materialize(
+            ownerIdentity: owner,
+            encryptedPath: file.path,
+            context: file.context!,
+            fileName: file.filename,
+          ),
+      deleteQueuedAttachment: (file) => cache.deleteStagedUpload(file.path),
+      deleteMaterializedAttachment: cache.deleteStagedUpload,
+    );
+    const key = '16536ea1-b22c-4c00-9793-91e78ebd7863';
+    await expectLater(
+      service.sendCommandDraft(
+        SyncQueueDraft(
+          moduleSlug: 'warehouse',
+          operationType: 'create_receipt',
+          method: 'POST',
+          endpoint: '/warehouse/operations/receipt',
+          payload: {'idempotency_key': key, 'quantity': '2'},
+          attachments: [SyncAttachmentRef(field: 'photos[]', path: input.path)],
+          multipart: true,
+        ),
+      ),
+      throwsA(isA<SyncQueuedException>()),
+    );
+    final saved = (await service.all()).single;
+    expect(saved.status, SyncOperationStatuses.attachmentRouteUnavailable);
+    final encrypted = File(saved.attachments.single.path);
+    expect(saved.attachments.single.encrypted, isTrue);
+    expect(await encrypted.readAsBytes(), isNot(bytes));
+    await input.delete();
+    expect(
+      adapter.requests.single.path,
+      '/warehouse/operations/receipt/idempotent',
+    );
+    final hash = sha256.convert(bytes).toString();
+    adapter.responses.add(
+      _AdapterResponse(
+        statusCode: 200,
+        body: jsonEncode({
+          'success': true,
+          'data': {
+            'movement_id': 63,
+            'photo_gallery': [
+              {'id': 42, 'movement_id': 63, 'url': 'photo', 'sha256': hash},
+            ],
+          },
+        }),
+      ),
+    );
+    expect(
+      (await service.retrySelectedQueuedOperation(saved.id)).successCount,
+      1,
+    );
+    expect(adapter.requests.last.headers['Idempotency-Key'], key);
+    expect(
+      adapter.requests.last.path,
+      '/warehouse/operations/receipt/idempotent',
+    );
+    expect(await encrypted.exists(), isFalse);
+    expect(await service.all(), isEmpty);
+  });
+
+  for (final (kind, scenario) in [
+    for (final kind in ['прихода', 'поставки', 'закупки'])
+      for (final scenario in [
+        'correction',
+        'lost_response',
+        'business_error',
+        'closed_form',
+        'restart',
+      ])
+        (kind, scenario),
+  ]) {
+    test('первый 422 $kind с файлами: $scenario', () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'most-receipt-correction-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final first = await File(
+        '${directory.path}/first.jpg',
+      ).writeAsString('first photo');
+      final second = await File(
+        '${directory.path}/second.jpg',
+      ).writeAsString('second photo');
+      final (
+        module,
+        action,
+        endpoint,
+        subject,
+        fileFields,
+        editField,
+        errorField,
+      ) = switch (kind) {
+        'поставки' => (
+          'warehouse',
+          'receive_project_delivery',
+          '/warehouse/project-material-deliveries/63/receive',
+          {'project_warehouse_id': '3', 'project_id': '6', 'quantity': '2'},
+          [
+            'incoming_control[files][0][file]',
+            'incoming_control[files][1][file]',
+          ],
+          'incoming_control[files][0][document_date]',
+          'incoming_control.files.0.document_date',
+        ),
+        'закупки' => (
+          'procurement',
+          'receive_materials',
+          '/procurement/purchase-orders/63/receive-materials',
+          {
+            'warehouse_id': '3',
+            'project_id': '6',
+            'receipt_date': '2026-12-29',
+            'items[0][item_id]': '11',
+            'items[0][quantity_received]': '2',
+            'items[0][price]': '10',
+            'items[1][item_id]': '12',
+            'items[1][quantity_received]': '3',
+            'items[1][price]': '5',
+          },
+          [
+            'items[0][incoming_control][files][0][file]',
+            'items[0][incoming_control][files][1][file]',
+          ],
+          'notes',
+          'notes',
+        ),
+        _ => (
+          'warehouse',
+          'create_receipt',
+          '/warehouse/operations/receipt',
+          {
+            'warehouse_id': '3',
+            'material_id': '5',
+            'project_id': '6',
+            'quantity': '2',
+          },
+          ['photos[]', 'photos[]'],
+          'reason',
+          'reason',
+        ),
+      };
+      final attachments = [
+        SyncAttachmentRef(field: fileFields[0], path: first.path),
+        SyncAttachmentRef(field: fileFields[1], path: second.path),
+      ];
+      final store = _MemorySyncQueueStore();
+      final cache = EncryptedLocalFileCache(
+        keyStore: _MemoryFileKeyStore(),
+        directoryProvider: () async => directory,
+        temporaryDirectoryProvider: () async => directory,
+      );
+      final adapter = _QueueHttpAdapter();
+      final validation = _AdapterResponse(
+        statusCode: 422,
+        body: jsonEncode({
+          'success': false,
+          'data': null,
+          'code': 'http_422',
+          'message': 'Проверьте поле',
+          'errors': {
+            errorField: ['Поле заполнено неверно'],
+          },
+        }),
+      );
+      if (scenario == 'lost_response') {
+        adapter.responses.add(
+          const _AdapterResponse(
+            statusCode: 0,
+            body: '',
+            errorType: DioExceptionType.receiveTimeout,
+          ),
+        );
+      }
+      adapter.responses.add(
+        scenario == 'business_error'
+            ? const _AdapterResponse(
+              statusCode: 422,
+              body:
+                  '{"success":false,"data":null,"code":"http_422","message":"Партия закрыта"}',
+            )
+            : validation,
+      );
+      const owner = '7:9:session-a';
+      var currentOwner = owner;
+      SyncQueueService worker() => SyncQueueService(
+        store: store,
+        dio: _dio(adapter),
+        currentScope: () => currentOwner,
+        stageQueuedAttachment:
+            (file, owner, context) => cache.stageQueuedAttachment(
+              ownerIdentity: owner,
+              context: context,
+              sourcePath: file.path,
+            ),
+        materializeAttachment:
+            (file, owner) => cache.materialize(
+              ownerIdentity: owner,
+              encryptedPath: file.path,
+              context: file.context!,
+              fileName: file.filename,
+            ),
+        deleteQueuedAttachment: (file) => cache.deleteStagedUpload(file.path),
+        deleteMaterializedAttachment: cache.deleteStagedUpload,
+      );
+      var service = worker();
+      var repository = _QueueAwareHarness(Future.value(service));
+      const key = '16536ea1-b22c-4c00-9793-91e78ebd7863';
+      final invalidValue = 'а' * 2001;
+      final revisedInvalidValue = 'б' * 2001;
+      final validValue = kind == 'поставки' ? '2026-12-29' : 'Исправлено';
+      Future<Response<dynamic>> issue(
+        String value, {
+        List<SyncAttachmentRef>? files,
+        Map<String, String?> resource = const {},
+        String? otherEndpoint,
+      }) => repository.executeDurableCommand(
+        request: () => throw StateError('Отправку выполняет очередь'),
+        draft: SyncQueueDraft(
+          moduleSlug: module,
+          operationType: action,
+          method: 'POST',
+          endpoint: otherEndpoint ?? endpoint,
+          payload: {
+            'idempotency_key': key,
+            ...subject,
+            editField: value,
+            ...resource,
+          },
+          attachments: files ?? attachments,
+          multipart: true,
+        ),
+        businessMessage: 'Приход',
+        expectedScope: owner,
+      );
+      Matcher apiStatus(int status) => isA<ApiException>().having(
+        (error) => error.statusCode,
+        'код ответа',
+        status,
+      );
+      await expectLater(
+        issue(invalidValue),
+        throwsA(
+          scenario == 'lost_response'
+              ? isA<SyncQueuedException>()
+              : apiStatus(422),
+        ),
+      );
+      if (scenario == 'lost_response') {
+        await expectLater(issue(validValue), throwsA(apiStatus(409)));
+        if (kind != 'прихода') {
+          await expectLater(
+            issue(
+              validValue,
+              otherEndpoint: endpoint.replaceFirst('/63/', '/64/'),
+            ),
+            throwsA(apiStatus(409)),
+          );
+        }
+        expect((await service.retryQueuedOperations()).blockedCount, 1);
+      }
+      final saved = (await service.all()).single;
+      final copies = saved.attachments.map((file) => File(file.path)).toList();
+      expect(saved.status, SyncOperationStatuses.needsEdit);
+      expect(saved.attachments.every((file) => file.encrypted), isTrue);
+      if (scenario == 'closed_form') {
+        await first.delete();
+        await second.delete();
+        await expectLater(
+          issue(validValue),
+          throwsA(
+            isA<ApiException>().having(
+              (error) => error.message,
+              'сообщение',
+              SyncQueueMessages.attachmentUnavailable,
+            ),
+          ),
+        );
+        expect((await service.retryQueuedOperations()).blockedCount, 1);
+        expect(adapter.requests, hasLength(1));
+      } else if (scenario != 'correction') {
+        if (scenario == 'restart') {
+          service = worker();
+          repository = _QueueAwareHarness(Future.value(service));
+        }
+        await expectLater(issue(validValue), throwsA(apiStatus(409)));
+        expect(
+          adapter.requests,
+          hasLength(scenario == 'lost_response' ? 2 : 1),
+        );
+      } else {
+        await expectLater(
+          issue(validValue, files: [attachments.first]),
+          throwsA(apiStatus(409)),
+        );
+        await expectLater(
+          issue(validValue, files: attachments.reversed.toList()),
+          throwsA(apiStatus(409)),
+        );
+        for (final field in subject.keys.where(
+          (field) => field.endsWith('_id') || field.endsWith('[item_id]'),
+        )) {
+          await expectLater(
+            issue(validValue, resource: {field: '44'}),
+            throwsA(apiStatus(409)),
+          );
+        }
+        if (kind == 'закупки') {
+          for (final items in <Map<String, String?>>[
+            {'items[1][item_id]': null},
+            {'items[2][item_id]': '13'},
+            {'items[0][item_id]': '12', 'items[1][item_id]': '11'},
+          ]) {
+            await expectLater(
+              issue(validValue, resource: items),
+              throwsA(apiStatus(409)),
+            );
+          }
+        }
+        currentOwner = '7:9:session-b';
+        await expectLater(
+          issue(validValue),
+          throwsA(
+            isA<ApiException>().having(
+              (error) => error.message,
+              'сообщение',
+              SyncQueueMessages.permissionDenied,
+            ),
+          ),
+        );
+        currentOwner = owner;
+        await second.writeAsString('different photo');
+        await expectLater(issue(validValue), throwsA(apiStatus(409)));
+        await second.writeAsString('second photo');
+        expect(adapter.requests, hasLength(1));
+        expect((await service.all()).single.payload[editField], invalidValue);
+
+        adapter.responses.add(validation);
+        await expectLater(issue(revisedInvalidValue), throwsA(apiStatus(422)));
+        final stillSaved = (await service.all()).single;
+        expect(stillSaved.id, saved.id);
+        expect(
+          stillSaved.localAttachments,
+          copies.map((file) => file.path).toList(),
+        );
+        expect(stillSaved.payload[editField], revisedInvalidValue);
+        if (kind != 'прихода') {
+          await expectLater(
+            issue(
+              validValue,
+              otherEndpoint: endpoint.replaceFirst('/63/', '/64/'),
+            ),
+            throwsA(apiStatus(409)),
+          );
+        }
+
+        adapter.responses.add(
+          _AdapterResponse(
+            statusCode: 200,
+            body: jsonEncode({
+              'success': true,
+              'data':
+                  kind != 'прихода'
+                      ? {'id': 63}
+                      : {
+                        'movement_id': 63,
+                        'photo_gallery': [
+                          {
+                            'id': 42,
+                            'movement_id': 63,
+                            'url': 'first',
+                            'sha256':
+                                sha256
+                                    .convert(utf8.encode('first photo'))
+                                    .toString(),
+                          },
+                          {
+                            'id': 43,
+                            'movement_id': 63,
+                            'url': 'second',
+                            'sha256':
+                                sha256
+                                    .convert(utf8.encode('second photo'))
+                                    .toString(),
+                          },
+                        ],
+                      },
+            }),
+          ),
+        );
+        final reply = await issue(validValue);
+        expect(
+          reply.data['data'][kind == 'прихода' ? 'movement_id' : 'id'],
+          63,
+        );
+        expect(
+          adapter.requests.map((request) => request.headers['Idempotency-Key']),
+          [key, key, key],
+        );
+        final fields = Map.fromEntries(
+          (adapter.requests.last.data as FormData).fields,
+        );
+        expect(fields[editField], validValue);
+        expect(await service.all(), isEmpty);
+      }
+      for (final copy in copies) {
+        expect(await copy.exists(), scenario != 'correction');
+      }
+    });
+  }
+
+  for (final (label, type, route, status, action) in [
+    ('создание', 'before', '/quality-control/defects', 201, 'create_defect'),
+    (
+      'закрытие',
+      'after',
+      '/quality-control/defects/7/resolve',
+      200,
+      'resolve_defect',
+    ),
+  ]) {
+    test('$label дефекта подтверждает SHA-256 и состав текущей партии', () {
+      final operation = QueuedSyncOperation.fromDraft(
+        SyncQueueDraft(
+          moduleSlug: 'quality_control',
+          operationType: action,
+          method: 'POST',
+          endpoint: route,
+          payload: {
+            'project_id': 7,
+            'queue_scope': '7:9:session-a',
+            'photos[0][type]': type,
+            'photos[1][type]': type,
+          },
+          attachments: const [
+            SyncAttachmentRef(field: 'photos[0][file]', path: 'first.jpg'),
+            SyncAttachmentRef(field: 'photos[1][file]', path: 'second.jpg'),
+          ],
+        ),
+        createdAt: DateTime.utc(2026, 12, 29),
+      );
+      final digest = sha256.convert([1, 2, 3]).toString();
+      final differentDigest = sha256.convert([4, 5, 6]).toString();
+      Map<String, Object?> photo(int id, {String? hash, int userId = 7}) => {
+        'id': id,
+        'type': type,
+        'url': 'proof',
+        'uploaded_by_id': userId,
+        'sha256': hash,
+      };
+      final historical = photo(8, hash: digest);
+      final first = photo(9, hash: digest);
+      final second = photo(10, hash: digest);
+      bool confirms(List<Map<String, Object?>> photos, [List<int>? ids]) =>
+          confirmsFieldAttachment(
+            operation,
+            status,
+            {
+              'success': true,
+              'data': {
+                'id': 7,
+                'project_id': 7,
+                'photos': photos,
+                if (ids != null) 'uploaded_photo_ids': ids,
+              },
+            },
+            sentAttachmentHashes: [digest, digest],
+          );
+
+      expect(confirms([historical, first, second]), isFalse);
+      expect(confirms([historical, first, second], [9]), isFalse);
+      expect(confirms([historical, first, second], [8, 9, 10]), isFalse);
+      expect(confirms([historical, first, second], [9, 9]), isFalse);
+      expect(confirms([historical, first, photo(10)], [9, 10]), isFalse);
+      expect(
+        confirms(
+          [
+            historical,
+            first,
+            {...second, 'type': 'other'},
+          ],
+          [9, 10],
+        ),
+        isFalse,
+      );
+      expect(
+        confirms(
+          [historical, first, photo(10, hash: differentDigest)],
+          [9, 10],
+        ),
+        isFalse,
+      );
+      expect(
+        confirms(
+          [historical, first, photo(10, hash: digest, userId: 8)],
+          [9, 10],
+        ),
+        isFalse,
+      );
+      expect(confirms([historical, first, second], [9, 10]), isTrue);
+    });
+  }
+
+  test('перезапуск до ответа повторяет первый POST из Isar', () async {
+    final directory = await Directory.systemTemp.createTemp('most-first-post-');
+    var isar = await _openPhotoQueueIsar(directory);
+    addTearDown(() async {
+      if (isar.isOpen) await isar.close(deleteFromDisk: true);
+      await directory.delete(recursive: true);
+    });
+    const owner = '7:9:session-a';
+    var scope = owner;
+    final sent = Completer<RequestOptions>();
+    final dio =
+        Dio()
+          ..interceptors.add(
+            InterceptorsWrapper(
+              onRequest: (options, _) => sent.complete(options),
+            ),
+          );
+    final service = SyncQueueService(
+      store: IsarSyncQueueStore(isar),
+      dio: dio,
+      currentScope: () => scope,
+    );
+    unawaited(
+      service.sendCommandDraft(
+        const SyncQueueDraft(
+          moduleSlug: 'warehouse',
+          operationType: 'write_off',
+          method: 'POST',
+          endpoint: '/warehouse/operations/write-off',
+          payload: {'idempotency_key': 'request-1', 'material_id': 3},
+        ),
+        expectedScope: owner,
+      ),
+    );
+    final first = await sent.future;
+    await isar.close();
+    isar = await _openPhotoQueueIsar(directory);
+
+    final adapter =
+        _QueueHttpAdapter()
+          ..responses.add(const _AdapterResponse.commandAccepted());
+    final restarted = SyncQueueService(
+      store: IsarSyncQueueStore(isar),
+      dio: _dio(adapter),
+      currentScope: () => scope,
+    );
+    final saved = (await restarted.all()).single;
+    expect(saved.status, SyncOperationStatuses.sending);
+    expect(saved.payload['queue_scope'], owner);
+    expect(first.data, {'idempotency_key': 'request-1', 'material_id': 3});
+
+    scope = '8:9:session-b';
+    await restarted.retryQueuedOperations();
+    expect(adapter.requests, isEmpty);
+    scope = owner;
+    expect((await restarted.retryQueuedOperations()).successCount, 1);
+    final retry = adapter.requests.single;
+    expect(retry.data, first.data);
+    expect(retry.headers['Idempotency-Key'], first.headers['Idempotency-Key']);
+    expect(await restarted.all(), isEmpty);
+  });
+
   group('порядок до первого сетевого запроса', () {
     SyncQueueDraft issue(int material, String key) => SyncQueueDraft(
       moduleSlug: 'warehouse',
@@ -1172,7 +1936,7 @@ void main() {
     },
   );
 
-  test('два фото дефекта сохраняются до POST и переживают два сбоя', () async {
+  Future<void> replayDefectPhotos({required bool hasBatchProof}) async {
     final directory = await Directory.systemTemp.createTemp(
       'most-defect-photos-',
     );
@@ -1188,6 +1952,10 @@ void main() {
       await File(
         '${directory.path}/second.jpg',
       ).writeAsString('second photo body'),
+    ];
+    final hashes = [
+      for (final photo in photos)
+        sha256.convert(await photo.readAsBytes()).toString(),
     ];
     final cache = EncryptedLocalFileCache(
       keyStore: _MemoryFileKeyStore(),
@@ -1254,7 +2022,27 @@ void main() {
                       statusCode: 201,
                       data: {
                         'success': true,
-                        'data': {'id': 42, 'project_id': 15},
+                        'data': {
+                          'id': 42,
+                          'project_id': 15,
+                          if (hasBatchProof) 'uploaded_photo_ids': [1, 2],
+                          'photos': [
+                            {
+                              'id': 1,
+                              'type': 'before',
+                              'url': 'first',
+                              'uploaded_by_id': 7,
+                              'sha256': hashes[0],
+                            },
+                            {
+                              'id': 2,
+                              'type': 'before',
+                              'url': 'second',
+                              'uploaded_by_id': 7,
+                              'sha256': hashes[1],
+                            },
+                          ],
+                        },
                       },
                     ),
                   );
@@ -1317,7 +2105,9 @@ void main() {
     expect((await restarted.retryDueOperations()).retryCount, 1);
     expect((await store.all()).single.attachments, hasLength(2));
     now = now.add(const Duration(minutes: 4));
-    expect((await restarted.retryDueOperations()).successCount, 1);
+    final result = await restarted.retryDueOperations();
+    expect(result.successCount, hasBatchProof ? 1 : 0);
+    expect(result.blockedCount, hasBatchProof ? 0 : 1);
 
     expect(committed, {key});
     expect(requests.map((request) => request.headers['Idempotency-Key']), [
@@ -1348,11 +2138,29 @@ void main() {
       expect(body, contains('first photo body'));
       expect(body, contains('second photo body'));
     }
-    expect(await store.all(), isEmpty);
-    for (final attachment in saved.attachments) {
-      expect(await File(attachment.path).exists(), isFalse);
+    if (hasBatchProof) {
+      expect(await store.all(), isEmpty);
+    } else {
+      final retained = (await store.all()).single;
+      expect(retained.status, SyncOperationStatuses.conflict);
+      expect(retained.id, saved.id);
+      expect(retained.localAttachments, saved.localAttachments);
+      expect((await restarted.retryQueuedOperations()).successCount, 0);
+      expect(requests, hasLength(3));
     }
-  });
+    for (final attachment in saved.attachments) {
+      expect(await File(attachment.path).exists(), !hasBatchProof);
+    }
+  }
+
+  test(
+    'два фото дефекта сохраняются до POST и переживают два сбоя',
+    () => replayDefectPhotos(hasBatchProof: true),
+  );
+  test(
+    'ответ дефекта без состава текущей партии сохраняет зашифрованные фото',
+    () => replayDefectPhotos(hasBatchProof: false),
+  );
 
   test('new queued actions require the authenticated session', () async {
     final store = _MemorySyncQueueStore();
@@ -3416,7 +4224,7 @@ void main() {
     expect(await store.get(queued.id), isNull);
   });
 
-  test('keeps local attachment reference until upload succeeds', () async {
+  test('старый уже отправленный приход с фото требует сверки', () async {
     final tempDir = await Directory.systemTemp.createTemp('sync-queue-test-');
     addTearDown(() async {
       if (await tempDir.exists()) {
@@ -3427,12 +4235,7 @@ void main() {
     await photo.writeAsBytes(<int>[1, 2, 3, 4]);
 
     final store = _MemorySyncQueueStore();
-    final adapter =
-        _QueueHttpAdapter()
-          ..responses.add(_AdapterResponse.networkError())
-          ..responses.add(
-            _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
-          );
+    final adapter = _QueueHttpAdapter();
     final service = SyncQueueService(
       store: store,
       dio: _dio(adapter),
@@ -3460,24 +4263,19 @@ void main() {
           ),
         ],
       ),
+      initialFailure: DioException(
+        requestOptions: RequestOptions(path: '/warehouse/operations/receipt'),
+        type: DioExceptionType.sendTimeout,
+      ),
     );
 
     final retryResult = await service.retryDueOperations();
     final retained = await store.get(queued.id);
 
-    expect(retryResult.retryCount, 1);
+    expect(retryResult.blockedCount, 1);
     expect(retained?.localAttachments, <String>[photo.path]);
-    expect(retained?.status, SyncOperationStatuses.queued);
-
-    await service.replaceDraftPayload(
-      queued.id,
-      payload: retained!.payload,
-      attachments: retained.attachments,
-    );
-    final successResult = await service.retryDueOperations();
-
-    expect(successResult.successCount, 1);
-    expect(await store.get(queued.id), isNull);
+    expect(retained?.status, SyncOperationStatuses.conflict);
+    expect(adapter.requests, isEmpty);
   });
 
   test(
@@ -3506,12 +4304,17 @@ void main() {
         '${temporaryDirectory.path}${Platform.pathSeparator}picked.jpg',
       );
       final imageBytes = <int>[1, 2, 3, 4, 5, 6];
+      final hash = sha256.convert(imageBytes).toString();
       await pickerFile.writeAsBytes(imageBytes);
       final store = _MemorySyncQueueStore();
       final adapter =
           _QueueHttpAdapter()
             ..responses.add(
-              const _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
+              _AdapterResponse(
+                statusCode: 200,
+                body:
+                    '{"success":true,"data":{"movement_id":3,"photo_gallery":[{"id":2,"movement_id":3,"url":"photo","sha256":"$hash"}]}}',
+              ),
             );
       const scope = '27:4:session-a';
       List<int>? materializedBytes;
@@ -3550,7 +4353,9 @@ void main() {
           operationType: 'create_receipt',
           method: 'POST',
           endpoint: '/warehouse/operations/receipt',
-          payload: const {'idempotency_key': 'receipt-17'},
+          payload: const {
+            'idempotency_key': '16536ea1-b22c-4c00-9793-91e78ebd7863',
+          },
           attachments: [
             SyncAttachmentRef(
               field: 'photos[]',
@@ -3569,7 +4374,14 @@ void main() {
 
       expect(result.successCount, 1);
       expect(materializedBytes, imageBytes);
-      expect(adapter.requests.single.headers['Idempotency-Key'], 'receipt-17');
+      expect(
+        adapter.requests.single.path,
+        '/warehouse/operations/receipt/idempotent',
+      );
+      expect(
+        adapter.requests.single.headers['Idempotency-Key'],
+        '16536ea1-b22c-4c00-9793-91e78ebd7863',
+      );
       expect(
         (adapter.requests.single.data as FormData).fields.map(
           (field) => field.key,
