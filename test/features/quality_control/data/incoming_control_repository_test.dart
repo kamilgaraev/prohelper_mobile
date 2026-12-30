@@ -1,7 +1,10 @@
+import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
+import 'package:prohelpers_mobile/core/storage/encrypted_local_file_cache.dart';
 import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_store.dart';
@@ -26,6 +29,198 @@ const _row = {
 };
 
 void main() {
+  for (final mismatch in [null, 'id', 'content_hash']) {
+    test(
+      'фото входного контроля восстанавливается после потери ответа ($mismatch)',
+      () async {
+        const owner = '7:4:session';
+        const key = 'incoming-photo-replay-1';
+        const bytes = [0, 1, 200, 255];
+        final expectedId = sha256.convert(utf8.encode('7:$key')).toString();
+        final expectedHash = sha256.convert(bytes).toString();
+        final directory = await Directory.systemTemp.createTemp(
+          'most-incoming-photo-',
+        );
+        addTearDown(() => directory.delete(recursive: true));
+        final photo = await File(
+          '${directory.path}/photo.jpg',
+        ).writeAsBytes(bytes);
+        final store = _Store();
+        final keys = _PhotoKeys();
+        final requests =
+            <
+              ({
+                String key,
+                String filename,
+                List<int> bytes,
+                Map<String, String> fields,
+              })
+            >[];
+        final stored = <String, Map<String, Object>>{};
+        var version = 2;
+        final dio = _dio((options, handler) async {
+          expect(
+            options.path,
+            '${IncomingControlRepository.endpoint}/11/attachments',
+          );
+          final form = options.data as FormData;
+          final upload = form.files.single;
+          expect(upload.key, 'file');
+          final contents =
+              await upload.value.finalize().expand((part) => part).toList();
+          final wireKey = options.headers['Idempotency-Key'] as String;
+          final fields = Map<String, String>.fromEntries(form.fields);
+          expect(fields['idempotency_key'], wireKey);
+          requests.add((
+            key: wireKey,
+            filename: upload.value.filename!,
+            bytes: contents,
+            fields: fields,
+          ));
+          final hash = sha256.convert(contents).toString();
+          final saved = stored[wireKey];
+          if (saved == null) {
+            stored[wireKey] = {'id': expectedId, 'content_hash': hash};
+            version++;
+            handler.reject(
+              DioException(
+                requestOptions: options,
+                type: DioExceptionType.receiveTimeout,
+              ),
+            );
+          } else if (saved['content_hash'] != hash) {
+            handler.reject(
+              DioException(
+                requestOptions: options,
+                type: DioExceptionType.badResponse,
+                response: Response(
+                  requestOptions: options,
+                  statusCode: 409,
+                  data: {'message': 'Фото для этой операции уже сохранено.'},
+                ),
+              ),
+            );
+          } else {
+            handler.resolve(
+              Response(
+                requestOptions: options,
+                statusCode: 200,
+                data: {
+                  'success': true,
+                  'data': {
+                    ..._row,
+                    'version': version,
+                    'attachments': [
+                      {...saved, if (mismatch != null) mismatch: 'other'},
+                    ],
+                  },
+                },
+              ),
+            );
+          }
+        });
+        SyncQueueService openQueue() {
+          final files = EncryptedLocalFileCache(
+            keyStore: keys,
+            directoryProvider: () async => directory,
+            temporaryDirectoryProvider: () async => directory,
+          );
+          return SyncQueueService(
+            store: store,
+            dio: dio,
+            currentScope: () => owner,
+            stageQueuedAttachment:
+                (attachment, scope, context) => files.stageQueuedAttachment(
+                  ownerIdentity: scope,
+                  context: context,
+                  sourcePath: attachment.path,
+                ),
+            materializeAttachment:
+                (attachment, scope) => files.materialize(
+                  ownerIdentity: scope,
+                  encryptedPath: attachment.path,
+                  context: attachment.context!,
+                  fileName: attachment.filename,
+                ),
+            deleteMaterializedAttachment: files.deleteStagedUpload,
+            deleteQueuedAttachment:
+                (attachment) => files.deleteStagedUpload(attachment.path),
+          );
+        }
+
+        Future<void> attach(SyncQueueService service) =>
+            IncomingControlRepository(
+              dio,
+              syncQueueServiceFuture: Future.value(service),
+              currentAttachmentScope: () => owner,
+            ).attach(
+              IncomingControlModel.fromJson(_row),
+              photo.path,
+              idempotencyKey: key,
+            );
+
+        await expectLater(
+          attach(openQueue()),
+          throwsA(isA<SyncQueuedException>()),
+        );
+        final queued = (await store.all()).single;
+        expect(queued.attachments.single.encrypted, isTrue);
+        expect(stored[key], {'id': expectedId, 'content_hash': expectedHash});
+        expect(requests.single.fields, containsPair('project_id', '4'));
+        expect(
+          requests.single.fields,
+          containsPair('kind', 'inspection_photo'),
+        );
+        await photo.delete();
+        expect(await photo.exists(), isFalse);
+
+        final restarted = openQueue();
+        await restarted.retryQueuedOperations();
+        expect(requests, hasLength(2));
+        expect(requests.map((request) => request.key), [key, key]);
+        expect(requests.map((request) => request.filename), [
+          'photo.jpg',
+          'photo.jpg',
+        ]);
+        expect(requests.map((request) => request.bytes), [bytes, bytes]);
+        expect(requests.last.fields, requests.first.fields);
+        expect(version, 3);
+
+        if (mismatch != null) {
+          expect(
+            (await store.all()).single.status,
+            SyncOperationStatuses.conflict,
+          );
+          expect(await File(queued.attachments.single.path).exists(), isTrue);
+          return;
+        }
+        expect(await store.all(), isEmpty);
+        expect(await File(queued.attachments.single.path).exists(), isFalse);
+
+        await photo.writeAsBytes([9, 8, 7]);
+        await expectLater(
+          attach(restarted),
+          throwsA(
+            isA<SyncQueuedException>().having(
+              (error) => error.requiresReview,
+              'requiresReview',
+              isTrue,
+            ),
+          ),
+        );
+        expect(requests, hasLength(3));
+        expect(requests.last.key, key);
+        expect(requests.last.bytes, [9, 8, 7]);
+        expect(
+          (await store.all()).single.status,
+          SyncOperationStatuses.conflict,
+        );
+        expect(stored[key], {'id': expectedId, 'content_hash': expectedHash});
+        expect(version, 3);
+      },
+    );
+  }
+
   for (final moduleActive in [false, true]) {
     test(
       'приёмка без обязательного контроля не требует QC view, module_active=$moduleActive',
@@ -681,4 +876,15 @@ class _Store implements SyncQueueStore {
   Future<void> delete(int id) async {
     _items.remove(id);
   }
+}
+
+class _PhotoKeys implements SecureFileKeyStore {
+  final values = <String, String>{};
+
+  @override
+  Future<String?> read(String key) async => values[key];
+  @override
+  Future<void> write(String key, String value) async => values[key] = value;
+  @override
+  Future<void> delete(String key) async => values.remove(key);
 }

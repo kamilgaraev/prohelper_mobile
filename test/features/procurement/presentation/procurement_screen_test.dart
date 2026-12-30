@@ -307,6 +307,7 @@ void main() {
     Project? selectedProject,
     bool incomingControlEnabled = false,
     IncomingControlDraftStore? draftStore,
+    IncomingControlReferences Function()? receivingReferences,
   }) {
     final references = IncomingControlReferences({
       'policy': {
@@ -328,9 +329,9 @@ void main() {
           ),
         if (draftStore != null)
           incomingControlDraftStoreProvider.overrideWithValue(draftStore),
-        incomingControlReceivingReferencesProvider(
-          9,
-        ).overrideWith((ref) async => references),
+        incomingControlReceivingReferencesProvider(9).overrideWith(
+          (ref) async => receivingReferences?.call() ?? references,
+        ),
         incomingControlReferencesProvider(
           9,
         ).overrideWith((ref) async => references),
@@ -754,6 +755,49 @@ void main() {
     expect(repository.receivedItems.single.quantityReceived, 3);
     expect(repository.receivedItems.single.price, 80000);
   });
+
+  testWidgets(
+    'кеш без обязательного контроля сохраняет ввод до проверки правил',
+    (tester) async {
+      final repository = _RecordingProcurementRepository();
+      var online = false;
+      useLargeSurface(tester);
+      await tester.pumpWidget(
+        buildApp(
+          const ProcurementOrderDetailScreen(orderId: 61),
+          repository,
+          selectedProject: project(),
+          receivingReferences:
+              () => IncomingControlReferences({
+                'policy': {'enabled': false},
+                if (!online) ...{
+                  'from_cache': true,
+                  'cached_at': '2026-12-21T12:34:00.000Z',
+                },
+              }),
+        ),
+      );
+      await pumpUi(tester);
+      await tester.tap(find.widgetWithText(FilledButton, 'Принять'));
+      await pumpUi(tester);
+
+      final quantity = find.byKey(
+        const Key('procurement-receive-quantity-701'),
+      );
+      await tester.enterText(quantity, '3');
+      final submit = find.widgetWithText(FilledButton, 'Принять материалы');
+      expect(tester.widget<FilledButton>(submit).onPressed, isNull);
+      expect(find.textContaining('Правила были проверены'), findsOneWidget);
+      expect(find.textContaining('2026'), findsWidgets);
+      expect(repository.receivedOrderId, isNull);
+
+      online = true;
+      await tester.tap(find.text('Обновить правила'));
+      await pumpUi(tester);
+      expect(tester.widget<FilledButton>(submit).onPressed, isNotNull);
+      expect(tester.widget<TextField>(quantity).controller!.text, '3');
+    },
+  );
 
   testWidgets('shows queued receipt as saved instead of an error', (
     tester,

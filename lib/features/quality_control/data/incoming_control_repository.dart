@@ -4,6 +4,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../../../core/network/api_exception.dart';
 import '../../../core/network/dio_client.dart';
 import '../../../core/network/mobile_api_response.dart';
+import '../../../core/storage/cached_entity_codec.dart';
 import '../../../core/sync/sync_queue_draft.dart';
 import '../../../core/sync/field_attachment_contract.dart';
 import '../../../core/sync/sync_queue_provider.dart';
@@ -11,6 +12,7 @@ import '../../../core/sync/sync_queue_repository.dart';
 import '../../../core/sync/sync_queue_service.dart';
 import '../../auth/domain/auth_provider.dart';
 import 'incoming_control_model.dart';
+import 'incoming_control_offline_store.dart';
 import 'incoming_control_upload.dart';
 
 final incomingControlRepositoryProvider = Provider<IncomingControlRepository>((
@@ -21,19 +23,34 @@ final incomingControlRepositoryProvider = Provider<IncomingControlRepository>((
     syncQueueServiceFuture: ref.read(syncQueueServiceProvider.future),
     currentAttachmentScope:
         () => attachmentScopeForAuth(ref.read(authProvider)),
+    offlineStore: ref.read(incomingControlOfflineStoreProvider),
   );
 });
+
+class IncomingControlNotReadyException extends ApiException {
+  const IncomingControlNotReadyException(super.message);
+}
+
+class IncomingControlCreatePermissionException extends ApiException {
+  const IncomingControlCreatePermissionException()
+    : super(
+        'Недостаточно прав на создание входного контроля. Запросите доступ и обновите правила.',
+      );
+}
 
 class IncomingControlRepository extends SyncQueueAwareRepository {
   IncomingControlRepository(
     this._dio, {
     Future<SyncQueueService>? syncQueueServiceFuture,
     String? Function()? currentAttachmentScope,
-  }) : super(
+    IncomingControlOfflineStore? offlineStore,
+  }) : _offlineStore = offlineStore,
+       super(
          syncQueueServiceFuture,
          currentAttachmentScope: currentAttachmentScope,
        );
   final Dio _dio;
+  final IncomingControlOfflineStore? _offlineStore;
   static const endpoint = '/quality-control/incoming-controls';
 
   Future<IncomingControlPage> fetchPage({
@@ -45,30 +62,74 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
     String? dateFrom,
     String? dateTo,
   }) async {
+    final trimmedSearch = search?.trim();
+    final query = <String, dynamic>{
+      'project_id': projectId,
+      'page': page,
+      'per_page': 30,
+      if (status != null) 'status': status,
+      if (trimmedSearch != null && trimmedSearch.isNotEmpty)
+        'search': trimmedSearch,
+      if (sourceType != null) 'source_type': sourceType,
+      if (dateFrom != null) 'date_from': dateFrom,
+      if (dateTo != null) 'date_to': dateTo,
+    };
+    final cache = await _offlineStore?.open('incoming_control_list', projectId);
     try {
-      final response = await _dio.get(
-        endpoint,
-        queryParameters: {
-          'project_id': projectId,
-          'page': page,
-          'per_page': 30,
-          if (status != null) 'status': status,
-          if (search != null && search.trim().isNotEmpty)
-            'search': search.trim(),
-          if (sourceType != null) 'source_type': sourceType,
-          if (dateFrom != null) 'date_from': dateFrom,
-          if (dateTo != null) 'date_to': dateTo,
-        },
-      );
+      final response = await _dio.get(endpoint, queryParameters: query);
+      final pulledAt = DateTime.now().toUtc();
       final result = MobileApiResponse.list(response.data);
-      return IncomingControlPage(
-        result.data.map(IncomingControlModel.fromJson).toList(growable: false),
-        page: page,
-        lastPage:
-            int.tryParse(result.meta['last_page']?.toString() ?? '') ?? page,
-      );
+      final lastPage =
+          int.tryParse(result.meta['last_page']?.toString() ?? '') ?? page;
+      final items = result.data
+          .map(IncomingControlModel.fromJson)
+          .toList(growable: false);
+      if (items.any((item) => item.projectId != projectId)) {
+        throw const FormatException('Журнал содержит записи другого объекта.');
+      }
+      cache?.ensureCurrent();
+      await cache?.write(query, {
+        'last_page': lastPage,
+        'items': [
+          for (final item in items)
+            {
+              'id': item.id,
+              'project_id': item.projectId,
+              'version': item.version,
+              'number': item.number,
+              'material': {'name': item.materialName},
+              'status': item.status,
+              'batch_number': item.text('batch_number'),
+              'accepted_quantity': item.data['accepted_quantity'],
+              'presented_quantity': item.data['presented_quantity'],
+            },
+        ],
+      }, pulledAt);
+      return IncomingControlPage(items, page: page, lastPage: lastPage);
     } on DioException catch (error) {
-      throw ApiException.fromDio(error);
+      final failure = ApiException.fromDio(error);
+      if (isIncomingControlAccessDenied(failure)) {
+        await cache?.invalidate();
+      } else if (cache != null && isSnapshotOffline(failure)) {
+        final saved = await cache.read(query);
+        if (saved != null) {
+          final items = incomingMaps(
+            saved.data['items'],
+          ).map(IncomingControlModel.fromJson).toList(growable: false);
+          if (items.every((item) => item.projectId == projectId)) {
+            return IncomingControlPage(
+              items,
+              page: page,
+              lastPage: saved.data['last_page'] as int,
+              cachedAt: saved.pulledAt,
+            );
+          }
+        }
+        throw const ApiException(
+          'Для этих фильтров нет сохранённой страницы. Подключитесь к интернету и обновите журнал.',
+        );
+      }
+      throw failure;
     }
   }
 
@@ -99,7 +160,7 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
         final issues = (readiness['issues'] as List? ?? [])
             .whereType<String>()
             .join(' ');
-        throw ApiException(
+        throw IncomingControlNotReadyException(
           issues.isEmpty
               ? 'Входной контроль обязателен, но объект ещё не готов к приёмке.'
               : issues,
@@ -117,7 +178,19 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
           'Сервер не подтвердил правила приёмки объекта.',
         );
       }
-      return fetchReferences(projectId);
+      if (incomingMap(readiness['permissions'])['create'] != true) {
+        throw const IncomingControlCreatePermissionException();
+      }
+      final references = await fetchReferences(projectId);
+      if (!references.can('create')) {
+        throw const IncomingControlCreatePermissionException();
+      }
+      if (!references.enabled) {
+        throw const IncomingControlNotReadyException(
+          'Правила приёмки изменились. Обновите данные и повторите попытку.',
+        );
+      }
+      return references;
     } on DioException catch (error) {
       throw ApiException.fromDio(error);
     }
@@ -339,10 +412,10 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
     final target = '$endpoint/${record.id}/attachments';
     final filename = path.replaceAll('\\', '/').split('/').last;
     final payload = <String, dynamic>{
+      ...metadata,
       'project_id': record.projectId,
       'idempotency_key': idempotencyKey,
       'kind': kind,
-      ...metadata,
     };
     final scope = captureAttachmentScope();
     await executeWithDurableAttachments(

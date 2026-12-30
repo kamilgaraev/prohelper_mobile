@@ -115,7 +115,7 @@ class _WarehouseReceiptSheetState extends ConsumerState<WarehouseReceiptSheet> {
         projectId == null
             ? null
             : ref.watch(incomingControlReceivingReferencesProvider(projectId));
-    final control = references?.valueOrNull;
+    final control = references.receivingReferences;
 
     return FractionallySizedBox(
       heightFactor: 0.95,
@@ -329,18 +329,13 @@ class _WarehouseReceiptSheetState extends ConsumerState<WarehouseReceiptSheet> {
               ),
               if (references?.isLoading == true)
                 const LinearProgressIndicator(),
-              if (references?.hasError == true) ...[
-                const Text(
-                  'Не удалось проверить правила входного контроля. Обновите данные перед приёмкой.',
-                ),
-                TextButton(
-                  onPressed:
-                      () => ref.invalidate(
-                        incomingControlReceivingReferencesProvider(projectId!),
-                      ),
-                  child: const Text('Повторить'),
-                ),
-              ],
+              IncomingControlReceivingNotice(
+                references: references,
+                onRetry:
+                    () => ref.invalidate(
+                      incomingControlReceivingReferencesProvider(projectId!),
+                    ),
+              ),
               if (control?.enabled == true)
                 IncomingControlFields(
                   key: _controlKey,
@@ -489,8 +484,7 @@ class _WarehouseReceiptSheetState extends ConsumerState<WarehouseReceiptSheet> {
               const SizedBox(height: 20),
               FilledButton.icon(
                 onPressed:
-                    _isSubmitting ||
-                            (references != null && !references.hasValue)
+                    _isSubmitting || !references.canSubmitReceiving
                         ? null
                         : _submit,
                 icon:
@@ -607,12 +601,12 @@ class _WarehouseReceiptSheetState extends ConsumerState<WarehouseReceiptSheet> {
         projectId == null
             ? null
             : ref.read(incomingControlReceivingReferencesProvider(projectId));
-    if (references != null && !references.hasValue) {
-      _showMessage('Дождитесь загрузки правил входного контроля.');
+    if (!references.canSubmitReceiving) {
+      _showMessage('Обновите правила входного контроля перед приёмкой.');
       return;
     }
     Map<String, dynamic>? incomingControl;
-    if (references?.valueOrNull?.enabled == true) {
+    if (references.receivingReferences?.enabled == true) {
       try {
         incomingControl = {
           ..._controlKey.currentState!.payload(),

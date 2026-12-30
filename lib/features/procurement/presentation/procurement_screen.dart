@@ -1448,8 +1448,12 @@ class _ReceiveMaterialsSheetState
                   ? incomingControlReferencesProvider(projectId)
                   : incomingControlReceivingReferencesProvider(projectId),
             );
-    final control = references?.valueOrNull;
+    final control = references.receivingReferences;
     final useControl = _useFullReferences || control?.enabled == true;
+    final canSubmit =
+        _useFullReferences
+            ? references?.isLoading == false && control?.can('create') == true
+            : references.canSubmitReceiving;
 
     return SingleChildScrollView(
       padding: EdgeInsets.fromLTRB(20, 20, 20, bottom + 20),
@@ -1498,22 +1502,16 @@ class _ReceiveMaterialsSheetState
                         _validationMessage = null;
                       }),
             ),
-          if (references?.hasError == true) ...[
-            const Text(
-              'Не удалось проверить правила входного контроля. Обновите данные перед приёмкой.',
-            ),
-            TextButton(
-              onPressed:
-                  () => ref.invalidate(
-                    _useFullReferences
-                        ? incomingControlReferencesProvider(projectId!)
-                        : incomingControlReceivingReferencesProvider(
-                          projectId!,
-                        ),
-                  ),
-              child: const Text('Повторить'),
-            ),
-          ],
+          IncomingControlReceivingNotice(
+            references: references,
+            requiresCreate: _useFullReferences,
+            onRetry:
+                () => ref.invalidate(
+                  _useFullReferences
+                      ? incomingControlReferencesProvider(projectId!)
+                      : incomingControlReceivingReferencesProvider(projectId!),
+                ),
+          ),
           if (warehouses.isEmpty)
             const AppEmptyState(
               icon: Icons.warehouse_outlined,
@@ -1692,7 +1690,7 @@ class _ReceiveMaterialsSheetState
                               (projectId == null || control == null)) ||
                           warehouses.isEmpty ||
                           items.isEmpty ||
-                          (references != null && !references.hasValue)
+                          !canSubmit
                       ? null
                       : _submitReceive,
               icon: const Icon(Icons.check_rounded),
@@ -1735,18 +1733,21 @@ class _ReceiveMaterialsSheetState
 
     final items = <ProcurementReceiveItemPayload>[];
     final projectId = widget.detail.order.purchaseRequest?.projectId;
-    final control =
+    final references =
         projectId == null
             ? null
-            : ref
-                .read(
-                  _useFullReferences
-                      ? incomingControlReferencesProvider(projectId)
-                      : incomingControlReceivingReferencesProvider(projectId),
-                )
-                .valueOrNull;
-    if (_useFullReferences && control == null) {
-      _setValidation('Дождитесь загрузки входного контроля объекта.');
+            : ref.read(
+              _useFullReferences
+                  ? incomingControlReferencesProvider(projectId)
+                  : incomingControlReceivingReferencesProvider(projectId),
+            );
+    final control = references.receivingReferences;
+    final canSubmit =
+        _useFullReferences
+            ? references?.isLoading == false && control?.can('create') == true
+            : references.canSubmitReceiving;
+    if (!canSubmit) {
+      _setValidation('Обновите правила входного контроля перед приёмкой.');
       return;
     }
 

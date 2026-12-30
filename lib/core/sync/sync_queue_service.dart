@@ -723,6 +723,8 @@ class SyncQueueService {
               final content = await _attachmentFingerprint(
                 candidate.attachments,
                 saved: candidate,
+                includeFilenames:
+                    warehouseMovementPhotoMovementId(candidate) != null,
               );
               same = 'staged:$content' == fingerprint;
             } on FileSystemException {
@@ -802,6 +804,8 @@ class SyncQueueService {
       final fingerprint = await _attachmentFingerprint(
         ownerDraft.attachments,
         saved: stagedOperation,
+        includeFilenames:
+            warehouseMovementPhotoMovementId(stagedOperation) != null,
       );
       final payload = {
         ...ownerDraft.payload,
@@ -907,6 +911,7 @@ class SyncQueueService {
         ..removeWhere((key, _) => syncQueueOrderMetadataFields.contains(key))
         ..remove(attachmentFingerprintField)
         ..remove(queuedAttachmentReplayField)
+        ..remove(queuedWarehouseMovementPhotoReplayField)
         ..remove(queuedAttachmentVersionField),
     ),
   ]);
@@ -925,8 +930,9 @@ class SyncQueueService {
   Future<String> _attachmentFingerprint(
     List<SyncAttachmentRef> attachments, {
     QueuedSyncOperation? saved,
+    bool includeFilenames = false,
   }) async {
-    final files = <List<String>>[];
+    final hashes = <String>[];
     final temporary = <String>[];
     try {
       for (final attachment in attachments) {
@@ -939,13 +945,37 @@ class SyncQueueService {
                 )
                 : attachment.path;
         final digest = await sha256.bind(File(file).openRead()).first;
-        files.add([attachment.field, digest.toString()]);
+        hashes.add(digest.toString());
       }
-      return sha256.convert(utf8.encode(jsonEncode(files))).toString();
+      return _fingerprintForHashes(
+        attachments,
+        hashes,
+        includeFilenames: includeFilenames,
+      );
     } finally {
       await _removeTemporaryAttachments(temporary);
     }
   }
+
+  String _fingerprintForHashes(
+    List<SyncAttachmentRef> attachments,
+    List<String> hashes, {
+    required bool includeFilenames,
+  }) =>
+      sha256
+          .convert(
+            utf8.encode(
+              jsonEncode([
+                for (var index = 0; index < attachments.length; index++)
+                  [
+                    attachments[index].field,
+                    if (includeFilenames) attachments[index].filename,
+                    hashes[index],
+                  ],
+              ]),
+            ),
+          )
+          .toString();
 
   Future<void> _removeTemporaryAttachments(Iterable<String> paths) async {
     for (final path in paths) {
@@ -1244,6 +1274,22 @@ class SyncQueueService {
       await _save(operation);
       return _RetryOutcome.blocked;
     }
+    final movementPhoto = warehouseMovementPhotoMovementId(operation) != null;
+    if (movementPhoto) {
+      final outcome = await _prepareWarehouseMovementPhoto(
+        operation,
+        verifiedScope,
+        canRetry,
+      );
+      if (outcome != null) return outcome;
+      if (!_canStartPhoto(verifiedScope) || canRetry?.call() == false) {
+        return _RetryOutcome.blocked;
+      }
+    }
+    final warehousePhotoReplayRoute =
+        movementPhoto &&
+        operation.payload[queuedWarehouseMovementPhotoReplayField] ==
+            warehouseMovementPhotoCapability;
     final previousAttempt = (
       status: operation.status,
       count: operation.attemptCount,
@@ -1274,15 +1320,27 @@ class SyncQueueService {
         journalCreate = false;
       }
       final idempotencyKey = operation.payload['idempotency_key']?.toString();
-      String? incomingAttachmentHash;
+      final sentAttachmentHashes = <String>[];
       final requestData = await _requestData(
         operation,
         temporaryAttachments,
-        onIncomingAttachmentHash:
-            operation.operationType == 'attach_incoming_control'
-                ? (hash) => incomingAttachmentHash = hash
+        onAttachmentHash:
+            movementPhoto ||
+                    operation.operationType == 'attach_incoming_control'
+                ? sentAttachmentHashes.add
                 : null,
       );
+      final stagedFingerprint = operation.payload[attachmentFingerprintField];
+      if (movementPhoto && stagedFingerprint is String) {
+        final fingerprint = _fingerprintForHashes(
+          operation.attachments,
+          sentAttachmentHashes,
+          includeFilenames: true,
+        );
+        if (stagedFingerprint != 'staged:$fingerprint') {
+          return await _markWarehousePhotoForReview(operation);
+        }
+      }
       if (canRetry?.call() == false) {
         operation
           ..status = previousAttempt.status
@@ -1305,7 +1363,7 @@ class SyncQueueService {
         return _RetryOutcome.blocked;
       }
       final response = await _dio.request<dynamic>(
-        attachmentReplay
+        attachmentReplay || warehousePhotoReplayRoute
             ? '${operation.endpoint}/idempotent'
             : operation.endpoint,
         data: requestData,
@@ -1326,8 +1384,10 @@ class SyncQueueService {
           },
         ),
       );
-      if (requiresScope && verifiedScope != currentScope) {
-        final ambiguousUpload = isStandaloneAttachmentUpload(operation);
+      if ((requiresScope && verifiedScope != currentScope) ||
+          (movementPhoto && !_canStartPhoto(verifiedScope))) {
+        final ambiguousUpload =
+            movementPhoto || isStandaloneAttachmentUpload(operation);
         operation
           ..status =
               ambiguousUpload
@@ -1345,7 +1405,8 @@ class SyncQueueService {
             operation,
             response.statusCode,
             response.data,
-            sentAttachmentHash: incomingAttachmentHash,
+            sentAttachmentHash: sentAttachmentHashes.singleOrNull,
+            sentAttachmentHashes: sentAttachmentHashes,
           )) {
         operation
           ..status = SyncOperationStatuses.conflict
@@ -1392,6 +1453,17 @@ class SyncQueueService {
       return _RetryOutcome.success;
     } on DioException catch (error) {
       final statusCode = error.response?.statusCode;
+      if (warehousePhotoReplayRoute &&
+          (statusCode == 404 || statusCode == 405)) {
+        return await _markWarehousePhotoForReview(operation);
+      }
+      if (movementPhoto &&
+          !hasWarehouseMovementPhotoReplay(operation) &&
+          (error.type == DioExceptionType.cancel ||
+              _isNetworkError(error) ||
+              _isServerError(statusCode))) {
+        return await _markWarehousePhotoForReview(operation);
+      }
       if (attachmentReplay && (statusCode == 404 || statusCode == 405)) {
         operation
           ..status = SyncOperationStatuses.attachmentRouteUnavailable
@@ -1424,12 +1496,18 @@ class SyncQueueService {
 
       return _RetryOutcome.blocked;
     } on FormatException catch (error) {
+      if (movementPhoto && previousAttempt.count > 0) {
+        return await _markWarehousePhotoForReview(operation);
+      }
       operation
         ..status = SyncOperationStatuses.needsEdit
         ..lastBusinessError = error.message;
       await _save(operation);
       return _RetryOutcome.blocked;
     } on FileSystemException {
+      if (movementPhoto && previousAttempt.count > 0) {
+        return await _markWarehousePhotoForReview(operation);
+      }
       operation
         ..status = SyncOperationStatuses.needsEdit
         ..lastBusinessError = SyncQueueMessages.attachmentUnavailable;
@@ -1438,6 +1516,102 @@ class SyncQueueService {
     } finally {
       await _removeTemporaryAttachments(temporaryAttachments);
     }
+  }
+
+  Future<_RetryOutcome?> _prepareWarehouseMovementPhoto(
+    QueuedSyncOperation operation,
+    String? scope,
+    bool Function()? canRetry,
+  ) async {
+    final previouslySent =
+        operation.attemptCount > 0 ||
+        operation.status == SyncOperationStatuses.sending;
+    if (previouslySent && !hasWarehouseMovementPhotoReplay(operation)) {
+      return _markWarehousePhotoForReview(operation);
+    }
+    if (!hasWarehouseMovementPhotoKey(operation)) return null;
+
+    try {
+      final response = await _dio.get<dynamic>(
+        operation.endpoint,
+        options: Options(
+          followRedirects: false,
+          headers: {'Cache-Control': 'no-cache'},
+          extra: {if (scope != null) attachmentScopeExtra: scope},
+        ),
+      );
+      if (!_canStartPhoto(scope) || canRetry?.call() == false) {
+        return _RetryOutcome.blocked;
+      }
+      final data = response.data;
+      if (response.statusCode != 200 ||
+          data is! Map ||
+          data['success'] != true ||
+          data['data'] is! List) {
+        if (previouslySent) return _markWarehousePhotoForReview(operation);
+        return _deferWarehousePhotoProbe(
+          operation,
+          SyncQueueMessages.serverFailure,
+        );
+      }
+      if (response
+              .headers[warehouseMovementPhotoCapabilityHeader]
+              ?.singleOrNull ==
+          warehouseMovementPhotoCapability) {
+        operation.payloadJson = jsonEncode({
+          ...operation.payload,
+          queuedWarehouseMovementPhotoReplayField:
+              warehouseMovementPhotoCapability,
+        });
+      } else if (previouslySent) {
+        return _markWarehousePhotoForReview(operation);
+      }
+      return null;
+    } on DioException catch (error) {
+      if (!_canStartPhoto(scope) || canRetry?.call() == false) {
+        return _RetryOutcome.blocked;
+      }
+      final statusCode = error.response?.statusCode;
+      if (_isNetworkError(error) ||
+          _isServerError(statusCode) ||
+          statusCode == 401 ||
+          error.type == DioExceptionType.cancel) {
+        return _deferWarehousePhotoProbe(
+          operation,
+          _isServerError(statusCode)
+              ? SyncQueueMessages.serverFailure
+              : SyncQueueMessages.queuedForNetwork,
+        );
+      }
+      if (previouslySent && statusCode != 403) {
+        return _markWarehousePhotoForReview(operation);
+      }
+      await _recordRetryFailure(operation, error);
+      return _RetryOutcome.blocked;
+    }
+  }
+
+  Future<_RetryOutcome> _deferWarehousePhotoProbe(
+    QueuedSyncOperation operation,
+    String message,
+  ) async {
+    operation
+      ..status = SyncOperationStatuses.queued
+      ..nextAttemptAt = _now().add(_backoff(operation.attemptCount))
+      ..lastBusinessError = message;
+    await _save(operation);
+    return _RetryOutcome.retry;
+  }
+
+  Future<_RetryOutcome> _markWarehousePhotoForReview(
+    QueuedSyncOperation operation,
+  ) async {
+    operation
+      ..status = SyncOperationStatuses.conflict
+      ..nextAttemptAt = null
+      ..lastBusinessError = SyncQueueMessages.unknownOutcome;
+    await _save(operation);
+    return _RetryOutcome.blocked;
   }
 
   Future<bool> _confirmSiteRequest(
@@ -1651,7 +1825,7 @@ class SyncQueueService {
   Future<Object?> _requestData(
     QueuedSyncOperation operation,
     List<String> temporaryAttachments, {
-    void Function(String)? onIncomingAttachmentHash,
+    void Function(String)? onAttachmentHash,
   }) async {
     final attachments = operation.attachments;
     final payload =
@@ -1668,6 +1842,7 @@ class SyncQueueService {
     payload.remove('queue_encrypted_attachment');
     payload.remove(attachmentFingerprintField);
     payload.remove(queuedAttachmentReplayField);
+    payload.remove(queuedWarehouseMovementPhotoReplayField);
     payload.remove(queuedAttachmentVersionField);
     payload.remove('queue_journal_id');
     payload.removeWhere((key, _) => syncQueueOrderMetadataFields.contains(key));
@@ -1742,9 +1917,9 @@ class SyncQueueService {
                 temporaryAttachments,
               )
               : attachment.path;
-      if (onIncomingAttachmentHash != null && attachments.length == 1) {
+      if (onAttachmentHash != null) {
         final digest = await sha256.bind(File(path).openRead()).first;
-        onIncomingAttachmentHash(digest.toString());
+        onAttachmentHash(digest.toString());
       }
       formData.files.add(
         MapEntry(

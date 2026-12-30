@@ -11,12 +11,17 @@ import 'package:prohelpers_mobile/core/providers/module_provider.dart';
 import 'package:prohelpers_mobile/core/services/permission_service.dart';
 import 'package:prohelpers_mobile/core/theme/pro_theme.dart';
 import 'package:prohelpers_mobile/core/widgets/pro_metric_tile.dart';
+import 'package:prohelpers_mobile/features/auth/data/auth_session_identity.dart';
+import 'package:prohelpers_mobile/features/auth/data/user_model.dart';
+import 'package:prohelpers_mobile/features/auth/domain/auth_provider.dart';
 import 'package:prohelpers_mobile/features/warehouse/data/warehouse_media_picker.dart';
 import 'package:prohelpers_mobile/features/warehouse/data/warehouse_repository.dart';
 import 'package:prohelpers_mobile/features/warehouse/data/warehouse_summary_model.dart';
 import 'package:prohelpers_mobile/features/warehouse/domain/warehouse_provider.dart';
 import 'package:prohelpers_mobile/features/warehouse/presentation/warehouse_receipt_sheet.dart';
 import 'package:prohelpers_mobile/features/warehouse/presentation/warehouse_screen.dart';
+
+import '../../../helpers/mobile_integration_test_helpers.dart';
 
 class _FakeWarehouseRepository extends WarehouseRepository {
   _FakeWarehouseRepository({this.summary = _summary, this.balanceQuantity = 15})
@@ -32,9 +37,26 @@ class _FakeWarehouseRepository extends WarehouseRepository {
   Completer<void>? writeOffCompleter;
   final List<_WriteOffAttempt> writeOffAttempts = [];
   final List<String> balanceSearches = [];
+  final List<(int, int)> deletedMovementPhotos = [];
+  Completer<List<WarehousePhotoModel>>? movementPhotoUpload;
 
   @override
   Future<WarehouseSummaryModel> fetchWarehouseSummary() async => summary;
+
+  @override
+  Future<List<WarehousePhotoModel>> uploadMovementPhotos(
+    int movementId,
+    List<String> photoPaths,
+  ) {
+    expect(movementId, 10);
+    expect(photoPaths, ['/tmp/gallery.jpg']);
+    return movementPhotoUpload!.future;
+  }
+
+  @override
+  Future<void> deleteMovementPhoto(int movementId, int fileId) async {
+    deletedMovementPhotos.add((movementId, fileId));
+  }
 
   @override
   Future<List<WarehouseBalanceModel>> fetchBalances(
@@ -121,6 +143,31 @@ class _FakeWarehouseRepository extends WarehouseRepository {
       throw error;
     }
     writtenOffCategory = operationCategory;
+  }
+}
+
+class _PhotoAuthNotifier extends TestAuthNotifier {
+  _PhotoAuthNotifier()
+    : super(
+        user: User()..serverId = 1,
+        storage: MemorySecureStorageService(),
+        authenticated: true,
+        sessionIdentity: const AuthSessionIdentity(
+          userId: 1,
+          organizationId: 10,
+          sessionId: 'original',
+        ),
+      );
+
+  void changeOwner() {
+    state = AuthAuthenticated(
+      User()..serverId = 2,
+      sessionIdentity: const AuthSessionIdentity(
+        userId: 2,
+        organizationId: 20,
+        sessionId: 'changed',
+      ),
+    );
   }
 }
 
@@ -257,7 +304,10 @@ const _narrowWarehouseSummary = WarehouseSummaryModel(
   recentMovements: [],
 );
 
-WarehouseSummaryModel _summaryWithMovementQuantity(double quantity) {
+WarehouseSummaryModel _summaryWithMovementQuantity(
+  double quantity, {
+  List<WarehousePhotoModel>? photos,
+}) {
   final movement = _summary.recentMovements.single;
   return WarehouseSummaryModel(
     summary: _summary.summary,
@@ -269,7 +319,7 @@ WarehouseSummaryModel _summaryWithMovementQuantity(double quantity) {
         movementTypeLabel: movement.movementTypeLabel,
         quantity: quantity,
         price: movement.price,
-        photoGallery: movement.photoGallery,
+        photoGallery: photos ?? movement.photoGallery,
         warehouseName: movement.warehouseName,
         materialName: movement.materialName,
         measurementUnit: movement.measurementUnit,
@@ -283,6 +333,86 @@ WarehouseSummaryModel _summaryWithMovementQuantity(double quantity) {
 }
 
 void main() {
+  const firstPhoto = WarehousePhotoModel(
+    id: 1,
+    url: 'https://example.test/first.jpg',
+  );
+  const retainedPhoto = WarehousePhotoModel(
+    id: 2,
+    url: 'https://example.test/retained.jpg',
+  );
+  const uploadedPhoto = WarehousePhotoModel(
+    id: 3,
+    url: 'https://example.test/uploaded.jpg',
+  );
+
+  testWidgets(
+    'галерея движения добавляет результат и сохраняет удаление фото',
+    (tester) async {
+      final upload = Completer<List<WarehousePhotoModel>>();
+      final repository = _FakeWarehouseRepository(
+        summary: _summaryWithMovementQuantity(
+          12,
+          photos: [firstPhoto, retainedPhoto],
+        ),
+      )..movementPhotoUpload = upload;
+      await _pumpWarehouseScreen(
+        tester,
+        repository: repository,
+        mediaPicker: _FakeMediaPicker(galleryPaths: const ['/tmp/gallery.jpg']),
+        auth: _PhotoAuthNotifier(),
+      );
+      final galleryButton = find.text('Галерея (2)');
+      await _ensureVisible(tester, galleryButton);
+      await tester.tap(galleryButton);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.delete_outline).first);
+      await tester.pumpAndSettle();
+      expect(repository.deletedMovementPhotos, [(10, 1)]);
+      expect(find.text('Фотографий: 1 из 4'), findsOneWidget);
+
+      await tester.tap(find.text('Галерея'));
+      await tester.pumpAndSettle();
+      upload.complete([firstPhoto, uploadedPhoto]);
+      await tester.pumpAndSettle();
+      final galleryImages = tester
+          .widgetList<Image>(
+            find.descendant(
+              of: find.byType(GridView),
+              matching: find.byType(Image),
+            ),
+          )
+          .map((image) => (image.image as NetworkImage).url);
+      expect(galleryImages, [retainedPhoto.url, uploadedPhoto.url]);
+    },
+  );
+
+  testWidgets('ответ загрузки скрыт после смены пользователя и организации', (
+    tester,
+  ) async {
+    final upload = Completer<List<WarehousePhotoModel>>();
+    final repository = _FakeWarehouseRepository()..movementPhotoUpload = upload;
+    final auth = _PhotoAuthNotifier();
+    await _pumpWarehouseScreen(
+      tester,
+      repository: repository,
+      mediaPicker: _FakeMediaPicker(galleryPaths: const ['/tmp/gallery.jpg']),
+      auth: auth,
+    );
+    final galleryButton = find.text('Открыть галерею');
+    await _ensureVisible(tester, galleryButton);
+    await tester.tap(galleryButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Галерея'));
+    await tester.pumpAndSettle();
+    auth.changeOwner();
+    upload.complete([uploadedPhoto]);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(GridView), findsNothing);
+    expect(find.text('Фотографий: 1 из 4'), findsNothing);
+  });
+
   testWidgets(
     'searches warehouse balances after debounce and clears the filter',
     (tester) async {
@@ -941,6 +1071,7 @@ Future<void> _pumpWarehouseScreen(
   double textScale = 1,
   bool canWriteOff = false,
   Set<String> permissions = const <String>{},
+  _PhotoAuthNotifier? auth,
 }) async {
   final grants = <String>{
     ...permissions,
@@ -949,6 +1080,7 @@ Future<void> _pumpWarehouseScreen(
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
+        if (auth != null) authProvider.overrideWith((ref) => auth),
         warehouseRepositoryProvider.overrideWithValue(repository),
         warehouseMediaPickerProvider.overrideWithValue(mediaPicker),
         warehouseProvider.overrideWith(

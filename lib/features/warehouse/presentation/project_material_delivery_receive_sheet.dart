@@ -76,15 +76,16 @@ class _ProjectMaterialDeliveryReceiveSheetState
             : ref.read(
               incomingControlReceivingReferencesProvider(delivery.projectId!),
             );
-    if (references != null && !references.hasValue) {
+    if (!references.canSubmitReceiving) {
       AppErrorNotice.show(
         context,
-        references.error ?? 'Дождитесь загрузки правил входного контроля.',
+        references?.error ??
+            'Обновите правила входного контроля перед приёмкой.',
       );
       return;
     }
     Map<String, dynamic>? incomingControl;
-    if (references?.valueOrNull?.enabled == true) {
+    if (references.receivingReferences?.enabled == true) {
       try {
         incomingControl = {
           ..._controlKey.currentState!.payload(),
@@ -191,7 +192,7 @@ class _ProjectMaterialDeliveryReceiveSheetState
             : ref.watch(
               incomingControlReceivingReferencesProvider(delivery.projectId!),
             );
-    final control = references?.valueOrNull;
+    final control = references.receivingReferences;
 
     return SingleChildScrollView(
       padding: EdgeInsets.fromLTRB(
@@ -249,20 +250,15 @@ class _ProjectMaterialDeliveryReceiveSheetState
           ],
           const SizedBox(height: 16),
           if (references?.isLoading == true) const LinearProgressIndicator(),
-          if (references?.hasError == true) ...[
-            const Text(
-              'Не удалось проверить правила входного контроля. Обновите данные перед приёмкой.',
-            ),
-            TextButton(
-              onPressed:
-                  () => ref.invalidate(
-                    incomingControlReceivingReferencesProvider(
-                      delivery.projectId!,
-                    ),
+          IncomingControlReceivingNotice(
+            references: references,
+            onRetry:
+                () => ref.invalidate(
+                  incomingControlReceivingReferencesProvider(
+                    delivery.projectId!,
                   ),
-              child: const Text('Повторить'),
-            ),
-          ],
+                ),
+          ),
           if (control?.enabled == true)
             IncomingControlFields(
               key: _controlKey,
@@ -333,7 +329,7 @@ class _ProjectMaterialDeliveryReceiveSheetState
             width: double.infinity,
             child: FilledButton.icon(
               onPressed:
-                  _submitting || (references != null && !references.hasValue)
+                  _submitting || !references.canSubmitReceiving
                       ? null
                       : _submit,
               icon: const Icon(Icons.check_circle_outline),
