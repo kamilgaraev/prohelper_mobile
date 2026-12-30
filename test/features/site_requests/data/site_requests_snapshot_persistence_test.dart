@@ -150,6 +150,11 @@ void main() {
         search: 'FINAL',
       );
       final offlineCleared = await adapter.load(online: false, projectId: 52);
+      final surname = await adapter.load(
+        online: false,
+        projectId: 52,
+        search: 'лосЕв',
+      );
       final offlineDetail = await adapter.loadDetail(
         online: false,
         requestId: 577,
@@ -168,6 +173,10 @@ void main() {
 
       expect(offlineSearch.data?.single.status, 'cancelled');
       expect(offlineAlternateFilter.data?.single.status, 'cancelled');
+      expect(surname.data?.single.serverId, 577);
+      expect(surname.data?.single.status, 'cancelled');
+      expect(surname.pulledAt, isNotNull);
+      expect(surname.pulledAt, offlineCleared.pulledAt);
       expect(offlineCleared.data, hasLength(9));
       expect(offlineCleared.data!.map((request) => request.serverId), [
         569,
@@ -266,6 +275,7 @@ class _PersistedSnapshotRepository extends SiteRequestsRepository {
             ..._qaRequest,
             'id': id,
             'title': id == 577 ? 'QA_FINAL_IN' : 'Заявка $id',
+            if (id != 577) 'assigned_user': null,
           },
       ];
     }
@@ -286,6 +296,7 @@ final _qaRequest = <String, dynamic>{
   'id': 577,
   'project_id': 52,
   'title': 'QA_FINAL_IN',
+  'assigned_user': {'id': 42, 'name': 'Михаил Лосев'},
   'status': 'draft',
   'status_label': 'Черновик',
   'priority': 'medium',

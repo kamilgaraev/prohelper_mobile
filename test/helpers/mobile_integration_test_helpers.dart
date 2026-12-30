@@ -17,6 +17,7 @@ import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_store.dart';
 import 'package:prohelpers_mobile/core/theme/pro_theme.dart';
 import 'package:prohelpers_mobile/features/auth/data/auth_repository.dart';
+import 'package:prohelpers_mobile/features/auth/data/auth_session_identity.dart';
 import 'package:prohelpers_mobile/features/auth/data/user_model.dart';
 import 'package:prohelpers_mobile/features/auth/domain/auth_provider.dart';
 import 'package:prohelpers_mobile/features/dashboard/data/dashboard_repository.dart';
@@ -223,8 +224,12 @@ class TestAuthNotifier extends AuthNotifier {
     required User user,
     required MemorySecureStorageService storage,
     required bool authenticated,
+    AuthSessionIdentity? sessionIdentity,
   }) : super(TestAuthRepository(user, storage), storage) {
-    state = authenticated ? AuthAuthenticated(user) : AuthUnauthenticated();
+    state =
+        authenticated
+            ? AuthAuthenticated(user, sessionIdentity: sessionIdentity)
+            : AuthUnauthenticated();
   }
 
   @override
@@ -373,6 +378,7 @@ class TestNotificationsRepository extends NotificationsRepository {
 List<Override> mostCoreOverrides({
   MemorySecureStorageService? storage,
   bool authenticated = true,
+  AuthSessionIdentity? sessionIdentity,
   User? user,
   List<Project>? projects,
   Project? selectedProject,
@@ -408,6 +414,7 @@ List<Override> mostCoreOverrides({
         user: resolvedUser,
         storage: resolvedStorage,
         authenticated: authenticated,
+        sessionIdentity: sessionIdentity,
       ),
     ),
     projectsProvider.overrideWith(

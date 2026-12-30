@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
+import 'package:prohelpers_mobile/core/storage/entity_snapshot_service.dart';
+import 'package:prohelpers_mobile/core/storage/entity_snapshot_store.dart';
 import 'package:prohelpers_mobile/core/widgets/pro_card.dart';
 import 'package:prohelpers_mobile/features/knowledge_hub/data/knowledge_hub_repository.dart';
 import 'package:prohelpers_mobile/features/knowledge_hub/domain/knowledge_hub_provider.dart';
@@ -17,6 +19,53 @@ import 'package:prohelpers_mobile/features/site_requests/domain/site_requests_pr
 import 'package:prohelpers_mobile/features/site_requests/domain/site_requests_scope.dart';
 import 'package:prohelpers_mobile/features/site_requests/presentation/screens/site_request_form_screen.dart';
 import 'package:prohelpers_mobile/features/site_requests/presentation/screens/site_requests_screen.dart';
+
+import 'package:prohelpers_mobile/features/site_requests/data/site_requests_snapshot_adapter.dart';
+import '../../../helpers/memory_entity_snapshot_store.dart';
+
+class _CachedSearchRepository extends SiteRequestsRepository {
+  _CachedSearchRepository() : super(Dio());
+
+  final reply = Completer<List<Map<String, dynamic>>>();
+  bool waitForNetwork = false;
+
+  Map<String, dynamic> row(int id, String surname) => {
+    'id': id,
+    'project_id': 15,
+    'title': 'Заявка на щебень №$id',
+    'assigned_to': id + 20,
+    'assigned_user': {'id': id + 20, 'name': surname},
+    'status': 'pending',
+    'status_label': 'На согласовании',
+    'priority': 'medium',
+    'priority_label': 'Средний',
+    'request_type': 'material_request',
+    'request_type_label': 'Материалы',
+    'created_at': '2026-03-14T10:00:00Z',
+  };
+
+  @override
+  Future<List<Map<String, dynamic>>> fetchSiteRequestPayloads({
+    int page = 1,
+    int perPage = 20,
+    String? status,
+    int? projectId,
+    String? search,
+    bool urgentOnly = false,
+    int? assignedUserId,
+    String? requestType,
+    DateTime? requiredFrom,
+    DateTime? requiredTo,
+    SiteRequestsScope scope = SiteRequestsScope.own,
+  }) async {
+    if (waitForNetwork) return reply.future;
+    return [
+      row(1, 'Лосев Андрей'),
+      row(2, 'Вадим Лосев'),
+      row(3, 'Олег Берестов'),
+    ];
+  }
+}
 
 class _FakeProjectsRepository extends ProjectsRepository {
   _FakeProjectsRepository() : super(Dio());
@@ -78,6 +127,7 @@ class _SearchFlowSiteRequestsRepository extends SiteRequestsRepository {
   final bool offlineSearch;
   final bool delaySearch;
   final searches = <String?>[];
+  final firstPageQueries = <String?>[];
   final delayedSearch = Completer<List<SiteRequestModel>>();
 
   @override
@@ -95,6 +145,7 @@ class _SearchFlowSiteRequestsRepository extends SiteRequestsRepository {
     SiteRequestsScope scope = SiteRequestsScope.own,
   }) {
     searches.add(search);
+    if (page == 1) firstPageQueries.add(search);
     if (search == null) {
       return Future.value(requests);
     }
@@ -271,7 +322,8 @@ void main() {
   }
 
   Widget createSearchFlowWidget(
-    _SearchFlowSiteRequestsRepository repository, {
+    SiteRequestsRepository repository, {
+    SiteRequestsSnapshotAdapter? adapter,
     bool tickersEnabled = false,
   }) {
     return ProviderScope(
@@ -287,7 +339,11 @@ void main() {
           ),
         ),
         siteRequestsProvider.overrideWith(
-          (ref) => SiteRequestsNotifier(repository, initialProjectId: 15),
+          (ref) => SiteRequestsNotifier(
+            repository,
+            initialProjectId: 15,
+            snapshotAdapter: adapter,
+          ),
         ),
       ],
       child: TickerMode(
@@ -494,6 +550,96 @@ void main() {
     expect(find.byTooltip('Новая заявка'), findsNothing);
   });
 
+  testWidgets(
+    'при ожидании сети видны дата кеша и оба однофамильца, затем актуальное назначение',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 1800);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final repository = _CachedSearchRepository();
+      final adapter = SiteRequestsSnapshotAdapter(
+        repository: repository,
+        snapshots: Future.value(
+          EntitySnapshotService(
+            store: MemoryEntitySnapshotStore(),
+            resolveOwner: () => const EntitySnapshotOwner(userId: 7, orgId: 10),
+          ),
+        ),
+      );
+      await adapter.load(online: true, projectId: 15);
+      repository.waitForNetwork = true;
+      await tester.pumpWidget(
+        createSearchFlowWidget(repository, adapter: adapter),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(find.text('Сохранённые данные'), findsOneWidget);
+      expect(
+        find.textContaining(RegExp(r'\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}')),
+        findsWidgets,
+      );
+      await tester.enterText(find.byType(TextField).first, 'лОсЕв');
+      await tester.pump();
+      expect(find.text('Найдено: 2 из 3'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 355));
+      await tester.pump();
+      expect(find.text('Заявка на щебень №1'), findsOneWidget);
+      expect(find.text('Заявка на щебень №2'), findsOneWidget);
+      expect(find.text('Заявка на щебень №3'), findsNothing);
+      repository.reply.complete([repository.row(2, 'Вадим Лосев')]);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(find.text('Сохранённые данные'), findsNothing);
+      expect(find.text('Заявка на щебень №1'), findsNothing);
+      expect(find.text('Заявка на щебень №2'), findsOneWidget);
+      expect(find.text('Найдено: 1 из 1'), findsOneWidget);
+      expect(find.textContaining('С сервера ·'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'при возврате поиск и срочность соответствуют запросу текущего объекта',
+    (tester) async {
+      final notifier = _FakeSiteRequestsNotifier(
+        requests: _requests,
+        scope: SiteRequestsScope.all,
+      );
+      notifier.setSearchFilter('бетон');
+      notifier.setUrgentFilter(true);
+      await tester.pumpWidget(
+        createWidget(scope: SiteRequestsScope.all, requestsNotifier: notifier),
+      );
+      await tester.pump();
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        'бетон',
+      );
+      expect(find.byTooltip('Очистить поиск'), findsOneWidget);
+      await tester.tap(find.byTooltip('Очистить поиск'));
+      await tester.pump(const Duration(milliseconds: 355));
+      expect(find.text('Найдено: 1 из 3'), findsOneWidget);
+    },
+  );
+
+  testWidgets('возврат из заявки перечитывает текущий запрос', (tester) async {
+    final repository = _SearchFlowSiteRequestsRepository(_requests);
+    await tester.pumpWidget(createSearchFlowWidget(repository));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.enterText(find.byType(TextField).first, 'бетон');
+    await tester.pump(const Duration(milliseconds: 355));
+    await tester.pump();
+    final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+    await tester.ensureVisible(find.text('Срочно нужен бетон'));
+    await tester.tap(find.text('Срочно нужен бетон'));
+    expect(navigator.canPop(), isTrue);
+    navigator.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(repository.firstPageQueries, [null, 'бетон', 'бетон']);
+  });
+
   testWidgets('поле поиска и клавиатура остаются при медленном пустом ответе', (
     tester,
   ) async {
@@ -524,6 +670,8 @@ void main() {
 
     expect(find.byType(TextField), findsOneWidget);
     expect(find.byTooltip('Очистить поиск'), findsOneWidget);
+    expect(find.text('По фильтру ничего не найдено'), findsOneWidget);
+    expect(find.text('Заявок пока нет'), findsNothing);
   });
 
   testWidgets('поиск и создание остаются доступны над клавиатурой', (

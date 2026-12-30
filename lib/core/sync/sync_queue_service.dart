@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 
 import '../network/api_exception.dart';
+import '../network/mobile_api_response.dart';
 import 'field_attachment_contract.dart';
 import 'queued_sync_operation.dart';
 import 'sync_queue_draft.dart';
@@ -65,6 +66,15 @@ class SyncQueueProcessResult {
   final int blockedCount;
 }
 
+typedef SiteRequestAttachmentDelivery =
+    ({
+      int operationId,
+      int requestId,
+      int? projectId,
+      int? fileId,
+      String? name,
+    });
+
 class SyncQueueService {
   SyncQueueService({
     required SyncQueueStore store,
@@ -121,12 +131,81 @@ class SyncQueueService {
   _deleteQueuedAttachment;
   final Future<bool> Function()? _verifyOnline;
   final StreamController<int> _changes = StreamController<int>.broadcast();
+  final _siteRequestAttachmentHistory =
+      <int, ({String scope, SiteRequestAttachmentDelivery delivery})>{};
   var _changeVersion = 0;
   Future<SyncQueueProcessResult>? _processing;
 
   String? get currentScope => _currentScope?.call();
   bool get requiresScope => _currentScope != null;
   Stream<int> get changes => _changes.stream;
+
+  List<SiteRequestAttachmentDelivery> siteRequestAttachmentDeliveries({
+    required String scope,
+    required int requestId,
+    required int? projectId,
+  }) {
+    if (scope != currentScope) return const [];
+    return [
+      for (final entry in _siteRequestAttachmentHistory.values)
+        if (entry.scope == scope &&
+            entry.delivery.requestId == requestId &&
+            (entry.delivery.projectId == null ||
+                entry.delivery.projectId == projectId))
+          entry.delivery,
+    ];
+  }
+
+  void forgetSiteRequestAttachment({
+    required String scope,
+    required int requestId,
+    required int fileId,
+  }) {
+    if (scope != currentScope) return;
+    _siteRequestAttachmentHistory.removeWhere(
+      (_, entry) =>
+          entry.scope == scope &&
+          entry.delivery.requestId == requestId &&
+          entry.delivery.fileId == fileId,
+    );
+    _changes.add(++_changeVersion);
+  }
+
+  void _rememberSiteRequestAttachment(
+    QueuedSyncOperation operation,
+    String? scope, {
+    int? fileId,
+    String? name,
+  }) {
+    if (scope == null ||
+        scope != currentScope ||
+        operation.payload['queue_scope'] != scope ||
+        operation.operationType != 'upload_site_request_file' ||
+        !matchesStandaloneAttachmentEndpoint(operation)) {
+      return;
+    }
+    final requestId = int.tryParse(operation.endpoint.split('/')[2]);
+    if (requestId == null) return;
+    final filename = name ?? operation.attachments.singleOrNull?.filename;
+    _siteRequestAttachmentHistory[operation.id] = (
+      scope: scope,
+      delivery: (
+        operationId: operation.id,
+        requestId: requestId,
+        projectId: int.tryParse(
+          '${operation.payload['queue_project_id'] ?? ''}',
+        ),
+        fileId: fileId,
+        name: filename?.replaceAll(r'\', '/').split('/').last,
+      ),
+    );
+    if (_siteRequestAttachmentHistory.length > 100) {
+      _siteRequestAttachmentHistory.remove(
+        _siteRequestAttachmentHistory.keys.first,
+      );
+    }
+    _changes.add(++_changeVersion);
+  }
 
   Future<QueuedSyncOperation> _save(QueuedSyncOperation operation) async {
     final stored = await _store.put(operation);
@@ -281,6 +360,7 @@ class SyncQueueService {
     }
 
     await _deleteOperation(id);
+    _rememberSiteRequestAttachment(operation, scope);
     return true;
   }
 
@@ -299,6 +379,10 @@ class SyncQueueService {
         await processing;
       } catch (_) {}
     }
+    _siteRequestAttachmentHistory.removeWhere(
+      (_, entry) => entry.scope == ownerIdentity,
+    );
+    _changes.add(++_changeVersion);
     for (final operation in await _store.all()) {
       if (operation.payload['queue_scope']?.toString() == ownerIdentity) {
         await _deleteOperation(operation.id);
@@ -1136,6 +1220,18 @@ class SyncQueueService {
         if (status == 'draft') {
           await _advanceJournalToSubmit(operation, id);
           return _retryOperation(operation, verifiedScope: verifiedScope);
+        }
+      }
+      if (photo && operation.operationType == 'upload_site_request_file') {
+        final file = MobileApiResponse.dataMap(response.data);
+        final fileId = int.tryParse(file['id'].toString());
+        if (fileId != null && fileId > 0) {
+          _rememberSiteRequestAttachment(
+            operation,
+            verifiedScope,
+            fileId: fileId,
+            name: file['name']?.toString(),
+          );
         }
       }
       await _remove(operation.id);

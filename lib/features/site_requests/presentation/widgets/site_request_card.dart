@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:prohelpers_mobile/core/theme/app_colors.dart';
+import 'package:prohelpers_mobile/core/design/pro_status.dart';
 import 'package:prohelpers_mobile/core/theme/app_typography.dart';
 import 'package:prohelpers_mobile/core/widgets/pro_card.dart';
 import 'package:prohelpers_mobile/features/site_requests/data/site_request_model.dart';
@@ -13,6 +13,7 @@ class SiteRequestCard extends StatelessWidget {
     this.onPrimaryAction,
     this.secondaryActionLabel,
     this.onSecondaryAction,
+    this.showWorkflowActions = true,
   });
 
   final SiteRequestModel request;
@@ -21,13 +22,17 @@ class SiteRequestCard extends StatelessWidget {
   final VoidCallback? onPrimaryAction;
   final String? secondaryActionLabel;
   final VoidCallback? onSecondaryAction;
+  final bool showWorkflowActions;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final statusColor = _getStatusColor(request.status);
-    final priorityColor = _getPriorityColor(request.priority);
-    final hasAttention = _needsAttention(request);
+    final statusColor = proStatusStyle(context, _statusTone(request.status));
+    final priorityColor =
+        proStatusStyle(context, _priorityTone(request.priority)).foreground;
+    final deliveryLabel = _deliveryLabel(request.deliverySummary);
+    final primaryLabel = showWorkflowActions ? primaryActionLabel : null;
+    final secondaryLabel = showWorkflowActions ? secondaryActionLabel : null;
 
     return ProCard(
       onTap: onTap,
@@ -52,7 +57,7 @@ class SiteRequestCard extends StatelessWidget {
             spacing: 8,
             runSpacing: 8,
             children: [
-              _StatusBadge(label: _statusLabel(request), color: statusColor),
+              _StatusBadge(label: _statusLabel(request), style: statusColor),
               _MetaBadge(
                 icon: Icons.category_outlined,
                 label: _requestTypeLabel(request),
@@ -67,10 +72,14 @@ class SiteRequestCard extends StatelessWidget {
                   icon: Icons.schedule_outlined,
                   label: _formatDate(request.createdAt!),
                 ),
-              if ((request.assignedUserName ?? '').trim().isNotEmpty)
+              _MetaBadge(
+                icon: Icons.person_outline_rounded,
+                label: _assigneeLabel(request),
+              ),
+              if (deliveryLabel != null)
                 _MetaBadge(
-                  icon: Icons.person_outline_rounded,
-                  label: request.assignedUserName!,
+                  icon: Icons.local_shipping_outlined,
+                  label: deliveryLabel,
                 ),
               if (request.groupRequestCount > 1)
                 _MetaBadge(
@@ -79,48 +88,28 @@ class SiteRequestCard extends StatelessWidget {
                 ),
             ],
           ),
-          const SizedBox(height: 14),
-          if (hasAttention)
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              decoration: BoxDecoration(
-                color: priorityColor.withValues(alpha: 0.08),
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: Text(
-                _attentionText(request),
-                style: AppTypography.bodyMedium(
-                  context,
-                ).copyWith(color: priorityColor, fontWeight: FontWeight.w700),
-              ),
-            )
-          else
-            Text(
-              'Заявка не требует срочного вмешательства.',
-              style: AppTypography.caption(
-                context,
-              ).copyWith(color: theme.colorScheme.onSurfaceVariant),
-            ),
-          if (primaryActionLabel != null || secondaryActionLabel != null) ...[
-            const SizedBox(height: 14),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                if (primaryActionLabel != null)
-                  FilledButton.tonal(
-                    onPressed: onPrimaryAction,
-                    child: Text(primaryActionLabel!),
-                  ),
-                if (secondaryActionLabel != null)
-                  OutlinedButton(
-                    onPressed: onSecondaryAction,
-                    child: Text(secondaryActionLabel!),
-                  ),
-              ],
-            ),
-          ],
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (primaryLabel != null)
+                FilledButton.tonal(
+                  onPressed: onPrimaryAction,
+                  child: Text(primaryLabel),
+                ),
+              if (secondaryLabel != null)
+                OutlinedButton(
+                  onPressed: onSecondaryAction,
+                  child: Text(secondaryLabel),
+                ),
+              if (primaryLabel == null && secondaryLabel == null)
+                TextButton(
+                  onPressed: onTap,
+                  child: const Text('Открыть заявку'),
+                ),
+            ],
+          ),
         ],
       ),
     );
@@ -206,62 +195,48 @@ class SiteRequestCard extends StatelessWidget {
       'completed' => 'Закрыта',
       'cancelled' => 'Отменена',
       'rejected' => 'Отклонена',
-      _ => request.status,
+      'on_hold' => 'Приостановлена',
+      _ => 'Статус не указан',
     };
   }
 
-  String _attentionText(SiteRequestModel request) {
-    if (_isUrgentRequest(request)) {
-      return 'Срочная заявка: нужен быстрый ответ по исполнению.';
+  String _assigneeLabel(SiteRequestModel request) {
+    final name = request.assignedUserName?.trim();
+    if (name != null && name.isNotEmpty) {
+      return 'Адресат: $name';
     }
 
-    return switch (request.status.trim().toLowerCase()) {
-      'pending' || 'in_review' => 'Ожидает согласования или проверки.',
-      'approved' => 'Уже согласована и должна уйти в работу.',
-      'in_progress' => 'Исполнение уже началось.',
-      'fulfilled' => 'Нужно подтвердить получение или закрытие.',
-      _ => 'Статус заявки требует внимания.',
+    return request.assignedUserId == null
+        ? 'Адресат не назначен'
+        : 'Адресат назначен, имя недоступно';
+  }
+
+  String? _deliveryLabel(SiteRequestDeliverySummary? delivery) {
+    return switch (delivery?.status) {
+      'partially_delivered' => 'Последняя поставка доставлена частично',
+      'delivered' => 'Последняя поставка доставлена',
+      'accepted' => 'Последняя поставка принята на объекте',
+      _ => null,
     };
   }
 
-  Color _getStatusColor(String status) {
+  ProStatusTone _statusTone(String status) {
     return switch (status.trim().toLowerCase()) {
-      'draft' => AppColors.textSecondary,
-      'pending' => AppColors.warning,
-      'in_review' => AppColors.primary,
-      'approved' => AppColors.primary,
-      'in_progress' => AppColors.secondary,
-      'fulfilled' => AppColors.success,
-      'completed' => AppColors.success,
-      'on_hold' => AppColors.warning,
-      'cancelled' || 'rejected' => AppColors.error,
-      _ => AppColors.textSecondary,
+      'pending' || 'on_hold' => ProStatusTone.warning,
+      'in_review' || 'approved' || 'in_progress' => ProStatusTone.info,
+      'fulfilled' || 'completed' => ProStatusTone.success,
+      'cancelled' || 'rejected' => ProStatusTone.danger,
+      _ => ProStatusTone.neutral,
     };
   }
 
-  Color _getPriorityColor(String priority) {
+  ProStatusTone _priorityTone(String priority) {
     return switch (priority.trim().toLowerCase()) {
-      'high' || 'urgent' => AppColors.error,
-      'medium' => AppColors.warning,
-      'normal' => AppColors.textSecondary,
-      'low' => AppColors.success,
-      _ => AppColors.textSecondary,
+      'high' || 'urgent' => ProStatusTone.danger,
+      'medium' => ProStatusTone.warning,
+      'low' => ProStatusTone.success,
+      _ => ProStatusTone.neutral,
     };
-  }
-
-  bool _needsAttention(SiteRequestModel request) {
-    final status = request.status.trim().toLowerCase();
-    return _isUrgentRequest(request) ||
-        status == 'pending' ||
-        status == 'in_review' ||
-        status == 'approved' ||
-        status == 'in_progress' ||
-        status == 'fulfilled';
-  }
-
-  bool _isUrgentRequest(SiteRequestModel request) {
-    final priority = request.priority.trim().toLowerCase();
-    return priority == 'high' || priority == 'urgent';
   }
 
   String _formatQuantity(double value) {
@@ -276,25 +251,25 @@ class SiteRequestCard extends StatelessWidget {
 }
 
 class _StatusBadge extends StatelessWidget {
-  const _StatusBadge({required this.label, required this.color});
+  const _StatusBadge({required this.label, required this.style});
 
   final String label;
-  final Color color;
+  final ProStatusStyle style;
 
   @override
   Widget build(BuildContext context) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.1),
+        color: style.background,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: color.withValues(alpha: 0.2)),
+        border: Border.all(color: style.border),
       ),
       child: Text(
         label,
         style: AppTypography.caption(
           context,
-        ).copyWith(color: color, fontWeight: FontWeight.bold),
+        ).copyWith(color: style.foreground, fontWeight: FontWeight.bold),
       ),
     );
   }

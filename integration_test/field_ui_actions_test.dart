@@ -6,6 +6,7 @@ import 'package:image_picker_platform_interface/image_picker_platform_interface.
 import 'package:integration_test/integration_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
+import 'package:prohelpers_mobile/features/auth/data/auth_session_identity.dart';
 import 'package:prohelpers_mobile/features/construction_journal/data/construction_journal_repository.dart';
 import 'package:prohelpers_mobile/features/construction_journal/presentation/journal_entry_form_screen.dart';
 import 'package:prohelpers_mobile/features/production_labor/data/production_labor_model.dart';
@@ -39,7 +40,15 @@ void main() {
       tester,
       const SiteRequestDetailScreen(id: 1001),
       overrides: [
-        ...mostCoreOverrides(selectedProject: MostTestData.project()),
+        ...mostCoreOverrides(
+          selectedProject: MostTestData.project(),
+          isolateLocalStorage: true,
+          sessionIdentity: const AuthSessionIdentity(
+            userId: 1,
+            organizationId: 10,
+            sessionId: 'site-request-photo',
+          ),
+        ),
         siteRequestsRepositoryProvider.overrideWithValue(repository),
         siteRequestDetailProvider.overrideWith(
           (ref, id) => SiteRequestDetailNotifier(repository, ref, id),
@@ -53,6 +62,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(repository.uploadedRequestId, 1001);
+    expect(repository.uploadedProjectId, 15);
     expect(repository.uploadedPath, '/tmp/site-request-photo.jpg');
     expect(find.text('site-request-photo.jpg'), findsOneWidget);
   });
@@ -239,6 +249,7 @@ class _SiteRequestRepository extends SiteRequestsRepository {
   _SiteRequestRepository() : super(Dio());
 
   int? uploadedRequestId;
+  int? uploadedProjectId;
   String? uploadedPath;
   List<Map<String, dynamic>> _files = const [];
 
@@ -261,8 +272,9 @@ class _SiteRequestRepository extends SiteRequestsRepository {
   Future<List<Map<String, dynamic>>> fetchFiles(int requestId) async => _files;
 
   @override
-  Future<void> uploadFile(int requestId, String path) async {
+  Future<void> uploadFile(int requestId, String path, {int? projectId}) async {
     uploadedRequestId = requestId;
+    uploadedProjectId = projectId;
     uploadedPath = path;
     _files = [
       {

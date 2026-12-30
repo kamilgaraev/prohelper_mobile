@@ -15,6 +15,7 @@ import 'package:prohelpers_mobile/core/widgets/pro_status_banner.dart';
 import 'package:prohelpers_mobile/features/knowledge_hub/presentation/widgets/knowledge_context_help_button.dart';
 import 'package:prohelpers_mobile/features/projects/domain/projects_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/data/site_request_model.dart';
+import 'package:prohelpers_mobile/features/site_requests/data/site_request_search.dart';
 import 'package:prohelpers_mobile/features/site_requests/domain/site_requests_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/domain/site_requests_scope.dart';
 import 'package:prohelpers_mobile/features/site_requests/presentation/screens/site_request_detail_screen.dart';
@@ -53,10 +54,18 @@ class _SiteRequestsScreenState extends ConsumerState<SiteRequestsScreen> {
   @override
   void initState() {
     super.initState();
+    final initial = ref.read(siteRequestsProvider);
+    final projectId = ref.read(projectsProvider).selectedProject?.serverId;
+    if (initial.scope == widget.scope && initial.projectFilter == projectId) {
+      _searchQuery = initial.searchFilter ?? '';
+      _searchController.text = _searchQuery;
+      if (initial.urgentOnly) _selectedFilter = _RequestFilter.urgent;
+    }
     _scrollController.addListener(_onScroll);
     _searchController.addListener(_handleSearchChanged);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       final notifier = ref.read(siteRequestsProvider.notifier);
       final selectedProject = ref.read(projectsProvider).selectedProject;
       notifier.syncScope(widget.scope);
@@ -99,6 +108,23 @@ class _SiteRequestsScreenState extends ConsumerState<SiteRequestsScreen> {
         _scrollController.position.maxScrollExtent - 200) {
       ref.read(siteRequestsProvider.notifier).loadRequests();
     }
+  }
+
+  Future<void> _openRequest(SiteRequestModel request) async {
+    final notifier = ref.read(siteRequestsProvider.notifier);
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => SiteRequestDetailScreen(id: request.serverId),
+      ),
+    );
+    if (!mounted) return;
+    final selectedId = ref.read(projectsProvider).selectedProject?.serverId;
+    if (!identical(notifier, ref.read(siteRequestsProvider.notifier)) ||
+        selectedId != request.projectId ||
+        ref.read(siteRequestsProvider).scope != widget.scope) {
+      return;
+    }
+    await notifier.loadRequests(refresh: true);
   }
 
   Future<void> _changeRequestStatus(
@@ -177,7 +203,7 @@ class _SiteRequestsScreenState extends ConsumerState<SiteRequestsScreen> {
             .where(
               (request) =>
                   _matchesFilter(request, _selectedFilter, widget.scope) &&
-                  _matchesSearch(request, _searchQuery),
+                  matchesSiteRequestSearch(request, _searchQuery),
             )
             .toList()
           ..sort(_compareRequests);
@@ -214,6 +240,10 @@ class _SiteRequestsScreenState extends ConsumerState<SiteRequestsScreen> {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _contextSyncScheduled = false;
         if (!mounted) return;
+        _searchDebounce?.cancel();
+        _searchQuery = '';
+        _searchController.clear();
+        _selectedFilter = _RequestFilter.all;
         final notifier = ref.read(siteRequestsProvider.notifier);
         notifier.syncScope(widget.scope);
         notifier.syncProject(
@@ -302,7 +332,10 @@ class _SiteRequestsScreenState extends ConsumerState<SiteRequestsScreen> {
                     sliver: SliverToBoxAdapter(
                       child: ProStatusBanner(
                         title: 'Сохранённые данные',
-                        description: 'Данные с устройства.',
+                        description: _savedListDescription(
+                          state.pulledAt,
+                          state.isLoading,
+                        ),
                         tone: ProStatusTone.info,
                       ),
                     ),
@@ -314,6 +347,12 @@ class _SiteRequestsScreenState extends ConsumerState<SiteRequestsScreen> {
                       child: _RequestsOperationalBanner(
                         scope: widget.scope,
                         totalCount: state.requests.length,
+                        serverTime:
+                            state.fromCache ||
+                                    state.hasDirtyLocal ||
+                                    state.error != null
+                                ? null
+                                : _listTime(state.pulledAt),
                         pendingCount: pendingCount,
                         inReviewCount: inReviewCount,
                         urgentCount: urgentCount,
@@ -406,7 +445,10 @@ class _SiteRequestsScreenState extends ConsumerState<SiteRequestsScreen> {
                       ),
                     ),
                   )
-                else if (state.requests.isEmpty && !state.isLoading)
+                else if (state.requests.isEmpty &&
+                    !state.isLoading &&
+                    _searchQuery.isEmpty &&
+                    _selectedFilter == _RequestFilter.all)
                   SliverFillRemaining(
                     child: AppEmptyState(
                       icon:
@@ -442,6 +484,12 @@ class _SiteRequestsScreenState extends ConsumerState<SiteRequestsScreen> {
                           padding: const EdgeInsets.only(bottom: 16),
                           child: SiteRequestCard(
                             request: request,
+                            showWorkflowActions:
+                                !state.fromCache &&
+                                !state.permissionDenied &&
+                                !state.isLoading &&
+                                !state.hasDirtyLocal &&
+                                state.error == null,
                             primaryActionLabel: _primaryActionLabel(
                               request,
                               widget.scope,
@@ -460,16 +508,7 @@ class _SiteRequestsScreenState extends ConsumerState<SiteRequestsScreen> {
                               request,
                               _secondaryActionStatus(request, widget.scope),
                             ),
-                            onTap: () {
-                              Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder:
-                                      (_) => SiteRequestDetailScreen(
-                                        id: request.serverId,
-                                      ),
-                                ),
-                              );
-                            },
+                            onTap: () => _openRequest(request),
                           ),
                         );
                       }, childCount: filteredRequests.length),
@@ -494,30 +533,13 @@ class _SiteRequestsScreenState extends ConsumerState<SiteRequestsScreen> {
     );
   }
 
-  bool _matchesSearch(SiteRequestModel request, String query) {
-    if (query.isEmpty) {
-      return true;
-    }
-
-    final normalizedQuery = query.toLowerCase();
-    final haystack =
-        [
-          request.title,
-          request.description ?? '',
-          request.notes ?? '',
-          request.projectName ?? '',
-          request.userName ?? '',
-          request.assignedUserName ?? '',
-          request.groupTitle ?? '',
-          request.materialName ?? '',
-          request.requestTypeLabel ?? request.requestType,
-          request.statusLabel ?? request.status,
-          request.priorityLabel ?? request.priority,
-          request.personnelTypeLabel ?? '',
-          request.equipmentTypeLabel ?? request.equipmentType ?? '',
-        ].join(' ').toLowerCase();
-
-    return haystack.contains(normalizedQuery);
+  String _savedListDescription(DateTime? pulledAt, bool updating) {
+    final date = _listTime(pulledAt);
+    final time =
+        date == null ? 'Время обновления неизвестно.' : 'Обновлено $date.';
+    return updating
+        ? 'На устройстве. $time Проверяем изменения на сервере.'
+        : 'На устройстве. $time Поиск только по сохранённым заявкам.';
   }
 }
 
@@ -663,7 +685,7 @@ String? _primaryActionLabel(SiteRequestModel request, SiteRequestsScope scope) {
     return null;
   }
 
-  return _actionLabel(actions.first);
+  return _actionLabel(actions.first, request.status);
 }
 
 String? _secondaryActionLabel(
@@ -675,7 +697,7 @@ String? _secondaryActionLabel(
     return null;
   }
 
-  return _actionLabel(actions[1]);
+  return _actionLabel(actions[1], request.status);
 }
 
 String? _primaryActionStatus(
@@ -726,26 +748,35 @@ List<SiteRequestTransition> _quickActions(
   return sorted.take(2).toList(growable: false);
 }
 
-String _actionLabel(SiteRequestTransition transition) {
+String _actionLabel(SiteRequestTransition transition, String currentStatus) {
   final status = transition.status.trim().toLowerCase();
 
   return switch (status) {
-    'pending' => 'Отправить',
+    'pending' =>
+      currentStatus == 'in_review' ? 'Вернуть на согласование' : 'Отправить',
     'in_review' => 'Взять в рассмотрение',
     'approved' => 'Согласовать',
     'rejected' => 'Отклонить',
     'in_progress' => 'Запустить в работу',
     'fulfilled' => 'Отметить исполненной',
-    'completed' => 'Подтвердить получение',
+    'completed' => 'Закрыть заявку',
     'cancelled' => 'Отменить',
     _ => transition.name ?? 'Выполнить',
   };
+}
+
+String? _listTime(DateTime? pulledAt) {
+  final date = pulledAt?.toLocal();
+  if (date == null) return null;
+  String digits(int number) => number.toString().padLeft(2, '0');
+  return '${digits(date.day)}.${digits(date.month)}.${date.year} ${digits(date.hour)}:${digits(date.minute)}';
 }
 
 class _RequestsOperationalBanner extends StatelessWidget {
   const _RequestsOperationalBanner({
     required this.scope,
     required this.totalCount,
+    required this.serverTime,
     required this.pendingCount,
     required this.inReviewCount,
     required this.urgentCount,
@@ -754,6 +785,7 @@ class _RequestsOperationalBanner extends StatelessWidget {
 
   final SiteRequestsScope scope;
   final int totalCount;
+  final String? serverTime;
   final int pendingCount;
   final int inReviewCount;
   final int urgentCount;
@@ -782,7 +814,10 @@ class _RequestsOperationalBanner extends StatelessWidget {
 
     return ProStatusBanner(
       title: title,
-      description: description,
+      description:
+          serverTime == null
+              ? description
+              : '$description\nС сервера · $serverTime',
       tone: hasAttention ? ProStatusTone.warning : ProStatusTone.success,
     );
   }
@@ -883,7 +918,7 @@ bool _isDone(String status) {
 
 bool _isUrgentRequest(SiteRequestModel request) {
   final priority = request.priority.trim().toLowerCase();
-  return priority == 'high' || priority == 'urgent';
+  return priority == 'urgent';
 }
 
 int _boolPriority(bool value) => value ? 1 : 0;

@@ -5,6 +5,7 @@ import 'package:prohelpers_mobile/core/storage/cached_entity_codec.dart';
 import 'package:prohelpers_mobile/core/storage/entity_snapshot_service.dart';
 import 'package:prohelpers_mobile/core/storage/entity_snapshot_store.dart';
 import 'package:prohelpers_mobile/core/storage/snapshot_read.dart';
+import 'package:prohelpers_mobile/features/site_requests/data/site_request_model.dart';
 import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repository.dart';
 import 'package:prohelpers_mobile/features/site_requests/data/site_requests_snapshot_adapter.dart';
 import 'package:prohelpers_mobile/features/site_requests/domain/site_requests_scope.dart';
@@ -111,6 +112,164 @@ void main() {
     },
   );
 
+  test(
+    'поиск исполнителя по сохранённой выдаче не смешивает объекты, фильтры и роли',
+    () async {
+      final store = MemoryEntitySnapshotStore();
+      var owner = const EntitySnapshotOwner(userId: 7, orgId: 10);
+      final repository = _SiteRequestsRepository();
+      final adapter = SiteRequestsSnapshotAdapter(
+        repository: repository,
+        snapshots: Future.value(
+          EntitySnapshotService(store: store, resolveOwner: () => owner),
+        ),
+      );
+      await adapter.load(online: true, projectId: 15);
+      Future<SnapshotRead<List<SiteRequestModel>>> findBy(
+        String text, {
+        int projectId = 15,
+        SiteRequestsScope scope = SiteRequestsScope.all,
+        bool urgent = false,
+      }) => adapter.load(
+        online: false,
+        projectId: projectId,
+        search: text,
+        scope: scope,
+        urgentOnly: urgent,
+      );
+
+      final found = await findBy('  лОсЕв ');
+      expect(found.presence, SnapshotPresence.ready);
+      expect(found.data?.single.assignedUserName, 'Сергей Лосев');
+      expect(found.fromCache, isTrue);
+      expect((await findBy('лесов Сергей')).presence, SnapshotPresence.empty);
+      expect(
+        (await findBy('лесов На согласовании')).presence,
+        SnapshotPresence.empty,
+      );
+      expect(
+        (await findBy('Лосев', projectId: 16)).presence,
+        SnapshotPresence.missing,
+      );
+      expect(
+        (await findBy('Лосев', scope: SiteRequestsScope.own)).presence,
+        SnapshotPresence.missing,
+      );
+      expect(
+        (await findBy('Лосев', urgent: true)).presence,
+        SnapshotPresence.missing,
+      );
+      owner = const EntitySnapshotOwner(userId: 8, orgId: 10);
+      expect((await findBy('Лосев')).presence, SnapshotPresence.missing);
+      owner = const EntitySnapshotOwner(userId: 7, orgId: 10);
+      await adapter.load(online: true, projectId: 15, search: 'Лосев');
+      repository.assigneeName = 'Алексей Берестов';
+      await adapter.load(online: true, projectId: 15);
+      expect((await findBy('лосев')).presence, SnapshotPresence.empty);
+      expect((await findBy('берестов')).data?.single.serverId, 42);
+      repository.permissionDenied = true;
+      await adapter.load(online: true, projectId: 15, search: 'Лосев');
+      expect(
+        (await findBy('Берестов')).presence,
+        SnapshotPresence.permissionDenied,
+      );
+    },
+  );
+
+  test(
+    'первая страница не затирает найденную ранее заявку за её пределами',
+    () async {
+      final repository = _SiteRequestsRepository();
+      final adapter = SiteRequestsSnapshotAdapter(
+        repository: repository,
+        snapshots: Future.value(
+          EntitySnapshotService(
+            store: MemoryEntitySnapshotStore(),
+            resolveOwner: () => const EntitySnapshotOwner(userId: 7, orgId: 10),
+          ),
+        ),
+      );
+      final older = await adapter.load(
+        online: true,
+        projectId: 15,
+        search: 'Лосев',
+        perPage: 1,
+      );
+      repository.rowId = 43;
+      repository.assigneeName = 'Андрей Лосев';
+      await adapter.load(online: true, projectId: 15, perPage: 1);
+      final found = await adapter.load(
+        online: false,
+        projectId: 15,
+        search: 'Лосев',
+        perPage: 1,
+      );
+      expect(found.data?.map((row) => row.serverId), unorderedEquals([42, 43]));
+      expect(found.pulledAt, older.pulledAt);
+      repository.assigneeName = 'Егор Васин';
+      await adapter.load(online: true, projectId: 15, perPage: 1);
+      final changed = await adapter.load(
+        online: false,
+        projectId: 15,
+        search: 'Лосев',
+        perPage: 1,
+      );
+      expect(changed.data?.single.serverId, 42);
+    },
+  );
+
+  test('подтверждение назначения обновляет поиск без повторного GET', () async {
+    const owner = EntitySnapshotOwner(userId: 7, orgId: 10);
+    final repository = _SiteRequestsRepository();
+    final adapter = SiteRequestsSnapshotAdapter(
+      repository: repository,
+      snapshots: Future.value(
+        EntitySnapshotService(
+          store: MemoryEntitySnapshotStore(),
+          resolveOwner: () => owner,
+        ),
+      ),
+    );
+    await adapter.load(online: true, projectId: 15);
+    await adapter.load(online: true, projectId: 15, search: 'Лосев');
+    await adapter.load(online: true, projectId: 15, assignedUserId: 23);
+    Future<void> change(int? id, String? name) =>
+        adapter.updateExistingListAliasesFromAcknowledgedDetail(
+          requestId: 42,
+          projectId: 15,
+          expectedOwner: owner,
+          payload: {
+            ..._request,
+            'assigned_to': id,
+            'assigned_user': id == null ? null : {'id': id, 'name': name},
+          },
+        );
+    await change(24, 'Михаил Берестов');
+    final former = await adapter.load(
+      online: false,
+      projectId: 15,
+      search: 'Лосев',
+    );
+    expect(former.presence, SnapshotPresence.empty);
+    final filtered = await adapter.load(
+      online: false,
+      projectId: 15,
+      assignedUserId: 23,
+    );
+    expect(filtered.presence, SnapshotPresence.missing);
+    final next = await adapter.load(
+      online: false,
+      projectId: 15,
+      search: 'Берестов',
+    );
+    expect(next.data?.single.assignedUserId, 24);
+    await change(null, null);
+    final cleared = await adapter.load(online: false, projectId: 15);
+    expect(cleared.data?.single.assignedUserId, isNull);
+    expect(cleared.data?.single.assignedUserName, isNull);
+    expect(repository.listFetchCount, 3);
+  });
+
   test('HTTP 4xx не подменяется совпадающим кешем и не удаляет его', () async {
     final store = MemoryEntitySnapshotStore();
     const owner = EntitySnapshotOwner(userId: 7, orgId: 10);
@@ -213,6 +372,8 @@ class _SiteRequestsRepository extends SiteRequestsRepository {
   var permissionDenied = false;
   int? listErrorStatus;
   String title = 'Аренда лесов';
+  String assigneeName = 'Сергей Лосев';
+  int rowId = 42;
 
   @override
   Future<List<Map<String, dynamic>>> fetchSiteRequestPayloads({
@@ -237,7 +398,12 @@ class _SiteRequestsRepository extends SiteRequestsRepository {
       throw ApiException('HTTP $statusCode', statusCode: statusCode);
     }
     return [
-      {..._request, 'title': title},
+      {
+        ..._request,
+        'id': rowId,
+        'title': title,
+        'assigned_user': {'id': 23, 'name': assigneeName},
+      },
     ];
   }
 

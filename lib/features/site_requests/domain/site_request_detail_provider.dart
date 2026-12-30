@@ -154,9 +154,17 @@ class SiteRequestDetailNotifier extends StateNotifier<SiteRequestDetailState> {
     );
   }
 
+  Future<void> assignUser(int? userId) => _performAction(
+    () => _repository.assignSiteRequestPayload(_id, userId),
+    snapshotSaveError:
+        'Исполнитель изменён на сервере, но локальная копия не обновлена.',
+  );
+
   Future<void> _performAction(
-    Future<Map<String, dynamic>> Function() action,
-  ) async {
+    Future<Map<String, dynamic>> Function() action, {
+    String snapshotSaveError =
+        'Статус изменён на сервере, но локальная копия не обновлена.',
+  }) async {
     if (!mounted) return;
     final adapter = _snapshotAdapter;
     final requestsNotifier = _ref.read(siteRequestsProvider.notifier);
@@ -233,10 +241,7 @@ class SiteRequestDetailNotifier extends StateNotifier<SiteRequestDetailState> {
         request: updatedRequest,
         fromCache: false,
         hasDirtyLocal: false,
-        error:
-            snapshotSaveFailed
-                ? 'Статус изменён на сервере, но локальная копия не обновлена.'
-                : null,
+        error: snapshotSaveFailed ? snapshotSaveError : null,
       );
       if (!mounted) return;
       if (!requestsNotifier.mounted) return;
