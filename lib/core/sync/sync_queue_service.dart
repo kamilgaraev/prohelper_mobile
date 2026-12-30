@@ -971,7 +971,8 @@ class SyncQueueService {
       throw const ApiException(SyncQueueMessages.permissionDenied);
     }
 
-    final operations = await forCurrentOwner();
+    final operations =
+        requiresScope ? await forCurrentOwner() : await _store.all();
     if (!isCurrent()) return _singleOutcome(null);
     if (_waitsForPredecessor(operation, operations)) {
       return _singleOutcome(_RetryOutcome.blocked);
@@ -1034,7 +1035,7 @@ class SyncQueueService {
     var successCount = 0;
     var retryCount = 0;
     var blockedCount = 0;
-    final blockedGroups = <SyncQueueGroup>{};
+    final blockedGroups = <SyncQueueGroup>[];
 
     for (final operation in operations) {
       if (requiresScope && verifiedScope != currentScope) break;
@@ -1056,7 +1057,7 @@ class SyncQueueService {
       if (blockedGroups.any(
         (blocked) => syncGroupsShareOrder(blocked, group),
       )) {
-        if (group == null) break;
+        blockedGroups.add(group);
         continue;
       }
 
@@ -1076,7 +1077,6 @@ class SyncQueueService {
           blockedCount++;
       }
 
-      if (group == null) break;
       blockedGroups.add(group);
     }
 

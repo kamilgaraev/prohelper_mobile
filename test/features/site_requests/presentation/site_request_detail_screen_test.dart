@@ -37,7 +37,9 @@ class _FakeSiteRequestsRepository extends SiteRequestsRepository {
   final List<Map<String, dynamic>> files;
   final List<Map<String, dynamic>> assignees;
   final Object? assignmentError;
-  final Object? filesError;
+  Object? filesError;
+  Completer<void>? filesGate;
+  final fileRequestIds = <int>[];
   final List<int> deletedFileIds = [];
   final List<int?> assignedUserIds = [];
   int detailLoads = 0;
@@ -50,6 +52,8 @@ class _FakeSiteRequestsRepository extends SiteRequestsRepository {
 
   @override
   Future<List<Map<String, dynamic>>> fetchFiles(int requestId) async {
+    fileRequestIds.add(requestId);
+    await filesGate?.future;
     if (filesError case final error?) throw error;
     return List<Map<String, dynamic>>.from(files);
   }
@@ -824,6 +828,208 @@ void main() {
       greaterThan(tester.getTopLeft(find.text('Объект')).dy),
     );
     expect(tester.getSize(find.text('Тестовый')).width, greaterThan(100));
+  });
+
+  testWidgets('список файлов обновляется и сохраняет время последнего чтения', (
+    tester,
+  ) async {
+    final repository = _FakeSiteRequestsRepository(
+      _request,
+      files: [
+        {'id': 42, 'name': 'План.pdf'},
+      ],
+    );
+    await tester.pumpWidget(createWidget(repository: repository));
+    await tester.pumpAndSettle();
+
+    final updatedAt = find.textContaining(
+      RegExp(r'^Список прочитан с сервера \d{2}\.\d{2}\.\d{4} \d{2}:\d{2}$'),
+    );
+    expect(updatedAt, findsOneWidget);
+    final readTime = tester
+        .widget<Text>(updatedAt)
+        .data!
+        .replaceFirst('Список прочитан с сервера ', '');
+    final refresh = find.byTooltip('Обновить список файлов');
+    final refreshButton = find.ancestor(
+      of: refresh,
+      matching: find.byType(IconButton),
+    );
+    await tester.ensureVisible(refresh);
+    final semantics = tester.ensureSemantics();
+    await tester.pump();
+    expect(
+      tester.getSemantics(refresh).getSemanticsData().tooltip,
+      'Обновить список файлов',
+    );
+    semantics.dispose();
+
+    repository.filesGate = Completer<void>();
+    repository.filesError = const ApiException('Нет связи');
+    await tester.tap(refresh);
+    await tester.pump();
+    expect(tester.widget<IconButton>(refreshButton).onPressed, isNull);
+    expect(find.text('Обновляем список файлов…'), findsOneWidget);
+    repository.filesGate!.complete();
+    await tester.pumpAndSettle();
+
+    expect(repository.fileRequestIds, [1001, 1001]);
+    expect(find.text('Не удалось загрузить файлы заявки.'), findsOneWidget);
+    expect(
+      find.text('Последнее успешное чтение с сервера $readTime'),
+      findsOneWidget,
+    );
+    expect(updatedAt, findsNothing);
+    expect(find.text('План.pdf'), findsNothing);
+
+    repository.filesError = null;
+    repository.files.add({'id': 43, 'name': 'Смета.pdf'});
+    await tester.tap(refresh);
+    await tester.pumpAndSettle();
+    expect(repository.fileRequestIds, [1001, 1001, 1001]);
+    expect(updatedAt, findsOneWidget);
+    expect(find.text('План.pdf'), findsOneWidget);
+    expect(find.text('Смета.pdf'), findsOneWidget);
+
+    repository.filesError = const ApiException(
+      'Доступ закрыт',
+      statusCode: 403,
+    );
+    await tester.tap(refresh);
+    await tester.pumpAndSettle();
+    expect(find.text('Не удалось загрузить файлы заявки.'), findsOneWidget);
+    expect(find.textContaining('чтение с сервера'), findsNothing);
+    expect(updatedAt, findsNothing);
+    expect(find.text('Смета.pdf'), findsNothing);
+  });
+
+  testWidgets('файлы черновика различаются по источнику статуса и времени', (
+    tester,
+  ) async {
+    final repository = _FakeSiteRequestsRepository(
+      _request,
+      files: [
+        {'id': 42, 'name': 'На сервере.pdf'},
+      ],
+    );
+    final history = StreamController<List<SiteRequestAttachmentDelivery>>();
+    addTearDown(history.close);
+    await tester.pumpWidget(
+      createWidget(
+        repository: repository,
+        deliveryHistory: history.stream,
+        queuedFiles: [
+          _queuedFile(id: 1, name: 'Очередь.png'),
+          _queuedFile(
+            id: 2,
+            name: 'Проверка.png',
+            status: SyncOperationStatuses.conflict,
+          )..lastAttemptAt = DateTime(2026, 3, 14, 11, 42),
+        ],
+      ),
+    );
+    history.add([
+      (
+        operationId: 3,
+        requestId: 1001,
+        projectId: 15,
+        fileId: 43,
+        name: 'Подтверждённое фото.png',
+      ),
+    ]);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Файлы прикладываются к заявке №1001.'), findsOneWidget);
+    expect(
+      find.text('Черновик отправляется на согласование отдельно.'),
+      findsOneWidget,
+    );
+    expect(
+      find.text('Подтверждение загрузки относится только к файлу.'),
+      findsOneWidget,
+    );
+    expect(find.text('Статусы из очереди на устройстве'), findsOneWidget);
+    final server = find.widgetWithText(ListTile, 'На сервере.pdf');
+    final queued = find.widgetWithText(ListTile, 'Очередь.png');
+    final conflict = find.widgetWithText(ListTile, 'Проверка.png');
+    final confirmed = find.widgetWithText(ListTile, 'Подтверждённое фото.png');
+    expect(
+      find.descendant(of: server, matching: find.text('На сервере')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: queued,
+        matching: find.text('В очереди с 14.03.2026 00:00'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: queued,
+        matching: find.textContaining('Последняя попытка'),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: conflict,
+        matching: find.text('Последняя попытка 14.03.2026 11:42'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: confirmed,
+        matching: find.text('Отправка подтверждена сервером'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: confirmed,
+        matching: find.text('По ответу на загрузку в этой сессии'),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('смена сессии скрывает результат незавершённого чтения файлов', (
+    tester,
+  ) async {
+    final auth = _FileAuthNotifier();
+    final repository = _FakeSiteRequestsRepository(
+      _request,
+      files: [
+        {'id': 42, 'name': 'Чужой план.pdf'},
+      ],
+    )..filesGate = Completer<void>();
+    await tester.pumpWidget(createWidget(repository: repository, auth: auth));
+    await tester.pump();
+    final refresh = find.byTooltip('Обновить список файлов');
+    final refreshButton = find.ancestor(
+      of: refresh,
+      matching: find.byType(IconButton),
+    );
+    expect(tester.widget<IconButton>(refreshButton).onPressed, isNull);
+
+    auth.setIdentity(
+      const AuthSessionIdentity(
+        userId: 8,
+        organizationId: 11,
+        sessionId: 'session-b',
+      ),
+    );
+    repository.filesGate!.complete();
+    await tester.pumpAndSettle();
+
+    expect(find.text('Чужой план.pdf'), findsNothing);
+    expect(find.textContaining('прочитан с сервера'), findsNothing);
+    expect(
+      find.text('Чтобы увидеть файлы, откройте заявку снова.'),
+      findsOneWidget,
+    );
+    expect(tester.widget<IconButton>(refreshButton).onPressed, isNull);
   });
 
   testWidgets('очередь видна без сети и открывает исправление одного файла', (

@@ -2973,6 +2973,127 @@ void main() {
     expect((await store.get(linked.id))?.attemptCount, 0);
   });
 
+  test('сбой заявки сохраняет порядок только в её проекте', () async {
+    final store = _MemorySyncQueueStore();
+    final adapter =
+        _QueueHttpAdapter()
+          ..responses.addAll([
+            const _AdapterResponse.commandAccepted(),
+            _AdapterResponse.networkError(),
+            const _AdapterResponse.commandAccepted(),
+          ]);
+    final service = SyncQueueService(store: store, dio: _dio(adapter));
+    await service.enqueue(_siteRequestDraft(idempotencyKey: 'earlier-15'));
+    final sameProject = await service.enqueue(
+      _siteRequestDraft(idempotencyKey: 'later-15'),
+    );
+    final otherProject = await service.enqueue(
+      _siteRequestDraft(idempotencyKey: 'request-16', projectId: 16),
+    );
+    final thirdProject = await service.enqueue(
+      _siteRequestDraft(idempotencyKey: 'request-17', projectId: 17),
+    );
+
+    expect(
+      (await service.retrySelectedQueuedOperation(sameProject.id)).blockedCount,
+      1,
+    );
+    expect(
+      (await service.retrySelectedQueuedOperation(
+        otherProject.id,
+      )).successCount,
+      1,
+    );
+    final result = await service.retryDueOperations();
+    expect(result.retryCount, 1);
+    expect(result.successCount, 1);
+    expect(await store.get(thirdProject.id), isNull);
+    expect((await store.get(sameProject.id))?.attemptCount, 0);
+    expect(
+      adapter.requests.map((request) => request.headers['Idempotency-Key']),
+      ['request-16', 'earlier-15', 'request-17'],
+    );
+  });
+
+  test(
+    'старая команда с известным проектом пропускает другой проект',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.add(const _AdapterResponse.commandAccepted());
+      final service = SyncQueueService(store: store, dio: _dio(adapter));
+      final legacy = await service.enqueue(
+        const SyncQueueDraft(
+          moduleSlug: 'legacy',
+          operationType: 'unknown',
+          method: 'POST',
+          endpoint: '/legacy',
+          payload: {'project_id': '15', 'idempotency_key': 'legacy-key'},
+        ),
+      );
+      legacy.status = SyncOperationStatuses.sending;
+      await service.update(legacy);
+      final dependent = await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'request-15'),
+      );
+      final independent = await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'request-16', projectId: 16),
+      );
+
+      final result = await service.retryDueOperations();
+      expect(result.blockedCount, 1);
+      expect(result.successCount, 1);
+      expect(await store.get(independent.id), isNull);
+      expect((await store.get(dependent.id))?.attemptCount, 0);
+      expect(
+        (await store.get(legacy.id))?.lastBusinessError,
+        SyncQueueMessages.unknownOutcome,
+      );
+      expect(adapter.requests.single.headers['Idempotency-Key'], 'request-16');
+    },
+  );
+
+  test('вложение блокирует отправку записи и зависимую смену', () async {
+    final store = _MemorySyncQueueStore();
+    final adapter =
+        _QueueHttpAdapter()
+          ..responses.add(const _AdapterResponse.commandAccepted());
+    final service = SyncQueueService(store: store, dio: _dio(adapter));
+    final attachment = await service.enqueue(
+      const SyncQueueDraft(
+        moduleSlug: 'construction_journal',
+        operationType: 'upload_journal_attachment',
+        method: 'POST',
+        endpoint: '/journal-entries/42/attachments',
+        payload: {},
+      ),
+    );
+    attachment.status = SyncOperationStatuses.conflict;
+    await service.update(attachment);
+    final submit = await service.enqueue(
+      const SyncQueueDraft(
+        moduleSlug: 'construction_journal',
+        operationType: 'submit_entry',
+        method: 'POST',
+        endpoint: '/journal-entries/42/submit',
+        payload: {},
+      ),
+    );
+    final shift = await service.enqueue(_startShiftDraft);
+    await service.enqueue(_siteRequestDraft(idempotencyKey: 'request-15'));
+
+    final result = await service.retryDueOperations();
+    expect(result.successCount, 1);
+    expect((await store.get(shift.id))?.attemptCount, 0);
+    expect((await store.get(submit.id))?.attemptCount, 0);
+    expect(
+      (await service.retrySelectedQueuedOperation(shift.id)).blockedCount,
+      1,
+    );
+    expect(adapter.requests.single.path, '/site-requests');
+  });
+
   test(
     'journal predecessor delays a shift while a material request can proceed',
     () async {

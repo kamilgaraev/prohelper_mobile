@@ -329,6 +329,7 @@ class _SiteRequestDetailContent extends ConsumerWidget {
             key: ValueKey((request.serverId, request.projectId)),
             requestId: request.serverId,
             projectId: request.projectId,
+            isDraft: request.status == 'draft',
           ),
           if (onEdit != null) ...[
             const SizedBox(height: 16),
@@ -608,9 +609,11 @@ class _RequestFilesCard extends ConsumerStatefulWidget {
     required super.key,
     required this.requestId,
     required this.projectId,
+    required this.isDraft,
   });
   final int requestId;
   final int? projectId;
+  final bool isDraft;
 
   @override
   ConsumerState<_RequestFilesCard> createState() => _RequestFilesCardState();
@@ -618,7 +621,11 @@ class _RequestFilesCard extends ConsumerStatefulWidget {
 
 class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
   late final _RequestFilesContext? _initialContext;
-  Future<({List<Map<String, dynamic>> files, Object? error})>? _files;
+  List<Map<String, dynamic>> _files = const [];
+  Object? _filesError;
+  DateTime? _lastFilesReadAt;
+  int _fileLoadId = 0;
+  bool _loadingFiles = false;
   bool _contextChanged = false;
   bool _uploading = false;
 
@@ -626,10 +633,15 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
   void initState() {
     super.initState();
     _initialContext = ref.read(_requestFilesContextProvider);
-    if (_initialContext != null) _load();
     ref.listenManual(_requestFilesContextProvider, (_, next) {
       if (next != _initialContext) _contextChanged = true;
     });
+    ref.listenManual(authOrganizationSwitchCountProvider, (previous, next) {
+      if ((previous ?? 0) > 0 && next == 0 && _fileLoadId == 0) {
+        unawaited(_load());
+      }
+    });
+    unawaited(_load());
   }
 
   bool _isCurrent(_RequestFilesContext? current) =>
@@ -649,21 +661,39 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
     projectId: widget.projectId,
   );
 
-  void _load() {
-    _files = _readFiles();
-  }
+  Future<void> _load() async {
+    if (!_isCurrentContext) return;
 
-  Future<({List<Map<String, dynamic>> files, Object? error})>
-  _readFiles() async {
+    final loadId = ++_fileLoadId;
+    setState(() => _loadingFiles = true);
+    var files = const <Map<String, dynamic>>[];
+    Object? error;
     try {
-      final files = await ref
+      files = await ref
           .read(siteRequestsRepositoryProvider)
           .fetchFiles(widget.requestId);
-      return (files: files, error: null);
-    } catch (error) {
-      return (files: const <Map<String, dynamic>>[], error: error);
+    } catch (failure) {
+      error = failure;
     }
+    if (!mounted ||
+        !_isCurrent(ref.read(_requestFilesContextProvider)) ||
+        loadId != _fileLoadId) {
+      return;
+    }
+    setState(() {
+      _files = files;
+      _filesError = error;
+      if (error == null) {
+        _lastFilesReadAt = DateTime.now();
+      } else if (_isFilesAccessError(error)) {
+        _lastFilesReadAt = null;
+      }
+      _loadingFiles = false;
+    });
   }
+
+  bool _isFilesAccessError(Object? error) =>
+      error is ApiException && const [401, 403, 404].contains(error.statusCode);
 
   Iterable<QueuedSyncOperation> _requestOperations(PendingSyncState state) =>
       state.operations.where(
@@ -694,7 +724,7 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
             photo.path,
             projectId: widget.projectId,
           );
-      if (_isCurrentContext) setState(_load);
+      unawaited(_load());
     } on SyncQueuedException {
       if (_isCurrentContext) {
         unawaited(ref.read(pendingSyncProvider.notifier).load());
@@ -719,7 +749,7 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
         requestId: target.requestId,
         fileId: fileId,
       );
-      if (_isCurrentContext) setState(_load);
+      unawaited(_load());
     } catch (error) {
       if (mounted && _isCurrentContext) AppErrorNotice.show(context, error);
     }
@@ -756,16 +786,20 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
                 return PendingSyncScreen(
                   operationId: operation.id,
                   canAct: () => _isCurrentContext,
-                  emptyState: _AttachmentDeliveryResult(
-                    name: delivery?.name ?? fileName,
-                    status:
-                        delivery?.fileId != null
-                            ? 'Отправка подтверждена сервером'
-                            : delivery != null
-                            ? 'Вложение удалено с устройства'
-                            : 'Результат отправки неизвестен',
-                    showCheck: true,
-                  ),
+                  emptyState:
+                      delivery?.fileId != null
+                          ? _AttachmentDeliveryResult.confirmed(
+                            name: delivery?.name ?? fileName,
+                            showCheck: true,
+                          )
+                          : _AttachmentDeliveryResult(
+                            name: delivery?.name ?? fileName,
+                            status:
+                                delivery != null
+                                    ? 'Вложение удалено с устройства'
+                                    : 'Результат отправки неизвестен',
+                            showCheck: true,
+                          ),
                 );
               },
             ),
@@ -810,10 +844,15 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
             _requestOperations(
               previous,
             ).any((operation) => !ids.contains(operation.id))) {
-          setState(_load);
+          unawaited(_load());
         }
       });
     }
+    final lastReadAt = _lastFilesReadAt;
+    final listedFileIds =
+        _loadingFiles
+            ? const <int?>{}
+            : _files.map((file) => int.tryParse('${file['id']}')).toSet();
     return ProCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -824,6 +863,11 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
                 child: Text('Файлы и фото', style: AppTypography.h2(context)),
               ),
               IconButton(
+                onPressed: available && !_loadingFiles ? _load : null,
+                icon: const Icon(Icons.refresh),
+                tooltip: 'Обновить список файлов',
+              ),
+              IconButton(
                 onPressed: available && !_uploading ? _takePhoto : null,
                 icon: const Icon(Icons.add_a_photo_outlined),
                 tooltip: 'Добавить фото',
@@ -831,134 +875,110 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
             ],
           ),
           if (!available) const Text(_requestFilesContextChanged),
-          if (available && _uploading)
-            const LinearProgressIndicator(semanticsLabel: 'Отправка фото'),
-          if (available)
-            FutureBuilder<({List<Map<String, dynamic>> files, Object? error})>(
-              future: _files,
-              builder: (context, snapshot) {
-                final result = snapshot.data;
-                final error = result?.error;
-                if (error != null) {
-                  final preventHistory =
-                      error is ApiException &&
-                      const [401, 403, 404].contains(error.statusCode);
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+          if (available) ...[
+            Text('Файлы прикладываются к заявке №${widget.requestId}.'),
+            if (widget.isDraft)
+              const Text('Черновик отправляется на согласование отдельно.'),
+            const Text('Подтверждение загрузки относится только к файлу.'),
+            const SizedBox(height: 8),
+            if (_uploading)
+              const LinearProgressIndicator(semanticsLabel: 'Отправка фото'),
+            if (_loadingFiles)
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  lastReadAt == null
+                      ? 'Загружаем список файлов…'
+                      : 'Обновляем список файлов…',
+                ),
+              )
+            else if (_filesError != null)
+              Semantics(
+                liveRegion: true,
+                child: const Text('Не удалось загрузить файлы заявки.'),
+              ),
+            if (lastReadAt != null)
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  _filesError != null || _loadingFiles
+                      ? 'Последнее успешное чтение с сервера ${_formatDateTime(lastReadAt)}'
+                      : 'Список прочитан с сервера ${_formatDateTime(lastReadAt)}',
+                ),
+              ),
+            if (!_loadingFiles && _filesError == null) ...[
+              if (_files.isEmpty && confirmed.isEmpty)
+                Text(
+                  operations.isEmpty
+                      ? 'К заявке пока не приложены файлы.'
+                      : 'На сервере пока нет файлов этой заявки.',
+                ),
+              ..._files.map((file) {
+                final url =
+                    file['download_url']?.toString() ?? file['url']?.toString();
+                final fileId = int.tryParse(file['id']?.toString() ?? '');
+                final fileName = file['name']?.toString() ?? 'Файл';
+                final isCameraName =
+                    file['mime_type']?.toString().startsWith('image/') ==
+                        true &&
+                    RegExp(
+                      r'^scaled_[0-9a-f-]{24,}\.(?:jpe?g|png|webp)$',
+                      caseSensitive: false,
+                    ).hasMatch(fileName);
+                return ListTile(
+                  dense: true,
+                  title: Tooltip(
+                    message: fileName,
+                    child: Text(
+                      isCameraName ? 'Фото' : fileName,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  subtitle: const Text('На сервере'),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      if (!preventHistory)
-                        for (final entry in confirmed)
-                          _AttachmentDeliveryResult(
-                            name: entry.name,
-                            status: 'Отправка подтверждена сервером',
-                          ),
-                      const Text('Не удалось загрузить файлы заявки.'),
-                      TextButton(
-                        onPressed: () {
-                          if (_isCurrentContext) setState(_load);
-                        },
-                        child: const Text('Обновить список файлов'),
+                      IconButton(
+                        icon: const Icon(Icons.download_outlined),
+                        tooltip: 'Скачать файл',
+                        onPressed:
+                            url == null
+                                ? null
+                                : () async {
+                                  if (!_isCurrentContext) return;
+                                  final uri = Uri.tryParse(url);
+                                  if (uri != null) {
+                                    await launchUrl(
+                                      uri,
+                                      mode: LaunchMode.externalApplication,
+                                    );
+                                  }
+                                },
                       ),
+                      if (file['can_delete'] == true && fileId != null)
+                        IconButton(
+                          icon: const Icon(Icons.delete_outline),
+                          tooltip: 'Удалить файл',
+                          onPressed: () => _deleteFile(fileId),
+                        ),
                     ],
-                  );
-                }
-                if (result == null) {
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      for (final entry in confirmed)
-                        _AttachmentDeliveryResult(
-                          name: entry.name,
-                          status: 'Отправка подтверждена сервером',
-                        ),
-                      const Padding(
-                        padding: EdgeInsets.all(8),
-                        child: CircularProgressIndicator(),
-                      ),
-                    ],
-                  );
-                }
-                if (result.files.isEmpty && confirmed.isEmpty) {
-                  return operations.isEmpty
-                      ? const Text('К заявке пока не приложены файлы.')
-                      : const Text('На сервере пока нет файлов этой заявки.');
-                }
-                final listedFileIds =
-                    result.files
-                        .map((file) => int.tryParse('${file['id']}'))
-                        .toSet();
-                return Column(
-                  children: [
-                    ...result.files.map((file) {
-                      final url =
-                          file['download_url']?.toString() ??
-                          file['url']?.toString();
-                      final fileId = int.tryParse(file['id']?.toString() ?? '');
-                      final fileName = file['name']?.toString() ?? 'Файл';
-                      final isCameraName =
-                          file['mime_type']?.toString().startsWith('image/') ==
-                              true &&
-                          RegExp(
-                            r'^scaled_[0-9a-f-]{24,}\.(?:jpe?g|png|webp)$',
-                            caseSensitive: false,
-                          ).hasMatch(fileName);
-                      return ListTile(
-                        dense: true,
-                        title: Tooltip(
-                          message: fileName,
-                          child: Text(
-                            isCameraName ? 'Фото' : fileName,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                        subtitle: const Text('На сервере'),
-                        trailing: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            IconButton(
-                              icon: const Icon(Icons.download_outlined),
-                              tooltip: 'Скачать файл',
-                              onPressed:
-                                  url == null
-                                      ? null
-                                      : () async {
-                                        if (!_isCurrentContext) return;
-                                        final uri = Uri.tryParse(url);
-                                        if (uri != null) {
-                                          await launchUrl(
-                                            uri,
-                                            mode:
-                                                LaunchMode.externalApplication,
-                                          );
-                                        }
-                                      },
-                            ),
-                            if (file['can_delete'] == true && fileId != null)
-                              IconButton(
-                                icon: const Icon(Icons.delete_outline),
-                                tooltip: 'Удалить файл',
-                                onPressed: () => _deleteFile(fileId),
-                              ),
-                          ],
-                        ),
-                      );
-                    }),
-                    for (final entry in confirmed)
-                      if (!listedFileIds.contains(entry.fileId))
-                        _AttachmentDeliveryResult(
-                          name: entry.name,
-                          status: 'Отправка подтверждена сервером',
-                        ),
-                  ],
+                  ),
                 );
-              },
-            ),
+              }),
+            ],
+            if (!_isFilesAccessError(_filesError))
+              for (final entry in confirmed)
+                if (!listedFileIds.contains(entry.fileId))
+                  _AttachmentDeliveryResult.confirmed(name: entry.name),
+          ],
           if (pending?.isLoading == true && operations.isEmpty)
             const Text('Проверяем статус отправки файлов…'),
           if (operations.isNotEmpty || pending?.error != null) ...[
             const Divider(),
             Text('Передача файлов', style: AppTypography.h2(context)),
+            if (operations.isNotEmpty)
+              const Text('Статусы из очереди на устройстве'),
             if (pending?.error != null) ...[
               const Text('Не удалось обновить статусы отправки.'),
               TextButton(
@@ -981,6 +1001,14 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
                       Text(
                         SyncOperationPresentation.statusLabel(operation.status),
                       ),
+                      if (operation.lastAttemptAt case final attemptedAt?)
+                        Text(
+                          'Последняя попытка ${_formatDateTime(attemptedAt.toLocal())}',
+                        )
+                      else
+                        Text(
+                          'В очереди с ${_formatDateTime(operation.createdAt.toLocal())}',
+                        ),
                       if (operation.status != SyncOperationStatuses.sending)
                         TextButton(
                           onPressed: () => _openDelivery(operation),
@@ -989,15 +1017,6 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
                     ],
                   ),
                 ),
-            if (operations.any(
-              (operation) => operation.status == SyncOperationStatuses.conflict,
-            ))
-              TextButton(
-                onPressed: () {
-                  if (_isCurrentContext) setState(_load);
-                },
-                child: const Text('Сверить список файлов'),
-              ),
           ],
         ],
       ),
@@ -1010,11 +1029,18 @@ class _AttachmentDeliveryResult extends StatelessWidget {
     required this.name,
     required this.status,
     this.showCheck = false,
-  });
+  }) : confirmed = false;
+
+  const _AttachmentDeliveryResult.confirmed({
+    required this.name,
+    this.showCheck = false,
+  }) : status = 'Отправка подтверждена сервером',
+       confirmed = true;
 
   final String? name;
   final String status;
   final bool showCheck;
+  final bool confirmed;
 
   @override
   Widget build(BuildContext context) => ListTile(
@@ -1024,6 +1050,7 @@ class _AttachmentDeliveryResult extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(status),
+        if (confirmed) const Text('По ответу на загрузку в этой сессии'),
         if (showCheck)
           const Text(
             'Проверьте список файлов в заявке после восстановления связи.',
