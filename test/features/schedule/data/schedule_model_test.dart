@@ -1,4 +1,4 @@
-﻿import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_test/flutter_test.dart';
 import 'package:prohelpers_mobile/features/schedule/data/schedule_model.dart';
 
 void main() {
@@ -43,6 +43,33 @@ void main() {
     expect(schedule.completionBlockers, ['Не все работы подтверждены.']);
     expect(schedule.isCompleted, isFalse);
   });
+
+  test(
+    'график принимает конечные состояния и отклоняет неизвестную оценку',
+    () {
+      ScheduleItemModel decode(String status, String? health) =>
+          ScheduleItemModel.fromJson({
+            'id': 12,
+            'project_id': 15,
+            'name': 'План объекта',
+            'status': status,
+            'status_label': status == 'completed' ? 'Завершён' : 'Отменён',
+            'status_color': '#007AFF',
+            'overall_progress_percent': status == 'completed' ? 100 : 75,
+            'progress_color': '#007AFF',
+            'health_status': health,
+            'critical_path_calculated': false,
+            'tasks_count': 4,
+            'completed_tasks_count': status == 'completed' ? 4 : 3,
+            'overdue_tasks_count': 0,
+          });
+
+      expect(decode('completed', 'completed').healthStatus, 'completed');
+      expect(decode('cancelled', 'cancelled').healthStatus, 'cancelled');
+      expect(decode('completed', null).healthStatus, isNull);
+      expect(() => decode('completed', 'unrecognized'), throwsFormatException);
+    },
+  );
 
   test('rejects missing overview summary', () {
     expect(

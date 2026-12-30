@@ -125,6 +125,7 @@ class ScheduleItemModel {
   final String? updatedAt;
 
   bool get isCompleted => status == 'completed';
+  bool get isTerminal => isCompleted || status == 'cancelled';
 
   factory ScheduleItemModel.fromJson(Map<String, dynamic> json) {
     return ScheduleItemModel(
@@ -852,6 +853,8 @@ const _taskStatuses = {
 const _taskTypes = {'task', 'milestone', 'summary', 'container'};
 
 const _healthStatuses = {
+  'completed',
+  'cancelled',
   'healthy',
   'on_track',
   'at_risk',

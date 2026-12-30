@@ -182,6 +182,85 @@ void main() {
     );
   }
 
+  for (final (status, label, health) in [
+    ('completed', 'Завершён', 'completed'),
+    ('cancelled', 'Отменён', 'cancelled'),
+    ('active', 'Активный', null),
+  ]) {
+    testWidgets('карточка и поиск по графику «$label» с оценкой $health', (
+      tester,
+    ) async {
+      final completed = status == 'completed';
+      final active = status == 'active';
+      final overview = ScheduleOverviewModel(
+        project: _overview.project,
+        summary: ScheduleOverviewSummaryModel(
+          totalSchedules: 1,
+          activeSchedules: active ? 1 : 0,
+          completedSchedules: completed ? 1 : 0,
+          averageProgressPercent: completed ? 100 : 75,
+        ),
+        schedules: [
+          ScheduleItemModel(
+            id: 4,
+            projectId: 15,
+            name: 'План объекта',
+            description: null,
+            status: status,
+            statusLabel: label,
+            statusColor: '#007AFF',
+            overallProgressPercent: completed ? 100 : 75,
+            progressColor: '#007AFF',
+            healthStatus: health,
+            plannedStartDate: '2026-03-01',
+            plannedEndDate: '2026-03-31',
+            plannedDurationDays: 31,
+            actualStartDate: '2026-03-01',
+            actualEndDate: completed ? '2026-03-29' : null,
+            criticalPathCalculated: false,
+            criticalPathDurationDays: null,
+            tasksCount: 4,
+            completedTasksCount: completed ? 4 : 3,
+            overdueTasksCount: 0,
+            createdAt: null,
+            updatedAt: null,
+            readyForCompletion: false,
+            completionBlockers: const ['Обновите подтверждение работ.'],
+          ),
+        ],
+      );
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(400, 1800);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      await tester.pumpWidget(createWidget(overview: overview));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text(label), findsOneWidget);
+      expect(find.text('По плану'), findsNothing);
+      expect(
+        find.text('Не готов к завершению'),
+        active ? findsOneWidget : findsNothing,
+      );
+      expect(
+        find.text('Обновите подтверждение работ.'),
+        active ? findsOneWidget : findsNothing,
+      );
+      expect(
+        find.textContaining('Фактическое завершение'),
+        completed ? findsOneWidget : findsNothing,
+      );
+      await tester.enterText(find.byType(TextField).first, label);
+      await tester.pumpAndSettle();
+      expect(find.text('План объекта'), findsOneWidget);
+      await tester.ensureVisible(find.text('Активные').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Активные').last);
+      await tester.pumpAndSettle();
+      expect(find.text('План объекта'), active ? findsOneWidget : findsNothing);
+    });
+  }
+
   testWidgets('показывает графики и фильтрует их по риску и поиску', (
     tester,
   ) async {

@@ -292,7 +292,7 @@ class _ScheduleScreenState extends ConsumerState<ScheduleScreen> {
           schedule.name,
           schedule.description ?? '',
           schedule.statusLabel,
-          _healthStatusLabel(schedule.healthStatus),
+          _healthBadge(schedule.healthStatus)?.label ?? '',
         ].join(' ').toLowerCase();
 
     return haystack.contains(normalizedQuery);
@@ -491,8 +491,7 @@ class _ScheduleCard extends StatelessWidget {
     final statusColor = _parseColor(schedule.statusColor);
     final progressColor = _parseColor(schedule.progressColor);
     final progress = formatScheduleProgress(schedule.overallProgressPercent);
-    final healthLabel = _healthStatusLabel(schedule.healthStatus);
-    final healthColor = _healthStatusColor(context, schedule.healthStatus);
+    final health = _healthBadge(schedule.healthStatus);
     final hasAttention = _hasAttention(schedule);
     final displayCode = scheduleDisplayCode(schedule.name);
 
@@ -544,11 +543,11 @@ class _ScheduleCard extends StatelessWidget {
             spacing: 8,
             runSpacing: 8,
             children: [
-              if (healthLabel != null)
+              if (health != null)
                 _MetaPill(
                   icon: Icons.monitor_heart_outlined,
-                  label: healthLabel,
-                  color: healthColor,
+                  label: health.label,
+                  color: health.color,
                 ),
               if (schedule.overdueTasksCount > 0)
                 _MetaPill(
@@ -720,13 +719,13 @@ List<ScheduleItemModel> _sortSchedules(List<ScheduleItemModel> schedules) {
 bool _hasAttention(ScheduleItemModel schedule) {
   return schedule.overdueTasksCount > 0 ||
       _isHealthProblem(schedule.healthStatus) ||
-      (!schedule.isCompleted &&
+      (!schedule.isTerminal &&
           schedule.criticalPathCalculated == false &&
           schedule.tasksCount > 0);
 }
 
 bool _isActiveSchedule(ScheduleItemModel schedule) {
-  if (schedule.isCompleted) {
+  if (schedule.isTerminal) {
     return false;
   }
 
@@ -749,25 +748,16 @@ bool _isHealthProblem(String? value) {
       normalized == 'overdue';
 }
 
-String? _healthStatusLabel(String? value) {
+({String label, Color color})? _healthBadge(String? value) {
   final normalized = value?.trim().toLowerCase() ?? '';
 
   return switch (normalized) {
-    '' => null,
-    'healthy' || 'on_track' => 'По плану',
-    'at_risk' || 'warning' => 'Есть риск',
-    'critical' || 'delayed' || 'overdue' => 'Требует внимания',
-    _ => throw ArgumentError.value(value, 'value', 'Unknown health status'),
-  };
-}
-
-Color _healthStatusColor(BuildContext context, String? value) {
-  final normalized = value?.trim().toLowerCase() ?? '';
-
-  return switch (normalized) {
-    'healthy' || 'on_track' => AppColors.success,
-    'at_risk' || 'warning' => AppColors.warning,
-    'critical' || 'delayed' || 'overdue' => AppColors.error,
+    '' || 'completed' || 'cancelled' => null,
+    'healthy' || 'on_track' => (label: 'По плану', color: AppColors.success),
+    'at_risk' || 'warning' => (label: 'Есть риск', color: AppColors.warning),
+    'critical' ||
+    'delayed' ||
+    'overdue' => (label: 'Требует внимания', color: AppColors.error),
     _ => throw ArgumentError.value(value, 'value', 'Unknown health status'),
   };
 }
