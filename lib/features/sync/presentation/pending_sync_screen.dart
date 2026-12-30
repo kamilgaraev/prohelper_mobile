@@ -5,6 +5,9 @@ import 'package:image_picker/image_picker.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/sync/queued_sync_operation.dart';
+import '../../../core/sync/site_request_creation.dart';
+import '../../site_requests/domain/site_request_outbox_provider.dart';
+import '../../site_requests/presentation/screens/site_request_outbox_screen.dart';
 import '../../../core/sync/field_attachment_contract.dart';
 import '../../../core/sync/sync_queue_service.dart';
 import '../../site_requests/presentation/screens/site_request_detail_screen.dart';
@@ -66,8 +69,24 @@ class PendingSyncScreen extends ConsumerWidget {
                       .where((operation) => operation.id == operationId)
                       .toList(),
             );
-    final hasQueued = state.operations.any(
-      (operation) => operation.status == SyncOperationStatuses.queued,
+    final siteScope =
+        state.operations.any(isSiteRequestCreation)
+            ? ref.watch(currentSiteRequestOutboxScopeProvider)
+            : null;
+    final visible = state.copyWith(
+      operations: [
+        for (final operation in state.operations)
+          if (!isSiteRequestCreation(operation) ||
+              (siteScope != null &&
+                  PendingSiteRequest.fromOperation(operation, siteScope) !=
+                      null))
+            operation,
+      ],
+    );
+    final hasQueued = visible.operations.any(
+      (operation) =>
+          !isSiteRequestCreation(operation) &&
+          operation.status == SyncOperationStatuses.queued,
     );
     final notifier = ref.read(pendingSyncProvider.notifier);
 
@@ -86,9 +105,10 @@ class PendingSyncScreen extends ConsumerWidget {
           ),
       ],
       body: _PendingSyncBody(
-        state: state,
+        state: visible,
         notifier: notifier,
         focused: operationId != null,
+        siteScope: siteScope,
         canAct: canAct,
         emptyState: emptyState,
       ),
@@ -101,6 +121,7 @@ class _PendingSyncBody extends StatelessWidget {
     required this.state,
     required this.notifier,
     required this.focused,
+    required this.siteScope,
     required this.canAct,
     required this.emptyState,
   });
@@ -108,6 +129,7 @@ class _PendingSyncBody extends StatelessWidget {
   final PendingSyncState state;
   final PendingSyncNotifier notifier;
   final bool focused;
+  final SiteRequestOutboxScope? siteScope;
   final bool Function()? canAct;
   final Widget? emptyState;
 
@@ -179,35 +201,61 @@ class _PendingSyncBody extends StatelessWidget {
       children: [
         if (state.error != null) _LoadErrorNotice(error: state.error!),
         for (final operation in state.operations)
-          _PendingSyncTile(
-            operation: operation,
-            onRetry: _retryAction(operation),
-            onReplacePhoto:
-                operation.status == SyncOperationStatuses.needsEdit &&
-                        isStandaloneAttachmentUpload(operation)
-                    ? () async {
-                      if (!_actionsAvailable) return;
-                      final photo = await ImagePicker().pickImage(
-                        source: ImageSource.gallery,
-                      );
-                      if (context.mounted &&
-                          _actionsAvailable &&
-                          photo != null) {
-                        await notifier.replacePhoto(operation, photo.path);
+          if (siteScope case final scope? when isSiteRequestCreation(operation))
+            if (PendingSiteRequest.fromOperation(operation, scope)
+                case final entry?)
+              SiteRequestOutboxPendingTile(
+                entry: entry,
+                onTap:
+                    !_actionsAvailable
+                        ? null
+                        : () {
+                          if (!_actionsAvailable) return;
+                          Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder:
+                                  (_) => SiteRequestOutboxScreen(
+                                    scope: scope,
+                                    operationId: entry.id,
+                                    canAct: canAct,
+                                  ),
+                            ),
+                          );
+                        },
+              )
+            else
+              const SizedBox.shrink()
+          else
+            _PendingSyncTile(
+              operation: operation,
+              onRetry: _retryAction(operation),
+              onReplacePhoto:
+                  operation.status == SyncOperationStatuses.needsEdit &&
+                          isStandaloneAttachmentUpload(operation)
+                      ? () async {
+                        if (!_actionsAvailable) return;
+                        final photo = await ImagePicker().pickImage(
+                          source: ImageSource.gallery,
+                        );
+                        if (context.mounted &&
+                            _actionsAvailable &&
+                            photo != null) {
+                          await notifier.replacePhoto(operation, photo.path);
+                        }
                       }
-                    }
-                    : null,
-            onDiscard:
-                operation.status == SyncOperationStatuses.conflict ||
-                        operation.status == SyncOperationStatuses.needsEdit ||
-                        operation.status ==
-                            SyncOperationStatuses.permissionDenied ||
-                        operation.status ==
-                            SyncOperationStatuses.attachmentRouteUnavailable
-                    ? () =>
-                        unawaited(_confirmDiscard(context, notifier, operation))
-                    : null,
-          ),
+                      : null,
+              onDiscard:
+                  operation.status == SyncOperationStatuses.conflict ||
+                          operation.status == SyncOperationStatuses.needsEdit ||
+                          operation.status ==
+                              SyncOperationStatuses.permissionDenied ||
+                          operation.status ==
+                              SyncOperationStatuses.attachmentRouteUnavailable
+                      ? () => unawaited(
+                        _confirmDiscard(context, notifier, operation),
+                      )
+                      : null,
+            ),
       ],
     );
   }

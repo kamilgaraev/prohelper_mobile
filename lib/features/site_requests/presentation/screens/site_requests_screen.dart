@@ -16,10 +16,12 @@ import 'package:prohelpers_mobile/features/knowledge_hub/presentation/widgets/kn
 import 'package:prohelpers_mobile/features/projects/domain/projects_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/data/site_request_model.dart';
 import 'package:prohelpers_mobile/features/site_requests/data/site_request_search.dart';
+import 'package:prohelpers_mobile/features/site_requests/domain/site_request_outbox_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/domain/site_requests_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/domain/site_requests_scope.dart';
 import 'package:prohelpers_mobile/features/site_requests/presentation/screens/site_request_detail_screen.dart';
 import 'package:prohelpers_mobile/features/site_requests/presentation/screens/site_request_form_screen.dart';
+import 'package:prohelpers_mobile/features/site_requests/presentation/screens/site_request_outbox_screen.dart';
 import 'package:prohelpers_mobile/features/site_requests/presentation/widgets/site_request_card.dart';
 
 enum _RequestFilter { all, attention, pending, review, inWork, urgent, done }
@@ -197,6 +199,36 @@ class _SiteRequestsScreenState extends ConsumerState<SiteRequestsScreen> {
     final isContextChanging =
         state.projectFilter != selectedProject?.serverId ||
         state.scope != widget.scope;
+    final outboxScope =
+        _isApprovalsMode || isContextChanging || state.permissionDenied
+            ? null
+            : ref.watch(currentSiteRequestOutboxScopeProvider);
+    final outbox =
+        outboxScope == null
+            ? const SiteRequestOutbox()
+            : ref.watch(siteRequestOutboxProvider(outboxScope)).valueOrNull ??
+                const SiteRequestOutbox();
+    final listedRequestIds =
+        state.requests.map((request) => request.serverId).toSet();
+    if (outboxScope != null) {
+      ref.listen(siteRequestOutboxProvider(outboxScope), (previous, next) {
+        final known =
+            previous?.valueOrNull?.receipts
+                .map((receipt) => receipt.operationId)
+                .toSet() ??
+            const <int>{};
+        final hasConfirmed =
+            next.valueOrNull?.receipts.any(
+              (receipt) => !known.contains(receipt.operationId),
+            ) ??
+            false;
+        if (hasConfirmed) {
+          unawaited(
+            ref.read(siteRequestsProvider.notifier).loadRequests(refresh: true),
+          );
+        }
+      });
+    }
     final theme = Theme.of(context);
     final filteredRequests =
         state.requests
@@ -326,6 +358,48 @@ class _SiteRequestsScreenState extends ConsumerState<SiteRequestsScreen> {
                   child: AppLoadingState(message: 'Загружаем заявки'),
                 )
               else ...[
+                if (outboxScope != null &&
+                    _searchQuery.isEmpty &&
+                    _selectedFilter == _RequestFilter.all) ...[
+                  for (final entry in outbox.pending)
+                    SliverToBoxAdapter(
+                      child: SiteRequestOutboxPendingTile(
+                        key: ValueKey(entry.id),
+                        entry: entry,
+                        onTap:
+                            () => Navigator.of(context).push(
+                              MaterialPageRoute<void>(
+                                builder:
+                                    (_) => SiteRequestOutboxScreen(
+                                      scope: outboxScope,
+                                      operationId: entry.id,
+                                    ),
+                              ),
+                            ),
+                      ),
+                    ),
+                  for (final receipt in outbox.receipts)
+                    if (listedRequestIds.add(receipt.serverId))
+                      SliverToBoxAdapter(
+                        child: ListTile(
+                          key: ValueKey(receipt.operationId),
+                          leading: const Icon(Icons.cloud_done_outlined),
+                          title: Text(siteRequestReceiptStatus(receipt)),
+                          subtitle: const Text('Открыть заявку'),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap:
+                              () => Navigator.of(context).push(
+                                MaterialPageRoute<void>(
+                                  builder:
+                                      (_) => SiteRequestOutboxScreen(
+                                        scope: outboxScope,
+                                        operationId: receipt.operationId,
+                                      ),
+                                ),
+                              ),
+                        ),
+                      ),
+                ],
                 if (state.fromCache && !state.permissionDenied)
                   SliverPadding(
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),

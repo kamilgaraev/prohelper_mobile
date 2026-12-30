@@ -6,6 +6,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../../../core/network/api_exception.dart';
 import '../../../core/network/dio_client.dart';
 import '../../../core/network/mobile_api_response.dart';
+import '../../../core/sync/site_request_creation.dart';
 import '../../../core/sync/sync_queue_draft.dart';
 import '../../../core/sync/sync_queue_provider.dart';
 import '../../../core/sync/sync_queue_repository.dart';
@@ -126,15 +127,27 @@ class SiteRequestsRepository extends SyncQueueAwareRepository {
   }
 
   Future<SiteRequestModel> createSiteRequest(Map<String, dynamic> data) async {
+    final ownerScope = captureAttachmentScope();
     final payload = Map<String, dynamic>.from(data);
+    final providedKey = payload['idempotency_key']?.toString();
     final idempotencyKey =
-        payload.putIfAbsent('idempotency_key', _newIdempotencyKey).toString();
+        providedKey == null || providedKey.trim().isEmpty
+            ? _newIdempotencyKey()
+            : providedKey;
+    payload['idempotency_key'] = idempotencyKey;
 
     try {
       final response = await _dio.post(
         '/site-requests',
         data: payload,
-        options: Options(headers: {'Idempotency-Key': idempotencyKey}),
+        options: Options(
+          headers: {'Idempotency-Key': idempotencyKey},
+          extra:
+              ownerScope == null
+                  ? null
+                  : {siteRequestCreationScopeExtra: ownerScope},
+          followRedirects: false,
+        ),
       );
       return _parseSiteRequestResponse(
         MobileApiResponse.payload(response.data),
@@ -147,7 +160,10 @@ class SiteRequestsRepository extends SyncQueueAwareRepository {
             operationType: 'create_site_request',
             method: 'POST',
             endpoint: '/site-requests',
-            payload: payload,
+            payload: {
+              ...payload,
+              if (ownerScope != null) 'queue_scope': ownerScope,
+            },
           ),
           cause: error,
         );

@@ -36,7 +36,11 @@ class PendingSyncState {
 final pendingSyncProvider =
     StateNotifierProvider<PendingSyncNotifier, PendingSyncState>((ref) {
       final notifier = PendingSyncNotifier(ref);
-      ref.listen<AuthState>(authProvider, (_, __) {
+      ref.listen<AuthState>(authProvider, (previous, next) {
+        final ownerChanged =
+            attachmentScopeForAuth(previous ?? AuthInitial()) !=
+            attachmentScopeForAuth(next);
+        if (ownerChanged) notifier._clearOperations();
         unawaited(notifier.load());
       });
       ref.listen<SyncQueueProcessResult?>(syncQueueProvider, (previous, next) {
@@ -55,6 +59,10 @@ class PendingSyncNotifier extends StateNotifier<PendingSyncState> {
   SyncQueueService? _observedQueue;
   int _loadGeneration = 0;
 
+  void _clearOperations() {
+    state = const PendingSyncState(isLoading: true);
+  }
+
   Future<void> load() async {
     if (!mounted) return;
     final generation = ++_loadGeneration;
@@ -63,7 +71,7 @@ class PendingSyncNotifier extends StateNotifier<PendingSyncState> {
       final queue = await _ref.read(syncQueueServiceProvider.future);
       if (!mounted) return;
       _observeQueue(queue);
-      final operations = await queue.forCurrentOwner();
+      final operations = [...await queue.forCurrentOwner()];
       if (!mounted || generation != _loadGeneration) return;
       operations.sort(
         (left, right) => right.createdAt.compareTo(left.createdAt),

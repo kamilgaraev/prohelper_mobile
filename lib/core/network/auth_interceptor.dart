@@ -2,6 +2,7 @@ import 'package:dio/dio.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../storage/secure_storage_service.dart';
 import '../sync/field_attachment_contract.dart';
+import '../sync/site_request_creation.dart';
 import '../../features/auth/domain/auth_provider.dart';
 import '../../features/auth/domain/auth_session_provider.dart';
 
@@ -14,7 +15,7 @@ final authRetryClientFactoryProvider = Provider<Dio Function()>(
 );
 
 class AuthInterceptor extends Interceptor {
-  Future<String?>? _refreshFuture;
+  ({String? scope, Future<String?> token})? _activeRefresh;
   final Ref _ref;
 
   AuthInterceptor(this._ref);
@@ -29,10 +30,8 @@ class AuthInterceptor extends Interceptor {
       return;
     }
 
-    if (!_attachmentContextCurrent(options)) {
-      handler.reject(
-        DioException(requestOptions: options, type: DioExceptionType.cancel),
-      );
+    if (!_requestContextCurrent(options)) {
+      handler.reject(_contextChanged(options));
       return;
     }
     if (_hasAuthorizationHeader(options.headers)) {
@@ -41,16 +40,13 @@ class AuthInterceptor extends Interceptor {
     }
 
     final token = await _ref.read(secureStorageProvider).getToken();
-    if (!_attachmentContextCurrent(options)) {
-      handler.reject(
-        DioException(requestOptions: options, type: DioExceptionType.cancel),
-      );
+    if (!_requestContextCurrent(options)) {
+      handler.reject(_contextChanged(options));
       return;
     }
     if (token != null && token.isNotEmpty) {
       options.headers['Authorization'] = 'Bearer $token';
-    } else if (options.extra.containsKey(attachmentScopeExtra) ||
-        _isOfflineUnlocked()) {
+    } else if (_expectedScope(options) != null || _isOfflineUnlocked()) {
       handler.reject(
         DioException(
           requestOptions: options,
@@ -63,12 +59,19 @@ class AuthInterceptor extends Interceptor {
     handler.next(options);
   }
 
-  bool _attachmentContextCurrent(RequestOptions options) {
-    final expected = options.extra[attachmentScopeExtra];
+  Object? _expectedScope(RequestOptions options) =>
+      options.extra[attachmentScopeExtra] ??
+      options.extra[siteRequestCreationScopeExtra];
+
+  bool _requestContextCurrent(RequestOptions options) {
+    final expected = _expectedScope(options);
     if (expected == null) return true;
     return _ref.read(authOrganizationSwitchCountProvider) == 0 &&
         attachmentScopeForAuth(_ref.read(authProvider)) == expected;
   }
+
+  DioException _contextChanged(RequestOptions options) =>
+      DioException(requestOptions: options, type: DioExceptionType.cancel);
 
   bool _isOfflineUnlocked() {
     try {
@@ -80,6 +83,20 @@ class AuthInterceptor extends Interceptor {
   }
 
   @override
+  void onResponse(
+    Response<dynamic> response,
+    ResponseInterceptorHandler handler,
+  ) {
+    final options = response.requestOptions;
+    if (options.extra.containsKey(siteRequestCreationScopeExtra) &&
+        !_requestContextCurrent(options)) {
+      handler.reject(_contextChanged(options));
+      return;
+    }
+    handler.next(response);
+  }
+
+  @override
   Future<void> onError(
     DioException err,
     ErrorInterceptorHandler handler,
@@ -87,6 +104,11 @@ class AuthInterceptor extends Interceptor {
     final requestOptions = err.requestOptions;
     if (requestOptions.extra['skip_auth'] == true) {
       handler.next(err);
+      return;
+    }
+
+    if (!_requestContextCurrent(requestOptions)) {
+      handler.next(_contextChanged(requestOptions));
       return;
     }
 
@@ -102,9 +124,18 @@ class AuthInterceptor extends Interceptor {
     }
 
     if (requestOptions.extra.containsKey(attachmentScopeExtra)) {
-      if (_attachmentContextCurrent(requestOptions)) {
-        await _invalidateSession(requestOptions);
-      }
+      await _invalidateSession(requestOptions);
+      handler.next(err);
+      return;
+    }
+
+    if (requestOptions.extra.containsKey(siteRequestCreationScopeExtra) &&
+        (requestOptions.data is! Map ||
+            requestOptions.headers['Idempotency-Key']
+                    ?.toString()
+                    .trim()
+                    .isNotEmpty !=
+                true)) {
       handler.next(err);
       return;
     }
@@ -128,8 +159,15 @@ class AuthInterceptor extends Interceptor {
     try {
       refreshedToken = await _refreshToken(requestOptions);
     } on DioException catch (refreshError) {
+      if (!_requestContextCurrent(requestOptions)) {
+        handler.next(_contextChanged(requestOptions));
+        return;
+      }
       if (_isSessionRejected(refreshError)) {
-        await _invalidateSession(refreshError.requestOptions);
+        await _invalidateSession(
+          requestOptions,
+          failedRequest: refreshError.requestOptions,
+        );
       }
       handler.next(refreshError.copyWith(requestOptions: requestOptions));
       return;
@@ -143,6 +181,10 @@ class AuthInterceptor extends Interceptor {
       );
       return;
     }
+    if (!_requestContextCurrent(requestOptions)) {
+      handler.next(_contextChanged(requestOptions));
+      return;
+    }
     if (refreshedToken == null) {
       handler.next(err);
       return;
@@ -153,9 +195,21 @@ class AuthInterceptor extends Interceptor {
 
     try {
       final retryClient = _ref.read(authRetryClientFactoryProvider)();
+      if (!_requestContextCurrent(requestOptions)) {
+        handler.next(_contextChanged(requestOptions));
+        return;
+      }
       final response = await retryClient.fetch<dynamic>(requestOptions);
+      if (!_requestContextCurrent(requestOptions)) {
+        handler.next(_contextChanged(requestOptions));
+        return;
+      }
       handler.resolve(response);
     } on DioException catch (retryError) {
+      if (!_requestContextCurrent(requestOptions)) {
+        handler.next(_contextChanged(requestOptions));
+        return;
+      }
       if (_isSessionRejected(retryError)) {
         await _invalidateSession(requestOptions);
       }
@@ -164,23 +218,27 @@ class AuthInterceptor extends Interceptor {
   }
 
   Future<String?> _refreshToken(RequestOptions requestOptions) async {
-    final activeRefresh = _refreshFuture;
-    if (activeRefresh != null) {
-      return activeRefresh;
+    final scope = attachmentScopeForAuth(_ref.read(authProvider));
+    final activeRefresh = _activeRefresh;
+    if (activeRefresh != null && activeRefresh.scope == scope) {
+      return activeRefresh.token;
     }
 
     final refresh = _performRefresh(requestOptions);
-    _refreshFuture = refresh;
+    _activeRefresh = (scope: scope, token: refresh);
     try {
       return await refresh;
     } finally {
-      _refreshFuture = null;
+      if (identical(_activeRefresh?.token, refresh)) _activeRefresh = null;
     }
   }
 
   Future<String?> _performRefresh(RequestOptions requestOptions) async {
     final storage = _ref.read(secureStorageProvider);
     final currentToken = await storage.getToken();
+    if (!_requestContextCurrent(requestOptions)) {
+      throw _contextChanged(requestOptions);
+    }
     if (currentToken == null || currentToken.isEmpty) {
       return null;
     }
@@ -203,7 +261,13 @@ class AuthInterceptor extends Interceptor {
       ),
     );
 
+    if (!_requestContextCurrent(requestOptions)) {
+      throw _contextChanged(requestOptions);
+    }
     final response = await refreshClient.post('/auth/refresh');
+    if (!_requestContextCurrent(requestOptions)) {
+      throw _contextChanged(requestOptions);
+    }
     final responseData = response.data;
     final payload =
         responseData is Map<String, dynamic> ? responseData['data'] : null;
@@ -212,11 +276,9 @@ class AuthInterceptor extends Interceptor {
 
     if (refreshedToken is String && refreshedToken.isNotEmpty) {
       await storage.mutateAuth(() async {
-        if (await storage.getToken() != currentToken) {
-          throw DioException(
-            requestOptions: requestOptions,
-            type: DioExceptionType.cancel,
-          );
+        if (await storage.getToken() != currentToken ||
+            !_requestContextCurrent(requestOptions)) {
+          throw _contextChanged(requestOptions);
         }
         await storage.saveToken(refreshedToken);
         await storage.rebindOfflineAuthToken(refreshedToken);
@@ -231,17 +293,25 @@ class AuthInterceptor extends Interceptor {
     );
   }
 
-  Future<void> _invalidateSession(RequestOptions requestOptions) async {
+  Future<void> _invalidateSession(
+    RequestOptions requestOptions, {
+    RequestOptions? failedRequest,
+  }) async {
     final storage = _ref.read(secureStorageProvider);
     await storage.mutateAuth(() async {
       final currentToken = await storage.getToken();
-      final authorization = _authorizationHeader(requestOptions);
-      if (currentToken == null ||
+      final authorization = _authorizationHeader(
+        failedRequest ?? requestOptions,
+      );
+      if (!_requestContextCurrent(requestOptions) ||
+          currentToken == null ||
           (authorization != null && authorization != 'Bearer $currentToken')) {
         return;
       }
       await storage.clearAccessToken();
-      _ref.read(authSessionVersionProvider.notifier).state++;
+      if (_requestContextCurrent(requestOptions)) {
+        _ref.read(authSessionVersionProvider.notifier).state++;
+      }
     });
   }
 

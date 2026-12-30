@@ -4,6 +4,17 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:isar/isar.dart';
+import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
+import 'package:prohelpers_mobile/core/sync/site_request_creation.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_provider.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_store.dart';
+import 'package:prohelpers_mobile/features/auth/data/auth_session_identity.dart';
+import 'package:prohelpers_mobile/features/auth/domain/auth_provider.dart';
+import 'package:prohelpers_mobile/features/site_requests/domain/site_request_detail_provider.dart';
+import 'package:prohelpers_mobile/features/site_requests/presentation/screens/site_request_detail_screen.dart';
+import 'package:prohelpers_mobile/features/site_requests/presentation/screens/site_request_outbox_screen.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
 import 'package:prohelpers_mobile/core/storage/entity_snapshot_service.dart';
 import 'package:prohelpers_mobile/core/storage/entity_snapshot_store.dart';
@@ -22,6 +33,7 @@ import 'package:prohelpers_mobile/features/site_requests/presentation/screens/si
 
 import 'package:prohelpers_mobile/features/site_requests/data/site_requests_snapshot_adapter.dart';
 import '../../../helpers/memory_entity_snapshot_store.dart';
+import '../../../helpers/mobile_integration_test_helpers.dart';
 
 class _CachedSearchRepository extends SiteRequestsRepository {
   _CachedSearchRepository() : super(Dio());
@@ -195,6 +207,14 @@ class _FakeSiteRequestsNotifier extends SiteRequestsNotifier {
     );
   }
 
+  void publishRequests(List<SiteRequestModel> requests) {
+    state = state.copyWith(
+      requests: requests,
+      isLoading: false,
+      fromCache: false,
+    );
+  }
+
   final statusChanges = <(int, String, String?)>[];
   bool failNextStatusChange = false;
   Completer<void>? pendingStatusChange;
@@ -354,6 +374,202 @@ void main() {
       ),
     );
   }
+
+  testWidgets(
+    'outbox follows one request from offline creation to server detail',
+    (tester) async {
+      const owner = AuthSessionIdentity(
+        userId: 7,
+        organizationId: 10,
+        sessionId: 'session-a',
+      );
+      final auth = _OutboxAuthNotifier(owner);
+      final project = buildProject();
+      final projects = _FakeProjectsNotifier(project);
+      final requests = _FakeSiteRequestsNotifier(
+        requests: const [],
+        scope: SiteRequestsScope.all,
+      );
+      final store = _OutboxStore();
+      var offline = true;
+      final httpRequests = <RequestOptions>[];
+      final serverRequest = {
+        'id': 101,
+        'project_id': 15,
+        'title': 'Подтверждённый черновик',
+        'status': 'draft',
+        'priority': 'medium',
+        'request_type': 'material_request',
+        'created_at': '2026-03-14T10:00:00Z',
+      };
+      final dio = Dio(BaseOptions(baseUrl: 'https://mobile-api.test'))
+        ..interceptors.add(
+          InterceptorsWrapper(
+            onRequest: (options, handler) {
+              httpRequests.add(options);
+              if (offline) {
+                handler.reject(
+                  DioException(
+                    requestOptions: options,
+                    type: DioExceptionType.connectionError,
+                  ),
+                );
+                return;
+              }
+              handler.resolve(
+                Response(
+                  requestOptions: options,
+                  statusCode: options.method == 'POST' ? 201 : 200,
+                  data: {
+                    'success': true,
+                    'data':
+                        options.path.endsWith('/files')
+                            ? const []
+                            : serverRequest,
+                  },
+                ),
+              );
+            },
+          ),
+        );
+      String? scope() => attachmentScopeForAuth(auth.auth);
+      final queue = SyncQueueService(
+        store: store,
+        dio: dio,
+        currentScope: scope,
+      );
+      final repository = SiteRequestsRepository(
+        dio,
+        syncQueueServiceFuture: Future.value(queue),
+        currentAttachmentScope: scope,
+      );
+      await tester.runAsync(() async {
+        await expectLater(
+          repository.createSiteRequest({
+            'project_id': 15,
+            'title': 'Материалы без связи',
+            'request_type': 'material_request',
+          }),
+          throwsA(isA<SyncQueuedException>()),
+        );
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            authProvider.overrideWith((ref) => auth),
+            projectsProvider.overrideWith((ref) => projects),
+            knowledgeContextHelpProvider.overrideWith(
+              (ref, params) async => const KnowledgeContextHelpModel(
+                primary: null,
+                suggested: [],
+                context: {},
+              ),
+            ),
+            siteRequestsProvider.overrideWith((ref) => requests),
+            siteRequestsRepositoryProvider.overrideWithValue(repository),
+            siteRequestDetailProvider.overrideWith(
+              (ref, id) => SiteRequestDetailNotifier(repository, ref, id),
+            ),
+            syncQueueServiceProvider.overrideWith((ref) async => queue),
+          ],
+          child: const TickerMode(
+            enabled: false,
+            child: MaterialApp(home: SiteRequestsScreen()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      Finder inOutbox(String label) => find.descendant(
+        of: find.byType(SiteRequestOutboxScreen),
+        matching: find.text(label),
+      );
+      await tester.tap(find.text('Материалы без связи'));
+      await tester.pumpAndSettle();
+      expect(find.text('Сохранение заявки'), findsOneWidget);
+      expect(inOutbox('На устройстве'), findsOneWidget);
+      expect(inOutbox('Ещё не отправлена на согласование'), findsOneWidget);
+      expect(find.text('Открыть заявку'), findsNothing);
+      expect(
+        find.text(httpRequests.first.headers['Idempotency-Key'] as String),
+        findsNothing,
+      );
+
+      auth.setIdentity(
+        const AuthSessionIdentity(
+          userId: 8,
+          organizationId: 10,
+          sessionId: 'session-a',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(inOutbox('Материалы без связи'), findsNothing);
+      auth.setIdentity(
+        const AuthSessionIdentity(
+          userId: 7,
+          organizationId: 11,
+          sessionId: 'session-a',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(inOutbox('Материалы без связи'), findsNothing);
+      auth.setIdentity(owner);
+      projects.selectProject(
+        (Project()
+          ..serverId = 16
+          ..name = 'Другой объект'),
+      );
+      await tester.pumpAndSettle();
+      expect(inOutbox('Материалы без связи'), findsNothing);
+      projects.selectProject(project);
+      await tester.pumpAndSettle();
+      expect(inOutbox('Материалы без связи'), findsOneWidget);
+
+      offline = false;
+      final syncing = tester.runAsync(queue.retryQueuedOperations);
+      requests.publishRequests([SiteRequestModel.fromJson(serverRequest)]);
+      expect((await syncing)?.successCount, 1);
+      await tester.pumpAndSettle();
+      expect(inOutbox('На устройстве'), findsNothing);
+      expect(inOutbox('Черновик на сервере'), findsOneWidget);
+      expect(find.text('На согласовании'), findsNothing);
+
+      await tester.tap(find.widgetWithText(FilledButton, 'Открыть заявку'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        await Future<void>.delayed(Duration.zero);
+      });
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<SiteRequestDetailScreen>(
+              find.byType(SiteRequestDetailScreen),
+            )
+            .id,
+        101,
+      );
+      expect(
+        httpRequests.where((request) => request.path == '/site-requests/101'),
+        hasLength(1),
+      );
+      expect(
+        httpRequests.where((request) => request.method == 'POST'),
+        hasLength(2),
+      );
+      expect(
+        httpRequests[0].headers['Idempotency-Key'],
+        httpRequests[1].headers['Idempotency-Key'],
+      );
+
+      Navigator.of(tester.element(find.byType(SiteRequestDetailScreen))).pop();
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('Черновик на сервере'), findsNothing);
+      expect(find.text('Подтверждённый черновик'), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'request details area and create action have separate hit targets',
@@ -1174,4 +1390,70 @@ SiteRequestModel _buildRequest({
     ..projectName = 'Дом 300м Царево'
     ..availableTransitions = transitions
     ..createdAt = createdAt;
+}
+
+class _OutboxAuthNotifier extends TestAuthNotifier {
+  _OutboxAuthNotifier(AuthSessionIdentity owner)
+    : super(
+        user: MostTestData.user(),
+        storage: MemorySecureStorageService(),
+        authenticated: true,
+        sessionIdentity: owner,
+      );
+
+  AuthState get auth => state;
+
+  void setIdentity(AuthSessionIdentity owner) {
+    state = AuthAuthenticated(state.user!, sessionIdentity: owner);
+  }
+}
+
+class _OutboxStore implements SiteRequestReceiptStore {
+  final _operations = <int, QueuedSyncOperation>{};
+  final _receipts =
+      <SiteRequestOutboxScope, List<SiteRequestCreationReceipt>>{};
+  var _nextId = 1;
+
+  @override
+  Future<void> acknowledgeSiteRequest(
+    SiteRequestOutboxScope scope,
+    SiteRequestCreationReceipt receipt,
+  ) async {
+    _operations.remove(receipt.operationId);
+    (_receipts[scope] ??= []).add(receipt);
+  }
+
+  @override
+  Future<void> clearSiteRequestReceipts(String owner) async {
+    _receipts.removeWhere((scope, _) => scope.owner == owner);
+  }
+
+  @override
+  Future<List<SiteRequestCreationReceipt>> siteRequestReceipts(
+    SiteRequestOutboxScope scope,
+    DateTime now,
+  ) async => _receipts[scope] ?? const [];
+
+  @override
+  Future<List<QueuedSyncOperation>> all() async => _operations.values.toList();
+
+  @override
+  Future<void> delete(int id) async {
+    _operations.remove(id);
+  }
+
+  @override
+  Future<List<QueuedSyncOperation>> due(DateTime now) async =>
+      _operations.values
+          .where((op) => op.status == SyncOperationStatuses.queued)
+          .toList();
+
+  @override
+  Future<QueuedSyncOperation?> get(int id) async => _operations[id];
+
+  @override
+  Future<QueuedSyncOperation> put(QueuedSyncOperation operation) async {
+    if (operation.id == Isar.autoIncrement) operation.id = _nextId++;
+    return _operations[operation.id] = operation;
+  }
 }
