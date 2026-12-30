@@ -18,6 +18,7 @@ import '../domain/schedule_provider.dart';
 import 'schedule_daily_plans_screen.dart';
 import 'schedule_display_name.dart';
 import 'schedule_details_screen.dart';
+import 'schedule_progress.dart';
 
 enum _ScheduleFilter {
   all('Все'),
@@ -303,7 +304,7 @@ class _ScheduleScreenState extends ConsumerState<ScheduleScreen> {
       _ScheduleFilter.atRisk => _hasAttention(schedule),
       _ScheduleFilter.overdue => schedule.overdueTasksCount > 0,
       _ScheduleFilter.active => _isActiveSchedule(schedule),
-      _ScheduleFilter.completed => _isCompletedSchedule(schedule),
+      _ScheduleFilter.completed => schedule.isCompleted,
     };
   }
 }
@@ -384,7 +385,7 @@ class _ScheduleSummaryGrid extends StatelessWidget {
         ),
         _ScheduleSummaryCard(
           title: 'Средний прогресс',
-          value: '${summary.averageProgressPercent.toStringAsFixed(1)}%',
+          value: formatScheduleProgress(summary.averageProgressPercent),
           icon: Icons.bar_chart_rounded,
           color: AppColors.warning,
         ),
@@ -489,6 +490,7 @@ class _ScheduleCard extends StatelessWidget {
     final theme = Theme.of(context);
     final statusColor = _parseColor(schedule.statusColor);
     final progressColor = _parseColor(schedule.progressColor);
+    final progress = formatScheduleProgress(schedule.overallProgressPercent);
     final healthLabel = _healthStatusLabel(schedule.healthStatus);
     final healthColor = _healthStatusColor(context, schedule.healthStatus);
     final hasAttention = _hasAttention(schedule);
@@ -572,7 +574,7 @@ class _ScheduleCard extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
-                  'Прогресс ${schedule.overallProgressPercent.toStringAsFixed(1)}%',
+                  'Прогресс $progress',
                   style: AppTypography.bodyMedium(
                     context,
                   ).copyWith(fontWeight: FontWeight.w700),
@@ -587,17 +589,11 @@ class _ScheduleCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 8),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(999),
-            child: LinearProgressIndicator(
-              value: (schedule.overallProgressPercent.clamp(0, 100)) / 100,
-              minHeight: 8,
-              color: progressColor,
-              backgroundColor: theme.colorScheme.outline.withValues(
-                alpha: 0.12,
-              ),
-            ),
+          ScheduleProgressIndicator(
+            progressPercent: schedule.overallProgressPercent,
+            color: progressColor,
           ),
+          ScheduleCompletionSummary(schedule: schedule),
           const SizedBox(height: 14),
           Wrap(
             spacing: 8,
@@ -606,7 +602,7 @@ class _ScheduleCard extends StatelessWidget {
               _MetaPill(
                 icon: Icons.event_outlined,
                 label:
-                    '${_formatDate(schedule.plannedStartDate)} - ${_formatDate(schedule.plannedEndDate)}',
+                    '${formatScheduleDate(schedule.plannedStartDate)} - ${formatScheduleDate(schedule.plannedEndDate)}',
               ),
               if (schedule.plannedDurationDays != null)
                 _MetaPill(
@@ -616,7 +612,8 @@ class _ScheduleCard extends StatelessWidget {
               if (schedule.actualStartDate != null)
                 _MetaPill(
                   icon: Icons.play_arrow_rounded,
-                  label: 'Старт: ${_formatDate(schedule.actualStartDate)}',
+                  label:
+                      'Старт: ${formatScheduleDate(schedule.actualStartDate)}',
                 ),
             ],
           ),
@@ -723,22 +720,13 @@ List<ScheduleItemModel> _sortSchedules(List<ScheduleItemModel> schedules) {
 bool _hasAttention(ScheduleItemModel schedule) {
   return schedule.overdueTasksCount > 0 ||
       _isHealthProblem(schedule.healthStatus) ||
-      (!_isCompletedSchedule(schedule) &&
+      (!schedule.isCompleted &&
           schedule.criticalPathCalculated == false &&
           schedule.tasksCount > 0);
 }
 
-bool _isCompletedSchedule(ScheduleItemModel schedule) {
-  final value =
-      '${schedule.status} ${schedule.statusLabel}'.trim().toLowerCase();
-  return value.contains('completed') ||
-      value.contains('done') ||
-      value.contains('finished') ||
-      value.contains('заверш');
-}
-
 bool _isActiveSchedule(ScheduleItemModel schedule) {
-  if (_isCompletedSchedule(schedule)) {
+  if (schedule.isCompleted) {
     return false;
   }
 
@@ -789,21 +777,6 @@ int _boolPriority(bool value) => value ? 1 : 0;
 DateTime _dateSortValue(String? value) {
   final parsed = value == null ? null : DateTime.tryParse(value);
   return parsed ?? DateTime(9999);
-}
-
-String _formatDate(String? value) {
-  if (value == null || value.isEmpty) {
-    return 'Дата не указана';
-  }
-
-  final date = DateTime.tryParse(value);
-  if (date == null) {
-    return value;
-  }
-
-  final day = date.day.toString().padLeft(2, '0');
-  final month = date.month.toString().padLeft(2, '0');
-  return '$day.$month.${date.year}';
 }
 
 Color _parseColor(String value) {

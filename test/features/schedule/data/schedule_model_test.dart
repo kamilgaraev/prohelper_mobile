@@ -9,7 +9,7 @@ void main() {
         'total_schedules': 1,
         'active_schedules': 1,
         'completed_schedules': 0,
-        'average_progress_percent': 42.5,
+        'average_progress_percent': 66.67,
       },
       'schedules': [
         {
@@ -19,7 +19,10 @@ void main() {
           'status': 'active',
           'status_label': 'Активный',
           'status_color': '#3B82F6',
-          'overall_progress_percent': 42.5,
+          'overall_progress_percent': 66.67,
+          'progress_method': 'hours',
+          'ready_for_completion': false,
+          'completion_blockers': ['Не все работы подтверждены.'],
           'progress_color': '#3B82F6',
           'health_status': 'at_risk',
           'critical_path_calculated': true,
@@ -31,8 +34,14 @@ void main() {
     });
 
     expect(overview.project.name, 'Дом 300м Царево');
-    expect(overview.summary.averageProgressPercent, 42.5);
-    expect(overview.schedules.single.statusLabel, 'Активный');
+    expect(overview.summary.averageProgressPercent, 66.67);
+    final schedule = overview.schedules.single;
+    expect(schedule.statusLabel, 'Активный');
+    expect(schedule.overallProgressPercent, 66.67);
+    expect(schedule.progressMethod, ScheduleProgressMethod.hours);
+    expect(schedule.readyForCompletion, isFalse);
+    expect(schedule.completionBlockers, ['Не все работы подтверждены.']);
+    expect(schedule.isCompleted, isFalse);
   });
 
   test('rejects missing overview summary', () {

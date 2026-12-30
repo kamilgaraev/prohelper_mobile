@@ -102,7 +102,9 @@ const _schedule = ScheduleItemModel(
   status: 'active',
   statusLabel: 'В работе',
   statusColor: '#34C759',
-  overallProgressPercent: 63,
+  overallProgressPercent: 100,
+  progressMethod: ScheduleProgressMethod.equal,
+  readyForCompletion: true,
   progressColor: '#34C759',
   healthStatus: 'healthy',
   plannedStartDate: '2026-03-01',
@@ -129,7 +131,7 @@ const _task = ScheduleTaskModel(
   status: 'in_progress',
   statusLabel: 'В работе',
   statusColor: '#34C759',
-  progressPercent: 43,
+  progressPercent: 53.33,
   isCritical: true,
   level: 1,
   childrenCount: 0,
@@ -472,6 +474,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      expect(find.text('Прогресс 100%'), findsOneWidget);
+      expect(find.text('Готов к завершению'), findsOneWidget);
+      expect(find.textContaining('Фактическое завершение'), findsNothing);
       await tester.scrollUntilVisible(
         find.text('Параметры графика'),
         250,
@@ -485,6 +490,7 @@ void main() {
         scrollable: find.byType(Scrollable).first,
       );
       expect(find.text('0.0001/0.001 погонный метр'), findsOneWidget);
+      expect(find.text('53,33%'), findsOneWidget);
       expect(
         find.textContaining('Монтаж внутренних инженерных систем'),
         findsWidgets,
@@ -529,6 +535,7 @@ void main() {
         );
         expect(find.text('Сроки и выполнение'), findsOneWidget);
         expect(find.text('Окончание'), findsOneWidget);
+        expect(find.text('53,33%'), findsOneWidget);
         expect(find.textContaining('погонный метр'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },

@@ -52,6 +52,9 @@ void main() {
       expect(overview.data?.project.name, 'Объект');
       expect(overview.fromCache, isTrue);
       expect(detail.data?.schedule.name, 'График 7');
+      expect(detail.data?.schedule.progressMethod, isNull);
+      expect(detail.data?.schedule.readyForCompletion, isNull);
+      expect(detail.data?.schedule.completionBlockers, isEmpty);
       expect(detail.fromCache, isTrue);
       expect(daily.data?.single.scheduleName, 'График 7');
       expect(daily.fromCache, isTrue);
@@ -60,6 +63,71 @@ void main() {
       expect(repository.dailyFetchCount, 1);
     },
   );
+
+  test('снимок графика сбрасывает завершение после отзыва факта', () async {
+    final repository = _ScheduleRepository();
+    final adapter = ScheduleSnapshotAdapter(
+      repository: repository,
+      snapshots: Future.value(
+        EntitySnapshotService(
+          store: MemoryEntitySnapshotStore(),
+          resolveOwner: () => const EntitySnapshotOwner(userId: 7, orgId: 10),
+        ),
+      ),
+    );
+
+    repository.detailPayload = {
+      ..._detail,
+      'schedule': {
+        ..._schedule,
+        'overall_progress_percent': 100,
+        'progress_method': 'quantity',
+        'ready_for_completion': true,
+        'completion_blockers': <String>[],
+        'status': 'completed',
+        'status_label': 'Завершено',
+        'actual_start_date': '2026-09-01',
+        'actual_end_date': '2026-09-26',
+      },
+    };
+    final completed = await adapter.loadDetail(
+      online: true,
+      scheduleId: 7,
+      projectId: 15,
+    );
+    expect(completed.data?.schedule.isCompleted, isTrue);
+    expect(completed.data?.schedule.readyForCompletion, isTrue);
+    expect(completed.data?.schedule.actualEndDate, '2026-09-26');
+
+    repository.detailPayload = {
+      ..._detail,
+      'schedule': {
+        ..._schedule,
+        'overall_progress_percent': 99.99,
+        'progress_method': 'quantity',
+        'ready_for_completion': false,
+        'completion_blockers': ['Подтвердите оставшиеся работы.'],
+        'actual_start_date': '2026-09-01',
+        'actual_end_date': null,
+      },
+    };
+    await adapter.loadDetail(online: true, scheduleId: 7, projectId: 15);
+    final reopened = await adapter.loadDetail(
+      online: false,
+      scheduleId: 7,
+      projectId: 15,
+    );
+    expect(reopened.fromCache, isTrue);
+    expect(reopened.data?.schedule.overallProgressPercent, 99.99);
+    expect(reopened.data?.schedule.isCompleted, isFalse);
+    expect(reopened.data?.schedule.readyForCompletion, isFalse);
+    expect(reopened.data?.schedule.completionBlockers, [
+      'Подтвердите оставшиеся работы.',
+    ]);
+    expect(reopened.data?.schedule.actualStartDate, '2026-09-01');
+    expect(reopened.data?.schedule.actualEndDate, isNull);
+    expect(repository.detailFetchCount, 2);
+  });
 
   test('403 дневного плана запрещает показ старого кеша офлайн', () async {
     final store = MemoryEntitySnapshotStore();
@@ -166,6 +234,7 @@ class _ScheduleRepository extends ScheduleRepository {
   var dailyFetchCount = 0;
   var dailyPermissionDenied = false;
   int? dailyErrorStatusCode;
+  Map<String, dynamic> detailPayload = _detail;
 
   @override
   Future<Map<String, dynamic>> fetchSchedulesPayload({
@@ -181,7 +250,7 @@ class _ScheduleRepository extends ScheduleRepository {
   ) async {
     detailFetchCount++;
     expect(scheduleId, 7);
-    return _detail;
+    return detailPayload;
   }
 
   @override
