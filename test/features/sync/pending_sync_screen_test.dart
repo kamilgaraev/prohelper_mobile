@@ -4,7 +4,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:prohelpers_mobile/core/providers/module_provider.dart';
-import 'package:prohelpers_mobile/core/sync/field_attachment_contract.dart';
+import 'package:prohelpers_mobile/core/network/auth_interceptor.dart';
 import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_draft.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
@@ -252,7 +252,10 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
       expect(find.byType(AppLoadingState), findsOneWidget);
-      expect(request!.extra[attachmentScopeExtra], '7:10:session-a');
+      expect(request!.extra[scopedReadSessionExtra], (
+        owner: '7:10:session-a',
+        sessionVersion: 0,
+      ));
 
       changeContext(container);
       await tester.pumpAndSettle();

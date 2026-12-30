@@ -6,6 +6,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:prohelpers_mobile/core/network/auth_interceptor.dart';
+import 'package:prohelpers_mobile/core/network/api_exception.dart';
 import 'package:prohelpers_mobile/core/network/dio_client.dart';
 import 'package:prohelpers_mobile/core/storage/secure_storage_service.dart';
 import 'package:prohelpers_mobile/core/sync/field_attachment_contract.dart';
@@ -19,8 +20,216 @@ import 'package:prohelpers_mobile/features/auth/data/user_model.dart';
 import 'package:prohelpers_mobile/features/auth/domain/auth_provider.dart';
 import 'package:prohelpers_mobile/features/auth/domain/auth_session_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repository.dart';
+import 'package:prohelpers_mobile/features/warehouse/data/warehouse_repository.dart';
 
 void main() {
+  for (final (label, path) in [
+    ('движения', '/warehouse/movements/15/photos'),
+    ('остатка', '/warehouse/balances/3/8/photos'),
+  ]) {
+    test('галерея $label обновляет токен и повторяет только GET', () async {
+      final storage = _MemorySecureStorage()..token = 'expired-token';
+      final auth = _ScopedAuthNotifier(storage);
+      final calls = <(String, String, Object?)>[];
+      final adapter =
+          _AuthHttpAdapter()
+            ..respond = (options) async {
+              final token = options.headers['Authorization'];
+              calls.add((options.method, options.path, token));
+              if (options.path == '/auth/refresh') {
+                return const _AdapterResponse(
+                  statusCode: 200,
+                  body: '{"data":{"token":"fresh-token"}}',
+                );
+              }
+              return token == 'Bearer expired-token'
+                  ? const _AdapterResponse(statusCode: 401, body: '{}')
+                  : const _AdapterResponse(
+                    statusCode: 200,
+                    body: '{"data":[{"id":4,"url":"https://photo.test/4"}]}',
+                  );
+            };
+      final container = _container(adapter, storage, auth: auth);
+      addTearDown(container.dispose);
+      final repo = _warehouse(container, adapter);
+      final session = (owner: auth.scope!, sessionVersion: 0);
+      final photos =
+          await (label == 'движения'
+              ? repo.getMovementPhotos(15, scopedSession: session)
+              : repo.getBalancePhotos(3, 8, scopedSession: session));
+
+      expect(photos.single.id, 4);
+      expect(calls, [
+        ('GET', path, 'Bearer expired-token'),
+        ('POST', '/auth/refresh', 'Bearer expired-token'),
+        ('GET', path, 'Bearer fresh-token'),
+      ]);
+      expect(storage.token, 'fresh-token');
+      expect(container.read(authSessionVersionProvider), 0);
+    });
+  }
+
+  for (final change in [
+    'организации',
+    'пользователя',
+    'сессии',
+    'версии сессии',
+  ]) {
+    test('галерея не повторяет GET после смены $change при refresh', () async {
+      final storage = _MemorySecureStorage()..token = 'expired-token';
+      final auth = _ScopedAuthNotifier(storage);
+      final adapter = _AuthHttpAdapter();
+      final container = _container(adapter, storage, auth: auth);
+      addTearDown(container.dispose);
+      adapter.respond = (options) async {
+        if (options.path != '/auth/refresh') {
+          return const _AdapterResponse(statusCode: 401, body: '{}');
+        }
+        switch (change) {
+          case 'организации':
+            auth.useOrganization(44);
+          case 'пользователя':
+            auth.useOrganization(12, userId: 8);
+          case 'сессии':
+            auth.useOrganization(12, sessionId: 'session-2');
+          case 'версии сессии':
+            container.read(authSessionVersionProvider.notifier).state++;
+        }
+        return const _AdapterResponse(
+          statusCode: 200,
+          body: '{"data":{"token":"stale-refresh-token"}}',
+        );
+      };
+
+      final repo = _warehouse(container, adapter);
+      await expectLater(
+        repo.getMovementPhotos(
+          15,
+          scopedSession: (owner: auth.scope!, sessionVersion: 0),
+        ),
+        throwsA(
+          isA<ApiException>().having(
+            (error) => error.message,
+            'message',
+            'Запрос был отменен.',
+          ),
+        ),
+      );
+      expect(
+        adapter.requests.map((options) => (options.method, options.path)),
+        [('GET', '/warehouse/movements/15/photos'), ('POST', '/auth/refresh')],
+      );
+      expect(storage.token, 'expired-token');
+    });
+  }
+
+  test(
+    'отмена просмотра сохраняет обновлённый токен без повтора GET',
+    () async {
+      final storage = _MemorySecureStorage()..token = 'expired-token';
+      final auth = _ScopedAuthNotifier(storage);
+      final cancel = CancelToken();
+      final adapter =
+          _AuthHttpAdapter()
+            ..respond = (options) async {
+              if (options.path == '/auth/refresh') {
+                cancel.cancel();
+                return const _AdapterResponse(
+                  statusCode: 200,
+                  body: '{"data":{"token":"fresh-token"}}',
+                );
+              }
+              return const _AdapterResponse(statusCode: 401, body: '{}');
+            };
+      final container = _container(adapter, storage, auth: auth);
+      addTearDown(container.dispose);
+      await expectLater(
+        _warehouse(container, adapter).getMovementPhotos(
+          15,
+          scopedSession: (owner: auth.scope!, sessionVersion: 0),
+          cancelToken: cancel,
+        ),
+        throwsA(isA<ApiException>()),
+      );
+      await pumpEventQueue();
+
+      expect(
+        adapter.requests.map((options) => (options.method, options.path)),
+        [('GET', '/warehouse/movements/15/photos'), ('POST', '/auth/refresh')],
+      );
+      expect(storage.token, 'fresh-token');
+      expect(container.read(authSessionVersionProvider), 0);
+    },
+  );
+
+  test('маркер чтения отклоняет чужой GET и любой POST до отправки', () async {
+    final storage = _MemorySecureStorage()..token = 'token';
+    final auth = _ScopedAuthNotifier(storage);
+    final adapter = _AuthHttpAdapter();
+    final container = _container(adapter, storage, auth: auth);
+    addTearDown(container.dispose);
+    final dio =
+        container.read(dioProvider)
+          ..options.baseUrl = 'https://mobile-api.test'
+          ..httpClientAdapter = adapter;
+
+    for (final (method, owner) in [
+      ('GET', '7:44:session-1'),
+      ('POST', auth.scope!),
+    ]) {
+      await expectLater(
+        dio.request<dynamic>(
+          '/warehouse/movements/15/photos',
+          options: Options(
+            method: method,
+            extra: {scopedReadSessionExtra: (owner: owner, sessionVersion: 0)},
+          ),
+        ),
+        throwsA(
+          isA<DioException>().having(
+            (error) => error.type,
+            'type',
+            DioExceptionType.cancel,
+          ),
+        ),
+      );
+    }
+
+    expect(adapter.requests, isEmpty);
+    expect(storage.token, 'token');
+  });
+
+  test('ответ галереи прежней организации отклоняется', () async {
+    final storage = _MemorySecureStorage()..token = 'token';
+    final auth = _ScopedAuthNotifier(storage);
+    final adapter =
+        _AuthHttpAdapter()
+          ..respond = (_) async {
+            auth.useOrganization(44);
+            return const _AdapterResponse(
+              statusCode: 200,
+              body: '{"data":[{"id":4,"url":"https://photo.test/4"}]}',
+            );
+          };
+    final container = _container(adapter, storage, auth: auth);
+    addTearDown(container.dispose);
+    await expectLater(
+      _warehouse(container, adapter).getMovementPhotos(
+        15,
+        scopedSession: (owner: auth.scope!, sessionVersion: 0),
+      ),
+      throwsA(
+        isA<ApiException>().having(
+          (error) => error.message,
+          'message',
+          'Запрос был отменен.',
+        ),
+      ),
+    );
+    expect(adapter.requests.single.method, 'GET');
+    expect(storage.token, 'token');
+  });
+
   test('durable multipart is sent again with the same key after 401', () async {
     final storage = _MemorySecureStorage()..token = 'expired-token';
     final auth = _ScopedAuthNotifier(storage);
@@ -936,6 +1145,15 @@ const _siteRequestPayload = {
 SiteRequestsRepository _siteRequests(Dio dio, _ScopedAuthNotifier auth) =>
     SiteRequestsRepository(dio, currentAttachmentScope: () => auth.scope);
 
+WarehouseRepository _warehouse(
+  ProviderContainer container,
+  _AuthHttpAdapter adapter,
+) => WarehouseRepository(
+  container.read(dioProvider)
+    ..options.baseUrl = 'https://mobile-api.test'
+    ..httpClientAdapter = adapter,
+);
+
 class _ScopedAuthNotifier extends AuthNotifier {
   _ScopedAuthNotifier(_MemorySecureStorage storage)
     : super(AuthRepository(Dio(), storage), storage, autoCheckAuth: false) {
@@ -944,13 +1162,17 @@ class _ScopedAuthNotifier extends AuthNotifier {
 
   String? get scope => attachmentScopeForAuth(state);
 
-  void useOrganization(int organizationId) {
+  void useOrganization(
+    int organizationId, {
+    int userId = 7,
+    String sessionId = 'session-1',
+  }) {
     state = AuthAuthenticated(
-      User()..serverId = 7,
+      User()..serverId = userId,
       sessionIdentity: AuthSessionIdentity(
-        userId: 7,
+        userId: userId,
         organizationId: organizationId,
-        sessionId: 'session-1',
+        sessionId: sessionId,
       ),
     );
   }

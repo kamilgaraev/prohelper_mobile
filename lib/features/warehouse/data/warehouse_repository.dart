@@ -5,6 +5,7 @@ import 'package:dio/dio.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/network/api_exception.dart';
+import '../../../core/network/auth_interceptor.dart';
 import '../../../core/network/dio_client.dart';
 import '../../../core/network/mobile_api_response.dart';
 import '../../../core/sync/field_attachment_contract.dart';
@@ -627,12 +628,12 @@ class WarehouseRepository extends SyncQueueAwareRepository {
 
   Future<List<WarehousePhotoModel>> getMovementPhotos(
     int movementId, {
-    String? expectedScope,
+    ScopedReadSession? scopedSession,
     CancelToken? cancelToken,
   }) {
     return _loadPhotos(
       '/warehouse/movements/$movementId/photos',
-      expectedScope: expectedScope,
+      scopedSession: scopedSession,
       cancelToken: cancelToken,
     );
   }
@@ -648,12 +649,12 @@ class WarehouseRepository extends SyncQueueAwareRepository {
   Future<List<WarehousePhotoModel>> getBalancePhotos(
     int warehouseId,
     int materialId, {
-    String? expectedScope,
+    ScopedReadSession? scopedSession,
     CancelToken? cancelToken,
   }) {
     return _loadPhotos(
       '/warehouse/balances/$warehouseId/$materialId/photos',
-      expectedScope: expectedScope,
+      scopedSession: scopedSession,
       cancelToken: cancelToken,
     );
   }
@@ -679,7 +680,7 @@ class WarehouseRepository extends SyncQueueAwareRepository {
 
   Future<List<WarehousePhotoModel>> _loadPhotos(
     String path, {
-    required String? expectedScope,
+    required ScopedReadSession? scopedSession,
     required CancelToken? cancelToken,
   }) async {
     try {
@@ -688,7 +689,7 @@ class WarehouseRepository extends SyncQueueAwareRepository {
         cancelToken: cancelToken,
         options: Options(
           extra: {
-            if (expectedScope != null) attachmentScopeExtra: expectedScope,
+            if (scopedSession != null) scopedReadSessionExtra: scopedSession,
           },
           followRedirects: false,
         ),

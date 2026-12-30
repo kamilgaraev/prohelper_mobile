@@ -107,18 +107,21 @@ class _WarehousePhotoReviewScreenState
     final repository = ref.read(warehouseRepositoryProvider);
     final ids = widget.target.identifiers;
     final movement = ids['movement_id'];
-    final owner = widget.reviewContext.owner;
+    final scopedSession = (
+      owner: widget.reviewContext.owner,
+      sessionVersion: widget.reviewContext.sessionVersion,
+    );
     if (movement != null) {
       return repository.getMovementPhotos(
         movement,
-        expectedScope: owner,
+        scopedSession: scopedSession,
         cancelToken: token,
       );
     }
     return repository.getBalancePhotos(
       ids['warehouse_id']!,
       ids['material_id']!,
-      expectedScope: owner,
+      scopedSession: scopedSession,
       cancelToken: token,
     );
   }
