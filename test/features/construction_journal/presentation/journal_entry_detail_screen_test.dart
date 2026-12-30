@@ -320,6 +320,8 @@ class _SubmitRepository extends ConstructionJournalRepository {
     int entryId, {
     String? idempotencyKey,
     int? journalId,
+    int? projectId,
+    ConstructionJournalEntryModel? entry,
   }) async {
     submitCalls++;
     throw const SyncQueuedException(requiresReview: true);

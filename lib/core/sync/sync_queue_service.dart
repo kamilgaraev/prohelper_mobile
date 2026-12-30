@@ -234,6 +234,7 @@ class SyncQueueService {
   Future<QueuedSyncOperation> enqueue(
     SyncQueueDraft draft, {
     DioException? initialFailure,
+    bool waitingForPredecessor = false,
   }) async {
     final scope = currentScope;
     if (requiresScope && (scope == null || scope.isEmpty)) {
@@ -271,6 +272,8 @@ class SyncQueueService {
       );
       if (initialFailure != null) {
         _recordInitialFailure(operation, initialFailure);
+      } else if (waitingForPredecessor) {
+        operation.lastBusinessError = SyncQueueMessages.waitingForPredecessor;
       }
       final stored = await _save(operation);
       if (requiresScope && scope != currentScope) {
@@ -302,6 +305,80 @@ class SyncQueueService {
     return _save(operation);
   }
 
+  Future<void> queueIfWaitingForPredecessor(SyncQueueDraft draft) async {
+    final scope = currentScope;
+    final provided = draft.payload['queue_scope']?.toString();
+    if (requiresScope &&
+        (scope == null ||
+            scope.isEmpty ||
+            (provided != null && provided.isNotEmpty && provided != scope))) {
+      throw const ApiException(SyncQueueMessages.permissionDenied);
+    }
+    final operations =
+        requiresScope ? await forCurrentOwner() : await _store.all();
+    if (scope != currentScope) {
+      throw const ApiException(SyncQueueMessages.permissionDenied);
+    }
+    if (operations.isEmpty) return;
+    final key = draft.payload['idempotency_key']?.toString();
+    final pending = QueuedSyncOperation.fromDraft(draft, createdAt: _now());
+    final group = syncQueueGroup(pending);
+    var waiting = false;
+    for (final earlier in operations) {
+      if (key != null &&
+          key.trim().isNotEmpty &&
+          earlier.moduleSlug == draft.moduleSlug &&
+          earlier.operationType == draft.operationType &&
+          earlier.endpoint == draft.endpoint &&
+          earlier.method == draft.method &&
+          earlier.payload['idempotency_key'] == key) {
+        if (earlier.status == SyncOperationStatuses.permissionDenied) {
+          throw const ApiException(
+            SyncQueueMessages.permissionDenied,
+            statusCode: 403,
+          );
+        }
+        throw SyncQueuedException(
+          queueId: earlier.id,
+          requiresReview: earlier.status != SyncOperationStatuses.queued,
+          message: earlier.lastBusinessError,
+        );
+      }
+      waiting = waiting || syncGroupsShareOrder(syncQueueGroup(earlier), group);
+    }
+    if (!waiting) return;
+    final operation = await enqueue(draft, waitingForPredecessor: true);
+    throw SyncQueuedException(
+      queueId: operation.id,
+      message: SyncQueueMessages.waitingForPredecessor,
+    );
+  }
+
+  Future<void> ensureOperationTurn(int operationId) async {
+    final scope = currentScope;
+    final operations =
+        requiresScope ? await forCurrentOwner() : await _store.all();
+    final operation =
+        operations.where((item) => item.id == operationId).firstOrNull;
+    if (scope != currentScope || operation == null) {
+      throw const ApiException(
+        SyncQueueMessages.permissionDenied,
+        statusCode: 403,
+      );
+    }
+    if (_waitsForPredecessor(operation, operations)) {
+      if (operation.status == SyncOperationStatuses.queued &&
+          operation.lastBusinessError == null) {
+        operation.lastBusinessError = SyncQueueMessages.waitingForPredecessor;
+        await _save(operation);
+      }
+      throw SyncQueuedException(
+        queueId: operation.id,
+        message: SyncQueueMessages.waitingForPredecessor,
+      );
+    }
+  }
+
   Future<QueuedSyncOperation?> markOperationSending(int operationId) async {
     final operation = await _store.get(operationId);
     if (operation == null || operation.status != SyncOperationStatuses.queued) {
@@ -314,17 +391,25 @@ class SyncQueueService {
         (scope == null || scope.isEmpty || operationScope != scope)) {
       throw const ApiException(SyncQueueMessages.permissionDenied);
     }
-    if (requiresScope && scope != currentScope) {
+    await ensureOperationTurn(operationId);
+    final current = await _store.get(operationId);
+    if (scope != currentScope ||
+        (requiresScope &&
+            current != null &&
+            current.payload['queue_scope'] != scope)) {
       throw const ApiException(SyncQueueMessages.permissionDenied);
     }
+    if (current == null || current.status != SyncOperationStatuses.queued) {
+      return null;
+    }
 
-    operation
+    current
       ..status = SyncOperationStatuses.sending
-      ..attemptCount = operation.attemptCount + 1
+      ..attemptCount = current.attemptCount + 1
       ..lastAttemptAt = _now()
       ..nextAttemptAt = null
       ..lastBusinessError = null;
-    return _save(operation);
+    return _save(current);
   }
 
   Future<List<QueuedSyncOperation>> all() {

@@ -25,6 +25,105 @@ import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repo
 import 'package:prohelpers_mobile/features/quality_control/data/quality_control_repository.dart';
 
 void main() {
+  group('порядок до первого сетевого запроса', () {
+    SyncQueueDraft issue(int material, String key) => SyncQueueDraft(
+      moduleSlug: 'warehouse',
+      operationType: 'write_off',
+      method: 'POST',
+      endpoint: '/warehouse/operations/write-off',
+      payload: {
+        'project_id': 7,
+        'warehouse_id': 11,
+        'material_id': material,
+        'idempotency_key': key,
+      },
+    );
+
+    test('форма не обгоняет конфликт и не дублирует ожидающий ключ', () async {
+      final store = _MemorySyncQueueStore();
+      var owner = 'first';
+      final service = SyncQueueService(
+        store: store,
+        dio: Dio(),
+        currentScope: () => owner,
+      );
+      final repository = _QueueAwareHarness(Future.value(service));
+      final first = await service.enqueue(issue(3, 'a'));
+      first.status = SyncOperationStatuses.conflict;
+      await service.update(first);
+      var sent = 0;
+      Future<void> start(int material) => repository.executeOrQueue<void>(
+        draft: issue(material, 'b'),
+        request: () async {
+          sent++;
+        },
+        businessMessage: 'Списание',
+      );
+
+      for (var attempt = 0; attempt < 2; attempt++) {
+        await expectLater(
+          start(3),
+          throwsA(
+            isA<SyncQueuedException>().having(
+              (error) => error.message,
+              'причина',
+              SyncQueueMessages.waitingForPredecessor,
+            ),
+          ),
+        );
+      }
+      expect(sent, 0);
+      final operations = await service.all();
+      expect(operations, hasLength(2));
+      expect(operations.last.attemptCount, 0);
+      expect(operations.last.payload['idempotency_key'], 'b');
+      expect(
+        operations.last.lastBusinessError,
+        SyncQueueMessages.waitingForPredecessor,
+      );
+      await repository.executeOrQueue<void>(
+        draft: issue(4, 'c'),
+        request: () async {
+          sent++;
+        },
+        businessMessage: 'Списание',
+      );
+      expect(sent, 1);
+      owner = 'second';
+      await start(3);
+      expect(sent, 2);
+      expect(await service.all(), hasLength(2));
+    });
+
+    test(
+      'подготовленная команда ждёт до первой отправки без расхода попытки',
+      () async {
+        final service = SyncQueueService(
+          store: _MemorySyncQueueStore(),
+          dio: Dio(),
+        );
+        final first = await service.enqueue(issue(3, 'a'));
+        final second = await service.enqueue(issue(3, 'b'));
+        await expectLater(
+          service.markOperationSending(second.id),
+          throwsA(isA<SyncQueuedException>()),
+        );
+        final saved = await service.get(second.id);
+        expect(saved?.status, SyncOperationStatuses.queued);
+        expect(saved?.attemptCount, 0);
+        expect(
+          saved?.lastBusinessError,
+          SyncQueueMessages.waitingForPredecessor,
+        );
+        await service.delete(first.id);
+        final ready = await service.markOperationSending(second.id);
+        expect(ready?.status, SyncOperationStatuses.sending);
+        expect(ready?.attemptCount, 1);
+        expect(ready?.lastBusinessError, isNull);
+      },
+    );
+  });
+
   test(
     'история доставки фото заявки хранит только доказанные исходы',
     () async {
@@ -2233,21 +2332,26 @@ void main() {
       );
 
       final sendingCreate = await service.markOperationSending(create.id);
-      final sendingSubmit = await service.markOperationSending(submit.id);
       expect(sendingCreate?.status, SyncOperationStatuses.sending);
-      expect(sendingSubmit?.status, SyncOperationStatuses.sending);
+      await expectLater(
+        service.markOperationSending(submit.id),
+        throwsA(isA<SyncQueuedException>()),
+      );
 
       final createAfterFailure = await service.recordInitialFailure(
         create.id,
         error,
       );
+      expect(createAfterFailure?.status, SyncOperationStatuses.queued);
+      expect(createAfterFailure?.attemptCount, 1);
+      await service.delete(create.id);
+      final sendingSubmit = await service.markOperationSending(submit.id);
+      expect(sendingSubmit?.status, SyncOperationStatuses.sending);
       final submitAfterFailure = await service.recordInitialFailure(
         submit.id,
         error,
       );
 
-      expect(createAfterFailure?.status, SyncOperationStatuses.queued);
-      expect(createAfterFailure?.attemptCount, 1);
       expect(submitAfterFailure?.status, SyncOperationStatuses.conflict);
       expect(submitAfterFailure?.attemptCount, 1);
       expect(

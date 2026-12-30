@@ -127,13 +127,35 @@ class MachineryOperationsRepository extends SyncQueueAwareRepository {
       ...action.payload,
       'idempotency_key': action.idempotencyKey,
     };
+    final (assetId, projectId) = switch (action) {
+      FinishShiftAction(:final assetId, :final projectId) ||
+      SubmitShiftAction(:final assetId, :final projectId) ||
+      CompleteMaintenanceAction(
+        :final assetId,
+        :final projectId,
+      ) => (assetId, projectId),
+      _ => (null, null),
+    };
+    final draft = SyncQueueDraft(
+      moduleSlug: 'machinery_operations',
+      operationType: action.operationType,
+      method: action.method,
+      endpoint: action.endpoint,
+      payload: {
+        ...payload,
+        if (assetId != null && assetId > 0)
+          queuedMachineryAssetIdField: assetId,
+        if (projectId != null && projectId > 0) 'queue_project_id': projectId,
+      },
+    );
+    await queueIfWaitingForPredecessor(draft);
 
     try {
       final response = await _dio.request<dynamic>(
-        action.endpoint,
+        draft.endpoint,
         data: payload,
         options: Options(
-          method: action.method,
+          method: draft.method,
           headers: {'Idempotency-Key': action.idempotencyKey},
         ),
       );
@@ -141,31 +163,7 @@ class MachineryOperationsRepository extends SyncQueueAwareRepository {
       return data.isEmpty ? null : data;
     } on DioException catch (error) {
       if (SyncQueueService.shouldQueueDioException(error)) {
-        final (assetId, projectId) = switch (action) {
-          FinishShiftAction(:final assetId, :final projectId) ||
-          SubmitShiftAction(:final assetId, :final projectId) ||
-          CompleteMaintenanceAction(
-            :final assetId,
-            :final projectId,
-          ) => (assetId, projectId),
-          _ => (null, null),
-        };
-        await queueAndThrow(
-          SyncQueueDraft(
-            moduleSlug: 'machinery_operations',
-            operationType: action.operationType,
-            method: action.method,
-            endpoint: action.endpoint,
-            payload: {
-              ...payload,
-              if (assetId != null && assetId > 0)
-                queuedMachineryAssetIdField: assetId,
-              if (projectId != null && projectId > 0)
-                'queue_project_id': projectId,
-            },
-          ),
-          cause: error,
-        );
+        await queueAndThrow(draft, cause: error);
       }
       throw ApiException.fromDio(error);
     } catch (_) {
@@ -192,26 +190,22 @@ class MachineryOperationsRepository extends SyncQueueAwareRepository {
       if (workDescription != null && workDescription.trim().isNotEmpty)
         'work_description': workDescription.trim(),
     };
+    final draft = SyncQueueDraft(
+      moduleSlug: 'machinery_operations',
+      operationType: 'create_shift_report',
+      method: 'POST',
+      endpoint: '/machinery-operations/shift-reports',
+      payload: payload,
+    );
+    await queueIfWaitingForPredecessor(draft);
 
     try {
-      final response = await _dio.post(
-        '/machinery-operations/shift-reports',
-        data: payload,
-      );
+      final response = await _dio.post(draft.endpoint, data: payload);
 
       return MachineryShiftReportModel.fromJson(_object(response.data));
     } on DioException catch (error) {
       if (SyncQueueService.shouldQueueDioException(error)) {
-        await queueAndThrow(
-          SyncQueueDraft(
-            moduleSlug: 'machinery_operations',
-            operationType: 'create_shift_report',
-            method: 'POST',
-            endpoint: '/machinery-operations/shift-reports',
-            payload: payload,
-          ),
-          cause: error,
-        );
+        await queueAndThrow(draft, cause: error);
       }
 
       throw ApiException.fromDio(error);

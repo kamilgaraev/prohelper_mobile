@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io';
 import 'dart:math';
 
 import 'package:dio/dio.dart';
@@ -257,6 +256,15 @@ class WarehouseRepository extends SyncQueueAwareRepository {
         'document_number': documentNumber!.trim(),
       'idempotency_key': idempotencyKey,
     };
+    final draft = SyncQueueDraft(
+      moduleSlug: 'warehouse',
+      operationType: 'write_off',
+      method: 'POST',
+      endpoint: endpoint,
+      payload: payload,
+    );
+    await queueIfWaitingForPredecessor(draft);
+
     try {
       await _dio.post(
         endpoint,
@@ -265,16 +273,7 @@ class WarehouseRepository extends SyncQueueAwareRepository {
       );
     } on DioException catch (error) {
       if (SyncQueueService.shouldQueueDioException(error)) {
-        await queueAndThrow(
-          SyncQueueDraft(
-            moduleSlug: 'warehouse',
-            operationType: 'write_off',
-            method: 'POST',
-            endpoint: endpoint,
-            payload: payload,
-          ),
-          cause: error,
-        );
+        await queueAndThrow(draft, cause: error);
       }
       throw ApiException.fromDio(
         error,
@@ -438,11 +437,21 @@ class WarehouseRepository extends SyncQueueAwareRepository {
       wirePayload.addAll(payload.incomingControlFiles[index].fields(prefix));
       attachments.add(payload.incomingControlFiles[index].attachment(prefix));
     }
+    final draft = SyncQueueDraft(
+      moduleSlug: 'warehouse',
+      operationType: 'create_receipt',
+      method: 'POST',
+      endpoint: '/warehouse/operations/receipt',
+      payload: {...wirePayload, if (scope != null) 'queue_scope': scope},
+      attachments: attachments,
+    );
+    await queueIfWaitingForPredecessor(draft);
+
     try {
       final formData = await incomingControlMultipart(wirePayload, attachments);
 
       final response = await _dio.post(
-        '/warehouse/operations/receipt',
+        draft.endpoint,
         data: formData,
         options: Options(headers: {'Idempotency-Key': idempotencyKey}),
       );
@@ -455,17 +464,7 @@ class WarehouseRepository extends SyncQueueAwareRepository {
       }
     } on DioException catch (error) {
       if (SyncQueueService.shouldQueueDioException(error)) {
-        await queueAndThrow(
-          SyncQueueDraft(
-            moduleSlug: 'warehouse',
-            operationType: 'create_receipt',
-            method: 'POST',
-            endpoint: '/warehouse/operations/receipt',
-            payload: {...wirePayload, if (scope != null) 'queue_scope': scope},
-            attachments: attachments,
-          ),
-          cause: error,
-        );
+        await queueAndThrow(draft, cause: error);
       }
 
       throw ApiException.fromDio(
@@ -707,6 +706,15 @@ class WarehouseRepository extends SyncQueueAwareRepository {
               ),
             )
             .toList();
+    final draft = SyncQueueDraft(
+      moduleSlug: 'warehouse',
+      operationType: 'upload_photos',
+      method: 'POST',
+      endpoint: path,
+      payload: const <String, dynamic>{},
+      attachments: attachments,
+    );
+    await queueIfWaitingForPredecessor(draft);
 
     try {
       final formData = FormData.fromMap({
@@ -726,17 +734,7 @@ class WarehouseRepository extends SyncQueueAwareRepository {
       return payload.map(WarehousePhotoModel.fromJson).toList();
     } on DioException catch (error) {
       if (SyncQueueService.shouldQueueDioException(error)) {
-        await queueAndThrow(
-          SyncQueueDraft(
-            moduleSlug: 'warehouse',
-            operationType: 'upload_photos',
-            method: 'POST',
-            endpoint: path,
-            payload: const <String, dynamic>{},
-            attachments: attachments,
-          ),
-          cause: error,
-        );
+        await queueAndThrow(draft, cause: error);
       }
 
       throw ApiException.fromDio(
@@ -766,10 +764,8 @@ class WarehouseRepository extends SyncQueueAwareRepository {
   }
 
   String _fileNameFromPath(String path) {
-    final normalized = path.replaceAll('\\', Platform.pathSeparator);
-    final segments = normalized.split(Platform.pathSeparator);
-
-    return segments.isEmpty ? 'photo.jpg' : segments.last;
+    final name = path.replaceAll('\\', '/').split('/').last;
+    return name.isEmpty ? 'photo.jpg' : name;
   }
 
   void _requirePositiveInt(Map<String, dynamic> data, String key) {

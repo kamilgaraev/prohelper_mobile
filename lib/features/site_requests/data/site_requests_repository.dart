@@ -135,10 +135,18 @@ class SiteRequestsRepository extends SyncQueueAwareRepository {
             ? _newIdempotencyKey()
             : providedKey;
     payload['idempotency_key'] = idempotencyKey;
+    final draft = SyncQueueDraft(
+      moduleSlug: 'site_requests',
+      operationType: 'create_site_request',
+      method: 'POST',
+      endpoint: '/site-requests',
+      payload: {...payload, if (ownerScope != null) 'queue_scope': ownerScope},
+    );
+    await queueIfWaitingForPredecessor(draft);
 
     try {
       final response = await _dio.post(
-        '/site-requests',
+        draft.endpoint,
         data: payload,
         options: Options(
           headers: {'Idempotency-Key': idempotencyKey},
@@ -154,19 +162,7 @@ class SiteRequestsRepository extends SyncQueueAwareRepository {
       );
     } on DioException catch (error) {
       if (SyncQueueService.shouldQueueDioException(error)) {
-        await queueAndThrow(
-          SyncQueueDraft(
-            moduleSlug: 'site_requests',
-            operationType: 'create_site_request',
-            method: 'POST',
-            endpoint: '/site-requests',
-            payload: {
-              ...payload,
-              if (ownerScope != null) 'queue_scope': ownerScope,
-            },
-          ),
-          cause: error,
-        );
+        await queueAndThrow(draft, cause: error);
       }
 
       throw ApiException.fromDio(

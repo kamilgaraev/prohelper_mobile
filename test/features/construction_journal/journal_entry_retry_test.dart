@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,9 +9,200 @@ import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_store.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_draft.dart';
+import 'package:prohelpers_mobile/features/construction_journal/data/construction_journal_models.dart';
 import 'package:prohelpers_mobile/features/construction_journal/data/construction_journal_repository.dart';
 
 void main() {
+  test(
+    'direct submit preserves its key while waiting for the entry photo',
+    () async {
+      final directory = await Directory.systemTemp.createTemp('journal-submit');
+      final photo = File('${directory.path}/photo.jpg');
+      addTearDown(() async {
+        if (await photo.exists()) await photo.delete();
+        await directory.delete();
+      });
+      await photo.writeAsBytes([1, 2, 3]);
+
+      final requests = <RequestOptions>[];
+      final dio =
+          Dio()
+            ..interceptors.add(
+              InterceptorsWrapper(
+                onRequest: (options, handler) {
+                  requests.add(options);
+                  final isPhoto = options.path.endsWith('/attachments');
+                  handler.resolve(
+                    Response(
+                      requestOptions: options,
+                      statusCode: isPhoto ? 201 : 200,
+                      data:
+                          isPhoto
+                              ? {
+                                'success': true,
+                                'data': {
+                                  'id': '00000000-0000-0000-0000-000000000001',
+                                },
+                              }
+                              : {'data': _entry(42, status: 'submitted')},
+                    ),
+                  );
+                },
+              ),
+            );
+      final queue = SyncQueueService(
+        store: _MemorySyncQueueStore(),
+        dio: dio,
+        currentScope: () => '9:3',
+      );
+      final upload = await queue.enqueue(
+        SyncQueueDraft(
+          moduleSlug: 'construction_journal',
+          operationType: 'upload_journal_attachment',
+          method: 'POST',
+          endpoint: '/journal-entries/42/attachments',
+          payload: const {
+            'idempotency_key': 'entry-photo-key',
+            'queue_journal_id': 7,
+            'queue_project_id': 3,
+          },
+          attachments: [SyncAttachmentRef(field: 'file', path: photo.path)],
+        ),
+      );
+      final repository = ConstructionJournalRepository(
+        dio,
+        syncQueueServiceFuture: Future.value(queue),
+      );
+      final entry = ConstructionJournalEntryModel.fromJson({
+        ..._entry(42),
+        'scheduleTask': {'id': 12, 'name': 'Бетонирование'},
+        'materials': [_custodyMaterial.toJson()],
+      });
+      Future<ConstructionJournalEntryModel> submit() =>
+          repository.submitEntry(entry.id, entry: entry, projectId: 3);
+
+      await expectLater(submit(), throwsA(_waitingForPredecessor));
+      final submitOperation = (await queue.all()).singleWhere(
+        (operation) => operation.operationType == 'submit_entry',
+      );
+      expect(submitOperation.status, SyncOperationStatuses.queued);
+      expect(submitOperation.attemptCount, 0);
+      expect(submitOperation.payload, containsPair('journal_id', 7));
+      expect(submitOperation.payload, containsPair('queue_project_id', 3));
+      expect(submitOperation.payload, containsPair('schedule_task_id', 12));
+      expect(submitOperation.payload['materials'], [_custodyMaterial.toJson()]);
+      final key = submitOperation.payload['idempotency_key'];
+      expect(key, isA<String>());
+      await expectLater(submit(), throwsA(_waitingForPredecessor));
+      expect(await queue.all(), hasLength(2));
+      expect(
+        (await queue.get(submitOperation.id))?.payload,
+        submitOperation.payload,
+      );
+      expect(requests, isEmpty);
+
+      expect(
+        (await queue.retrySelectedQueuedOperation(upload.id)).successCount,
+        1,
+      );
+      expect((await submit()).status, 'submitted');
+      expect(requests.map((request) => request.path), [
+        '/journal-entries/42/attachments',
+        '/journal-entries/42/submit',
+      ]);
+      expect(requests.last.data, {'idempotency_key': key});
+      expect(await queue.all(), isEmpty);
+    },
+  );
+
+  test(
+    'initial and restored journal create wait for material delivery',
+    () async {
+      final requests = <RequestOptions>[];
+      final dio =
+          Dio()
+            ..interceptors.add(
+              InterceptorsWrapper(
+                onRequest: (options, handler) {
+                  requests.add(options);
+                  handler.resolve(
+                    Response(
+                      requestOptions: options,
+                      data: {'data': _entry(42)},
+                    ),
+                  );
+                },
+              ),
+            );
+      final queue = SyncQueueService(
+        store: _MemorySyncQueueStore(),
+        dio: dio,
+        currentScope: () => '9:3',
+      );
+      final predecessor = await queue.enqueue(
+        const SyncQueueDraft(
+          moduleSlug: 'warehouse',
+          operationType: 'receive_project_delivery',
+          method: 'POST',
+          endpoint: '/warehouse/project-material-deliveries/9/receive',
+          payload: {'idempotency_key': 'material-delivery-key'},
+        ),
+      );
+      final repository = ConstructionJournalRepository(
+        dio,
+        syncQueueServiceFuture: Future.value(queue),
+      );
+
+      await expectLater(
+        repository.createEntry(
+          journalId: 7,
+          projectId: 3,
+          entryDate: '2026-09-20',
+          workDescription: 'Монтаж',
+          scheduleTaskId: 12,
+          materials: const [_custodyMaterial],
+          submitAfterCreate: true,
+          idempotencyKey: 'journal-create-key',
+        ),
+        throwsA(_waitingForPredecessor),
+      );
+      final restored = (await repository.findPendingEntryOperation(7))!;
+      await expectLater(
+        repository.retryPendingCreate(restored),
+        throwsA(_waitingForPredecessor),
+      );
+      final stillQueued = await queue.get(restored.operation.id);
+      expect(stillQueued?.status, SyncOperationStatuses.queued);
+      expect(stillQueued?.attemptCount, 0);
+      expect(stillQueued?.payload, restored.payload);
+      expect(requests, isEmpty);
+
+      expect(
+        (await queue.retrySelectedQueuedOperation(predecessor.id)).successCount,
+        1,
+      );
+      expect((await repository.retryPendingCreate(restored)).id, 42);
+      expect(requests.map((request) => request.path), [
+        '/warehouse/project-material-deliveries/9/receive',
+        '/construction-journals/7/entries',
+      ]);
+      final body = requests.last.data as Map<String, dynamic>;
+      expect(body, containsPair('idempotency_key', 'journal-create-key'));
+      expect(body, containsPair('submit_after_create', true));
+      expect(body, containsPair('schedule_task_id', 12));
+      expect(body['materials'], [_custodyMaterial.toJson()]);
+      expect(body, isNot(contains('queue_project_id')));
+      final result = (await queue.all()).single;
+      expect(result.id, restored.operation.id);
+      expect(result.payload, containsPair('queue_project_id', 3));
+      expect(result.payload, containsPair('created_entry_id', 42));
+      expect(
+        result.payload,
+        containsPair('idempotency_key', 'journal-create-key'),
+      );
+    },
+  );
+
   test('persisted in-flight submit is reviewed after worker restart', () async {
     final store = _MemorySyncQueueStore();
     final firstDio = Dio();
@@ -639,6 +831,21 @@ void main() {
     },
   );
 }
+
+final _waitingForPredecessor = isA<SyncQueuedException>().having(
+  (error) => error.message,
+  'message',
+  SyncQueueMessages.waitingForPredecessor,
+);
+
+const _custodyMaterial = ConstructionJournalMaterialUsageModel(
+  materialId: 8,
+  projectMaterialDeliveryId: 9,
+  custodyWarehouseId: 5,
+  materialName: 'Цемент',
+  quantity: 1,
+  measurementUnit: 'кг',
+);
 
 Map<String, dynamic> _entry(int id, {String status = 'draft'}) => {
   'id': id,

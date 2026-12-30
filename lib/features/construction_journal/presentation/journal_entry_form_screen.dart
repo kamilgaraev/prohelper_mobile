@@ -1443,7 +1443,8 @@ class _JournalEntryFormScreenState
           if (!_isBoundProjectCurrent) return;
           await repository.submitEntry(
             updatedEntry.id,
-            journalId: widget.journalId,
+            entry: updatedEntry,
+            projectId: _boundProjectId,
           );
         }
       } else if (_hasRecoveredEntry) {
@@ -1468,7 +1469,8 @@ class _JournalEntryFormScreenState
           if (!_isBoundProjectCurrent) return;
           await repository.submitEntry(
             updatedEntry.id,
-            journalId: widget.journalId,
+            entry: updatedEntry,
+            projectId: _boundProjectId,
             idempotencyKey:
                 _submitOperationKey ??=
                     '${_operationKey ?? _newLocalKey()}:submit',
@@ -1492,7 +1494,8 @@ class _JournalEntryFormScreenState
           if (!_isBoundProjectCurrent) return;
           await repository.submitEntry(
             createdEntry.id,
-            journalId: widget.journalId,
+            entry: createdEntry,
+            projectId: _boundProjectId,
             idempotencyKey: _submitOperationKey,
           );
         }
@@ -1505,6 +1508,7 @@ class _JournalEntryFormScreenState
         if (!_isBoundProjectCurrent) return;
         final createdEntry = await repository.createEntry(
           journalId: widget.journalId,
+          projectId: _boundProjectId,
           entryDate: _entryDate!.toIso8601String().split('T').first,
           workDescription: _descriptionController.text.trim(),
           estimateId: _selectedEstimateId,
