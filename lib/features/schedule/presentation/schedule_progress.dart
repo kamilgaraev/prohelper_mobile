@@ -67,14 +67,14 @@ class ScheduleCompletionSummary extends StatelessWidget {
       null => null,
     };
     final completionDate = schedule.isCompleted ? schedule.actualEndDate : null;
-    final isReady = schedule.isCompleted ? null : schedule.readyForCompletion;
+    final isReady = schedule.isTerminal ? null : schedule.readyForCompletion;
     final lines = [
       if (method != null) method,
       if (completionDate != null)
         'Фактическое завершение: ${formatScheduleDate(completionDate)}',
       if (isReady != null)
         isReady ? 'Готов к завершению' : 'Не готов к завершению',
-      if (!schedule.isCompleted) ...schedule.completionBlockers,
+      if (!schedule.isTerminal) ...schedule.completionBlockers,
     ];
     if (lines.isEmpty) return const SizedBox.shrink();
 
