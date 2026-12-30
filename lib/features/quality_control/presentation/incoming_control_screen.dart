@@ -11,6 +11,8 @@ import '../../../core/widgets/app_error_state.dart';
 import '../../../core/widgets/app_loading_state.dart';
 import '../../projects/domain/projects_provider.dart';
 import '../data/incoming_control_model.dart';
+import '../data/incoming_control_offline_store.dart'
+    show isIncomingControlAccessDenied;
 import '../data/incoming_control_draft_store.dart';
 import '../data/incoming_control_repository.dart';
 import '../data/incoming_control_file_service.dart';
@@ -31,7 +33,9 @@ class _IncomingControlScreenState extends ConsumerState<IncomingControlScreen> {
   List<IncomingControlModel> _items = [];
   String? _status;
   String? _sourceFilter;
+  String _appliedSearch = '';
   DateTimeRange? _dates;
+  DateTime? _cachedAt;
   int? _projectId;
   String? _scope;
   int _page = 0;
@@ -68,6 +72,13 @@ class _IncomingControlScreenState extends ConsumerState<IncomingControlScreen> {
     setState(() {
       _loading = true;
       _error = null;
+      if (!more) {
+        _appliedSearch = _search.text.trim();
+        _items = [];
+        _page = 0;
+        _lastPage = 1;
+        _cachedAt = null;
+      }
     });
     try {
       final page = await ref
@@ -76,19 +87,43 @@ class _IncomingControlScreenState extends ConsumerState<IncomingControlScreen> {
             projectId: projectId,
             page: more ? _page + 1 : 1,
             status: _status,
-            search: _search.text,
+            search: _appliedSearch,
             sourceType: _sourceFilter,
             dateFrom: _dates?.start.toIso8601String().substring(0, 10),
             dateTo: _dates?.end.toIso8601String().substring(0, 10),
           );
       if (!mounted || request != _request) return;
+      if (more && ((_cachedAt == null) != (page.cachedAt == null))) {
+        await _load();
+        return;
+      }
       setState(() {
-        _items = more ? [..._items, ...page.items] : page.items;
+        final knownIds = _items.map((item) => item.id).toSet();
+        _items =
+            more
+                ? [
+                  ..._items,
+                  ...page.items.where((item) => knownIds.add(item.id)),
+                ]
+                : page.items;
         _page = page.page;
         _lastPage = page.lastPage;
+        final cachedAt = page.cachedAt;
+        if (cachedAt != null &&
+            (_cachedAt == null || cachedAt.isBefore(_cachedAt!))) {
+          _cachedAt = cachedAt;
+        }
       });
     } catch (error) {
-      if (mounted && request == _request) setState(() => _error = error);
+      if (mounted && request == _request) {
+        setState(() {
+          _error = error;
+          if (isIncomingControlAccessDenied(error)) {
+            _items = [];
+            _cachedAt = null;
+          }
+        });
+      }
     } finally {
       if (mounted && request == _request) setState(() => _loading = false);
     }
@@ -163,6 +198,7 @@ class _IncomingControlScreenState extends ConsumerState<IncomingControlScreen> {
             requireBatchNumber: batch,
           );
       ref.invalidate(incomingControlReferencesProvider(_projectId!));
+      ref.invalidate(incomingControlReceivingReferencesProvider(_projectId!));
     } catch (error) {
       if (mounted) AppErrorNotice.show(context, error);
     }
@@ -176,6 +212,9 @@ class _IncomingControlScreenState extends ConsumerState<IncomingControlScreen> {
       _scope = scope;
       _projectId = projectId;
       _items = [];
+      _cachedAt = null;
+      _page = 0;
+      _lastPage = 1;
       _request++;
       _error = null;
       _loading = false;
@@ -379,6 +418,13 @@ class _IncomingControlScreenState extends ConsumerState<IncomingControlScreen> {
                   ),
                   if (_loading && _items.isNotEmpty)
                     const LinearProgressIndicator(),
+                  if (_cachedAt case final cachedAt?)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Text(
+                        'Сохранённые записи журнала. Самая ранняя загрузка ${incomingControlCacheDate(context, cachedAt)}. Подключитесь к интернету и обновите журнал.',
+                      ),
+                    ),
                   Expanded(
                     child:
                         _loading && _items.isEmpty

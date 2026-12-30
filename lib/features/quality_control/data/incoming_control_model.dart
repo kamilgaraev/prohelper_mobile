@@ -72,10 +72,12 @@ class IncomingControlPage {
     this.items, {
     required this.page,
     required this.lastPage,
+    this.cachedAt,
   });
   final List<IncomingControlModel> items;
   final int page;
   final int lastPage;
+  final DateTime? cachedAt;
 }
 
 class IncomingControlReferences {
@@ -87,6 +89,10 @@ class IncomingControlReferences {
   List<Map<String, dynamic>> get warehouses => incomingMaps(data['warehouses']);
   Map<String, dynamic> get policy => incomingMap(data['policy']);
   bool get enabled => policy['enabled'] == true;
+  bool get canSubmitReceiving =>
+      enabled ? can('create') : data['from_cache'] != true;
+  DateTime? get cachedAt =>
+      DateTime.tryParse(data['cached_at']?.toString() ?? '');
   bool can(String action) {
     final permissions = data['permissions'];
     if (permissions is Map) {

@@ -20,6 +20,8 @@ import '../../../core/widgets/pro_action_tile.dart';
 import '../../../core/widgets/pro_metric_grid.dart';
 import '../../../core/widgets/pro_metric_tile.dart';
 import '../../../core/widgets/pro_status_banner.dart';
+import '../../auth/domain/auth_provider.dart';
+import '../../auth/domain/auth_session_provider.dart';
 import '../../projects/domain/projects_provider.dart';
 import '../data/warehouse_media_picker.dart';
 import '../data/warehouse_repository.dart';
@@ -471,12 +473,18 @@ class _WarehouseScreenState extends ConsumerState<WarehouseScreen> {
     BuildContext context,
     WarehouseMovementModel movement,
   ) async {
+    final ownerScope = attachmentScopeForAuth(ref.read(authProvider));
+    if (ownerScope == null ||
+        ref.read(authOrganizationSwitchCountProvider) != 0) {
+      return;
+    }
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       builder:
           (_) => _WarehousePhotoGallerySheet(
+            movementOwnerScope: ownerScope,
             title: movement.materialName ?? 'Материал не указан',
             subtitle: movement.documentNumber ?? movement.movementTypeLabel,
             initialPhotos: movement.photoGallery,
@@ -493,7 +501,8 @@ class _WarehouseScreenState extends ConsumerState<WarehouseScreen> {
           ),
     );
 
-    if (mounted) {
+    if (mounted &&
+        attachmentScopeForAuth(ref.read(authProvider)) == ownerScope) {
       await ref.read(warehouseProvider.notifier).load();
     }
   }
@@ -1757,6 +1766,7 @@ class _BalanceCard extends StatelessWidget {
 
 class _WarehousePhotoGallerySheet extends ConsumerStatefulWidget {
   const _WarehousePhotoGallerySheet({
+    this.movementOwnerScope,
     required this.title,
     required this.subtitle,
     required this.initialPhotos,
@@ -1764,6 +1774,7 @@ class _WarehousePhotoGallerySheet extends ConsumerStatefulWidget {
     required this.onDelete,
   });
 
+  final String? movementOwnerScope;
   final String title;
   final String subtitle;
   final List<WarehousePhotoModel> initialPhotos;
@@ -1781,17 +1792,41 @@ class _WarehousePhotoGallerySheetState
   static const int _maxPhotos = 4;
 
   late List<WarehousePhotoModel> _photos;
+  final _deletedPhotoIds = <int>{};
+  bool _ownerChanged = false;
   bool _isUploading = false;
   bool _isDeleting = false;
 
   @override
   void initState() {
     super.initState();
-    _photos = List<WarehousePhotoModel>.from(widget.initialPhotos);
+    final ownerScope = widget.movementOwnerScope;
+    if (ownerScope != null) {
+      _ownerChanged =
+          attachmentScopeForAuth(ref.read(authProvider)) != ownerScope;
+      ref.listenManual(authProvider.select(attachmentScopeForAuth), (_, next) {
+        if (next != ownerScope) {
+          setState(() {
+            _ownerChanged = true;
+            _photos = [];
+          });
+        }
+      });
+    }
+    _photos = _ownerChanged ? [] : List.of(widget.initialPhotos);
+  }
+
+  bool get _hasGalleryContext {
+    if (!mounted || _ownerChanged) return false;
+    final ownerScope = widget.movementOwnerScope;
+    return ownerScope == null ||
+        (attachmentScopeForAuth(ref.read(authProvider)) == ownerScope &&
+            ref.read(authOrganizationSwitchCountProvider) == 0);
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_ownerChanged) return const SizedBox.shrink();
     return FractionallySizedBox(
       heightFactor: 0.92,
       child: Padding(
@@ -1947,26 +1982,36 @@ class _WarehousePhotoGallerySheetState
   }
 
   Future<void> _uploadPhotos(List<String> paths) async {
+    if (!_hasGalleryContext || _isUploading) return;
     setState(() {
       _isUploading = true;
     });
 
     try {
       final uploaded = await widget.onUpload(paths);
-      if (mounted) {
+      if (_hasGalleryContext) {
         setState(() {
-          _photos = uploaded;
+          _photos =
+              widget.movementOwnerScope == null
+                  ? uploaded
+                  : {
+                    for (final photo in _photos) photo.id: photo,
+                    for (final photo in uploaded)
+                      if (!_deletedPhotoIds.contains(photo.id)) photo.id: photo,
+                  }.values.toList();
         });
       }
     } on SyncQueuedException catch (error) {
-      if (mounted) {
+      if (mounted &&
+          _hasGalleryContext &&
+          ModalRoute.of(context)?.isCurrent == true) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(error.message)));
         Navigator.of(context).pop();
       }
     } catch (error) {
-      if (mounted) {
+      if (mounted && _hasGalleryContext) {
         AppErrorNotice.show(context, error);
       }
     } finally {
@@ -1979,19 +2024,21 @@ class _WarehousePhotoGallerySheetState
   }
 
   Future<void> _deletePhoto(int fileId) async {
+    if (!_hasGalleryContext || _isDeleting) return;
     setState(() {
       _isDeleting = true;
     });
 
     try {
       await widget.onDelete(fileId);
-      if (mounted) {
+      if (_hasGalleryContext) {
         setState(() {
+          _deletedPhotoIds.add(fileId);
           _photos = _photos.where((photo) => photo.id != fileId).toList();
         });
       }
     } catch (error) {
-      if (mounted) {
+      if (mounted && _hasGalleryContext) {
         AppErrorNotice.show(context, error);
       }
     } finally {
@@ -2004,33 +2051,47 @@ class _WarehousePhotoGallerySheetState
   }
 
   Future<void> _openViewer(int initialIndex) async {
+    if (!_hasGalleryContext || _isDeleting) return;
+    final ownerScope = widget.movementOwnerScope;
+    final title = widget.title;
+    final photos = _photos;
     await showDialog<void>(
       context: context,
       builder:
-          (context) => Dialog.fullscreen(
-            child: Scaffold(
-              appBar: AppBar(title: Text(widget.title)),
-              body: PageView.builder(
-                controller: PageController(initialPage: initialIndex),
-                itemCount: _photos.length,
-                itemBuilder: (context, index) {
-                  final photo = _photos[index];
-                  return InteractiveViewer(
-                    child: Center(
-                      child: Image.network(
-                        photo.url,
-                        fit: BoxFit.contain,
-                        errorBuilder:
-                            (_, __, ___) => const Icon(
-                              Icons.broken_image_outlined,
-                              size: 64,
-                            ),
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
+          (context) => Consumer(
+            builder: (context, ref, _) {
+              if (ownerScope != null &&
+                  (ref.watch(authProvider.select(attachmentScopeForAuth)) !=
+                          ownerScope ||
+                      _ownerChanged)) {
+                return const SizedBox.shrink();
+              }
+              return Dialog.fullscreen(
+                child: Scaffold(
+                  appBar: AppBar(title: Text(title)),
+                  body: PageView.builder(
+                    controller: PageController(initialPage: initialIndex),
+                    itemCount: photos.length,
+                    itemBuilder: (context, index) {
+                      final photo = photos[index];
+                      return InteractiveViewer(
+                        child: Center(
+                          child: Image.network(
+                            photo.url,
+                            fit: BoxFit.contain,
+                            errorBuilder:
+                                (_, __, ___) => const Icon(
+                                  Icons.broken_image_outlined,
+                                  size: 64,
+                                ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              );
+            },
           ),
     );
   }

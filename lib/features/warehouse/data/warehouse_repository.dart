@@ -7,10 +7,12 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../../../core/network/api_exception.dart';
 import '../../../core/network/dio_client.dart';
 import '../../../core/network/mobile_api_response.dart';
+import '../../../core/sync/field_attachment_contract.dart';
 import '../../../core/sync/sync_queue_draft.dart';
 import '../../../core/sync/sync_queue_provider.dart';
 import '../../../core/sync/sync_queue_repository.dart';
 import '../../../core/sync/sync_queue_service.dart';
+import '../../auth/domain/auth_provider.dart';
 import 'project_material_delivery_model.dart';
 import 'warehouse_custody_model.dart';
 import 'warehouse_scan_model.dart';
@@ -21,6 +23,8 @@ final warehouseRepositoryProvider = Provider<WarehouseRepository>((ref) {
   return WarehouseRepository(
     ref.read(dioProvider),
     syncQueueServiceFuture: ref.read(syncQueueServiceProvider.future),
+    currentAttachmentScope:
+        () => attachmentScopeForAuth(ref.read(authProvider)),
   );
 });
 
@@ -57,7 +61,11 @@ class WarehouseRepository extends SyncQueueAwareRepository {
   WarehouseRepository(
     this._dio, {
     Future<SyncQueueService>? syncQueueServiceFuture,
-  }) : super(syncQueueServiceFuture);
+    String? Function()? currentAttachmentScope,
+  }) : super(
+         syncQueueServiceFuture,
+         currentAttachmentScope: currentAttachmentScope,
+       );
 
   final Dio _dio;
 
@@ -643,11 +651,49 @@ class WarehouseRepository extends SyncQueueAwareRepository {
     int movementId,
     List<String> photoPaths,
   ) async {
-    return _uploadPhotos('/warehouse/movements/$movementId/photos', photoPaths);
+    if (photoPaths.isEmpty || photoPaths.length > 4) {
+      throw const ApiException('Выберите от 1 до 4 фотографий.');
+    }
+    final scope = captureAttachmentScope();
+    final endpoint = '/warehouse/movements/$movementId/photos';
+    final idempotencyKey = _newWarehouseIdempotencyKey();
+    final attachments = _photoAttachments(photoPaths);
+    final response = await executeWithDurableAttachments(
+      draft: SyncQueueDraft(
+        moduleSlug: 'warehouse',
+        operationType: 'upload_photos',
+        method: 'POST',
+        endpoint: endpoint,
+        payload: {'idempotency_key': idempotencyKey},
+        attachments: attachments,
+      ),
+      request:
+          () async => _dio.post(
+            endpoint,
+            data: await _photoForm(attachments, idempotencyKey: idempotencyKey),
+            options: Options(
+              headers: {'Idempotency-Key': idempotencyKey},
+              extra: {if (scope != null) attachmentScopeExtra: scope},
+              followRedirects: false,
+            ),
+          ),
+      businessMessage: 'Не удалось загрузить фотографии.',
+      expectedScope: scope,
+    );
+    return _extractList(
+      response.data,
+    ).map(WarehousePhotoModel.fromJson).toList();
   }
 
   Future<void> deleteMovementPhoto(int movementId, int fileId) async {
-    await _deletePhoto('/warehouse/movements/$movementId/photos/$fileId');
+    final scope = captureAttachmentScope();
+    await _deletePhoto(
+      '/warehouse/movements/$movementId/photos/$fileId',
+      options: Options(
+        extra: {if (scope != null) attachmentScopeExtra: scope},
+        followRedirects: false,
+      ),
+    );
   }
 
   Future<List<WarehousePhotoModel>> getBalancePhotos(
@@ -696,16 +742,7 @@ class WarehouseRepository extends SyncQueueAwareRepository {
     String path,
     List<String> photoPaths,
   ) async {
-    final attachments =
-        photoPaths
-            .map(
-              (photoPath) => SyncAttachmentRef(
-                field: 'photos[]',
-                path: photoPath,
-                filename: _fileNameFromPath(photoPath),
-              ),
-            )
-            .toList();
+    final attachments = _photoAttachments(photoPaths);
     final draft = SyncQueueDraft(
       moduleSlug: 'warehouse',
       operationType: 'upload_photos',
@@ -717,18 +754,10 @@ class WarehouseRepository extends SyncQueueAwareRepository {
     await queueIfWaitingForPredecessor(draft);
 
     try {
-      final formData = FormData.fromMap({
-        'photos[]': await Future.wait(
-          photoPaths.map(
-            (photoPath) => MultipartFile.fromFile(
-              photoPath,
-              filename: _fileNameFromPath(photoPath),
-            ),
-          ),
-        ),
-      });
-
-      final response = await _dio.post(path, data: formData);
+      final response = await _dio.post(
+        path,
+        data: await _photoForm(attachments),
+      );
       final payload = _extractList(response.data);
 
       return payload.map(WarehousePhotoModel.fromJson).toList();
@@ -744,9 +773,38 @@ class WarehouseRepository extends SyncQueueAwareRepository {
     }
   }
 
-  Future<void> _deletePhoto(String path) async {
+  List<SyncAttachmentRef> _photoAttachments(List<String> paths) => [
+    for (final path in paths)
+      SyncAttachmentRef(
+        field: 'photos[]',
+        path: path,
+        filename: _fileNameFromPath(path),
+      ),
+  ];
+
+  Future<FormData> _photoForm(
+    List<SyncAttachmentRef> attachments, {
+    String? idempotencyKey,
+  }) async =>
+      FormData()
+        ..fields.addAll([
+          if (idempotencyKey != null)
+            MapEntry('idempotency_key', idempotencyKey),
+        ])
+        ..files.addAll([
+          for (final attachment in attachments)
+            MapEntry(
+              attachment.field,
+              await MultipartFile.fromFile(
+                attachment.path,
+                filename: attachment.filename,
+              ),
+            ),
+        ]);
+
+  Future<void> _deletePhoto(String path, {Options? options}) async {
     try {
-      await _dio.delete(path);
+      await _dio.delete(path, options: options);
     } on DioException catch (error) {
       throw ApiException.fromDio(
         error,

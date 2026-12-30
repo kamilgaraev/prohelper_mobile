@@ -178,8 +178,8 @@ List<_OrderReference> _orderReferences(
     return [_ref(_SyncResource.dailyAssignment, pathId(3))];
   }
   if (key == ('warehouse', 'upload_photos') && method == 'POST') {
-    if (_warehouseMovementPhotoEndpoint.hasMatch(path)) {
-      return [_ref(_SyncResource.warehouseMovementAttachment, pathId(3))];
+    if (warehouseMovementPhotoMovementId(operation) case final movementId?) {
+      return [_ref(_SyncResource.warehouseMovementAttachment, movementId)];
     }
     if (_warehouseBalancePhotoEndpoint.hasMatch(path)) {
       return [_ref(_SyncResource.stock, pathId(4), pathId(3))];
@@ -342,9 +342,6 @@ Iterable<_OrderReference> _journalMaterialReferences(Object? rows) sync* {
 final _dailyWorkFactEndpoint = RegExp(
   r'^/schedule/daily-plan-assignments/\d+/fact$',
 );
-final _warehouseMovementPhotoEndpoint = RegExp(
-  r'^/warehouse/movements/\d+/photos$',
-);
 final _warehouseBalancePhotoEndpoint = RegExp(
   r'^/warehouse/balances/\d+/\d+/photos$',
 );
@@ -362,7 +359,10 @@ int? _orderId(Object? wireValue, Object? queuedValue) {
 }
 
 bool hasConfirmedSyncIdempotencyContract(QueuedSyncOperation operation) {
-  if (hasStandaloneAttachmentReplay(operation)) return true;
+  if (hasStandaloneAttachmentReplay(operation) ||
+      hasWarehouseMovementPhotoReplay(operation)) {
+    return true;
+  }
   final key = operation.payload['idempotency_key']?.toString().trim();
   return key != null &&
       key.isNotEmpty &&

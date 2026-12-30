@@ -74,7 +74,12 @@ void main() {
         final navigator = GlobalKey<NavigatorState>();
         final references = IncomingControlReferences({
           'policy': {'enabled': true, 'mandatory_documents': true},
-          'permissions': {'inspect': true, 'approve': true, 'reject': true},
+          'permissions': {
+            'create': true,
+            'inspect': true,
+            'approve': true,
+            'reject': true,
+          },
         });
         tester.view.physicalSize = const Size(1100, 1800);
         tester.view.devicePixelRatio = 1;
@@ -166,6 +171,7 @@ void main() {
           scrollable: find.byType(Scrollable).first,
         );
         await tester.pumpAndSettle();
+        expect(tester.widget<FilledButton>(submit).onPressed, isNotNull);
         await tester.tap(submit);
         await _until(tester, () => adapter.started);
         navigator.currentState!.pop();

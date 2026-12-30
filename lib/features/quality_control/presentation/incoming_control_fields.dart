@@ -9,6 +9,63 @@ import '../data/quality_photo_picker.dart';
 import '../../../core/widgets/app_error_notice.dart';
 import '../domain/incoming_control_provider.dart';
 import '../data/incoming_control_draft_store.dart';
+import '../../../core/error/user_message.dart';
+
+String incomingControlCacheDate(BuildContext context, DateTime value) {
+  final local = value.toLocal();
+  final localizations = MaterialLocalizations.of(context);
+  final date = localizations.formatCompactDate(local);
+  final time = localizations.formatTimeOfDay(
+    TimeOfDay.fromDateTime(local),
+    alwaysUse24HourFormat: true,
+  );
+  return '$date в $time';
+}
+
+class IncomingControlReceivingNotice extends StatelessWidget {
+  const IncomingControlReceivingNotice({
+    super.key,
+    required this.references,
+    required this.onRetry,
+    this.requiresCreate = false,
+  });
+
+  final AsyncValue<IncomingControlReferences>? references;
+  final VoidCallback onRetry;
+  final bool requiresCreate;
+
+  @override
+  Widget build(BuildContext context) {
+    final error = references?.error;
+    final control = references.receivingReferences;
+    final cachedAt = control?.cachedAt;
+    final createDenied =
+        requiresCreate && control != null && !control.can('create');
+    if (error == null && cachedAt == null && !createDenied) {
+      return const SizedBox.shrink();
+    }
+    final date =
+        cachedAt == null ? null : incomingControlCacheDate(context, cachedAt);
+    final message =
+        error != null
+            ? UserMessage.fromError(error)
+            : createDenied
+            ? 'Недостаточно прав на создание входного контроля. Запросите доступ и обновите правила.'
+            : requiresCreate || control!.enabled
+            ? 'Справочники загружены $date. Заполните входной контроль. Сервер проверит правила при отправке.'
+            : 'Правила были проверены $date. Заполните данные приёмки. Для проведения подключитесь к интернету и обновите правила.';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(message),
+        TextButton(
+          onPressed: references?.isLoading == true ? null : onRetry,
+          child: const Text('Обновить правила'),
+        ),
+      ],
+    );
+  }
+}
 
 class IncomingControlFields extends ConsumerStatefulWidget {
   const IncomingControlFields({
