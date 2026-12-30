@@ -18,6 +18,7 @@ import '../data/schedule_model.dart';
 import '../data/schedule_repository.dart';
 import '../domain/schedule_provider.dart';
 import 'schedule_display_name.dart';
+import 'schedule_progress.dart';
 
 enum _TaskFilter {
   all('Все'),
@@ -460,6 +461,7 @@ class _ScheduleDetailHeader extends StatelessWidget {
     final schedule = detail.schedule;
     final statusColor = _parseColor(schedule.statusColor);
     final progressColor = _parseColor(schedule.progressColor);
+    final progress = formatScheduleProgress(schedule.overallProgressPercent);
     final displayCode = scheduleDisplayCode(schedule.name);
 
     return IndustrialCard(
@@ -513,11 +515,7 @@ class _ScheduleDetailHeader extends StatelessWidget {
             runSpacing: 8,
             children: [
               _StatusBadge(label: schedule.statusLabel, color: statusColor),
-              _TypeBadge(
-                label:
-                    'Прогресс ${schedule.overallProgressPercent.toStringAsFixed(1)}%',
-                color: progressColor,
-              ),
+              _TypeBadge(label: 'Прогресс $progress', color: progressColor),
               if (schedule.overdueTasksCount > 0)
                 const _TypeBadge(
                   label: 'Есть просрочка',
@@ -526,17 +524,11 @@ class _ScheduleDetailHeader extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 12),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(999),
-            child: LinearProgressIndicator(
-              value: (schedule.overallProgressPercent.clamp(0, 100)) / 100,
-              minHeight: 8,
-              color: progressColor,
-              backgroundColor: Theme.of(
-                context,
-              ).colorScheme.outline.withValues(alpha: 0.12),
-            ),
+          ScheduleProgressIndicator(
+            progressPercent: schedule.overallProgressPercent,
+            color: progressColor,
           ),
+          ScheduleCompletionSummary(schedule: schedule),
         ],
       ),
     );
@@ -791,7 +783,7 @@ class _ScheduleInfoCard extends StatelessWidget {
           _InfoRow(
             label: 'Плановый период',
             value:
-                '${_formatDate(schedule.plannedStartDate)} - ${_formatDate(schedule.plannedEndDate)}',
+                '${formatScheduleDate(schedule.plannedStartDate)} - ${formatScheduleDate(schedule.plannedEndDate)}',
           ),
           _InfoRow(
             label: 'Длительность',
@@ -921,6 +913,7 @@ class _TaskCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final statusColor = _parseColor(task.statusColor);
+    final progress = formatScheduleProgress(task.progressPercent);
     final leftPadding = (task.level * 14).clamp(0, 42).toDouble();
     final isOverdue = _isOverdueTask(task);
     final borderColor =
@@ -985,7 +978,7 @@ class _TaskCard extends StatelessWidget {
                   ),
                 ),
                 Text(
-                  '${task.progressPercent.toStringAsFixed(1)}%',
+                  progress,
                   style: AppTypography.bodyLarge(
                     context,
                   ).copyWith(fontWeight: FontWeight.w700),
@@ -999,16 +992,9 @@ class _TaskCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 12),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(999),
-              child: LinearProgressIndicator(
-                value: (task.progressPercent.clamp(0, 100)) / 100,
-                minHeight: 8,
-                color: statusColor,
-                backgroundColor: theme.colorScheme.outline.withValues(
-                  alpha: 0.12,
-                ),
-              ),
+            ScheduleProgressIndicator(
+              progressPercent: task.progressPercent,
+              color: statusColor,
             ),
             const SizedBox(height: 12),
             Wrap(
@@ -1018,7 +1004,7 @@ class _TaskCard extends StatelessWidget {
                 _TaskMeta(
                   icon: Icons.event_outlined,
                   label:
-                      '${_formatDate(task.plannedStartDate)} - ${_formatDate(task.plannedEndDate)}',
+                      '${formatScheduleDate(task.plannedStartDate)} - ${formatScheduleDate(task.plannedEndDate)}',
                 ),
                 if (task.childrenCount > 0)
                   _TaskMeta(
@@ -1317,21 +1303,6 @@ bool _isCompletedTask(ScheduleTaskModel task) {
 }
 
 int _boolPriority(bool value) => value ? 1 : 0;
-
-String _formatDate(String? value) {
-  if (value == null || value.isEmpty) {
-    return 'Дата не указана';
-  }
-
-  final date = DateTime.tryParse(value);
-  if (date == null) {
-    return value;
-  }
-
-  final day = date.day.toString().padLeft(2, '0');
-  final month = date.month.toString().padLeft(2, '0');
-  return '$day.$month.${date.year}';
-}
 
 Color _parseColor(String value) {
   final normalized = value.replaceFirst('#', '');

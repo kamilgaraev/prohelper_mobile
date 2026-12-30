@@ -3,6 +3,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:prohelpers_mobile/core/models/user_context.dart';
+import 'package:prohelpers_mobile/core/providers/module_provider.dart';
+import 'package:prohelpers_mobile/core/services/permission_service.dart';
+import 'package:prohelpers_mobile/core/widgets/industrial_card.dart';
 import 'package:prohelpers_mobile/core/widgets/pro_metric_tile.dart';
 import 'package:prohelpers_mobile/features/projects/data/project_model.dart';
 import 'package:prohelpers_mobile/features/projects/data/projects_repository.dart';
@@ -11,6 +15,8 @@ import 'package:prohelpers_mobile/features/schedule/data/schedule_model.dart';
 import 'package:prohelpers_mobile/features/schedule/data/schedule_repository.dart';
 import 'package:prohelpers_mobile/features/schedule/domain/schedule_provider.dart';
 import 'package:prohelpers_mobile/features/schedule/presentation/schedule_screen.dart';
+import 'package:prohelpers_mobile/features/site_requests/calendar/work_calendar_provider.dart';
+import 'package:prohelpers_mobile/features/site_requests/calendar/work_calendar_screen.dart';
 
 class _FakeProjectsRepository extends ProjectsRepository {
   _FakeProjectsRepository() : super(Dio());
@@ -62,7 +68,7 @@ const _overview = ScheduleOverviewModel(
     totalSchedules: 3,
     activeSchedules: 1,
     completedSchedules: 1,
-    averageProgressPercent: 48.5,
+    averageProgressPercent: 66.67,
   ),
   schedules: [
     ScheduleItemModel(
@@ -97,7 +103,10 @@ const _overview = ScheduleOverviewModel(
       status: 'active',
       statusLabel: 'В работе',
       statusColor: '#34C759',
-      overallProgressPercent: 63,
+      overallProgressPercent: 99.99,
+      progressMethod: ScheduleProgressMethod.hours,
+      readyForCompletion: false,
+      completionBlockers: ['Подтвердите оставшиеся работы.'],
       progressColor: '#34C759',
       healthStatus: 'healthy',
       plannedStartDate: '2026-03-05',
@@ -215,6 +224,7 @@ void main() {
     await _scrollToText(tester, 'Отделка секции А');
 
     expect(find.text('Отделка секции А'), findsOneWidget);
+    expect(find.text('Фактическое завершение: 17.02.2026'), findsOneWidget);
     expect(find.text('Фундамент'), findsNothing);
     expect(find.text('Монтаж кровли'), findsNothing);
     expect(find.text('Найдено: 1 из 3'), findsOneWidget);
@@ -280,6 +290,70 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(tester.widget<Text>(dateFinder).maxLines, 2);
+  });
+
+  testWidgets('показывает сотые доли прогресса активного графика', (
+    tester,
+  ) async {
+    await tester.pumpWidget(createWidget());
+    await tester.pumpAndSettle();
+    expect(find.text('66,67%'), findsOneWidget);
+    await _scrollToText(tester, 'Монтаж кровли');
+
+    final card = find.ancestor(
+      of: find.text('Монтаж кровли'),
+      matching: find.byType(IndustrialCard),
+    );
+    expect(find.text('Прогресс 99,99%'), findsOneWidget);
+    final indicator = tester.widget<LinearProgressIndicator>(
+      find.descendant(of: card, matching: find.byType(LinearProgressIndicator)),
+    );
+    expect(indicator.semanticsValue, '99.99%');
+    expect(
+      find.descendant(of: card, matching: find.text('Прогресс 100%')),
+      findsNothing,
+    );
+    expect(find.text('Расчёт прогресса: по трудозатратам'), findsOneWidget);
+    expect(find.text('Не готов к завершению'), findsOneWidget);
+    expect(find.text('Подтвердите оставшиеся работы.'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: card,
+        matching: find.textContaining('Фактическое завершение'),
+      ),
+      findsNothing,
+    );
+  });
+
+  testWidgets('календарь сохраняет сотые доли прогресса графика', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          projectsProvider.overrideWith(
+            (ref) => _FakeProjectsNotifier(buildProject()),
+          ),
+          permissionServiceProvider.overrideWithValue(
+            PermissionService(
+              context: UserContext.office,
+              activeModules: const {AppModule.scheduleManagement},
+              grantedPermissions: const {'schedule.view'},
+            ),
+          ),
+          workCalendarDayProvider.overrideWith(
+            (ref, query) => WorkCalendarDay(
+              requests: const [],
+              schedules: [_overview.schedules[1]],
+            ),
+          ),
+        ],
+        child: const MaterialApp(home: WorkCalendarScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('В работе · Прогресс 99,99%'), findsOneWidget);
   });
 
   testWidgets(

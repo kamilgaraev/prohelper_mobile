@@ -12,6 +12,7 @@ import '../data/schedule_model.dart';
 import '../data/schedule_repository.dart';
 import '../../projects/domain/projects_provider.dart';
 import 'schedule_display_name.dart';
+import 'schedule_progress.dart';
 
 class ScheduleTaskDetailScreen extends ConsumerStatefulWidget {
   const ScheduleTaskDetailScreen({
@@ -244,7 +245,7 @@ class _ScheduleTaskDetailScreenState
                     ),
                     _DetailLine(
                       label: 'Прогресс',
-                      value: '${task.progressPercent.toStringAsFixed(1)}%',
+                      value: formatScheduleProgress(task.progressPercent),
                     ),
                     if (task.quantity != null)
                       _DetailLine(

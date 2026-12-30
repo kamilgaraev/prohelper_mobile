@@ -1,4 +1,4 @@
-﻿abstract final class ScheduleActionKeys {
+abstract final class ScheduleActionKeys {
   static const recordFact = 'record_fact';
   static const submit = 'submit';
   static const createLinkedAction = 'create_linked_action';
@@ -67,6 +67,8 @@ class ScheduleOverviewSummaryModel {
   }
 }
 
+enum ScheduleProgressMethod { hours, quantity, equal, empty }
+
 class ScheduleItemModel {
   const ScheduleItemModel({
     required this.id,
@@ -81,6 +83,9 @@ class ScheduleItemModel {
     required this.tasksCount,
     required this.completedTasksCount,
     required this.overdueTasksCount,
+    this.progressMethod,
+    this.readyForCompletion,
+    this.completionBlockers = const [],
     this.healthStatus,
     this.description,
     this.plannedStartDate,
@@ -102,6 +107,9 @@ class ScheduleItemModel {
   final String statusColor;
   final double overallProgressPercent;
   final String progressColor;
+  final ScheduleProgressMethod? progressMethod;
+  final bool? readyForCompletion;
+  final List<String> completionBlockers;
   final String? healthStatus;
   final String? plannedStartDate;
   final String? plannedEndDate;
@@ -116,6 +124,8 @@ class ScheduleItemModel {
   final String? createdAt;
   final String? updatedAt;
 
+  bool get isCompleted => status == 'completed';
+
   factory ScheduleItemModel.fromJson(Map<String, dynamic> json) {
     return ScheduleItemModel(
       id: _requiredInt(json, 'id'),
@@ -127,6 +137,19 @@ class ScheduleItemModel {
       statusColor: _requiredColor(json, 'status_color'),
       overallProgressPercent: _requiredDouble(json, 'overall_progress_percent'),
       progressColor: _requiredColor(json, 'progress_color'),
+      progressMethod: switch (json['progress_method']) {
+        null => null,
+        'hours' => ScheduleProgressMethod.hours,
+        'quantity' => ScheduleProgressMethod.quantity,
+        'equal' => ScheduleProgressMethod.equal,
+        'empty' => ScheduleProgressMethod.empty,
+        _ => throw const FormatException('Unknown schedule progress method.'),
+      },
+      readyForCompletion:
+          json['ready_for_completion'] == null
+              ? null
+              : _requiredBool(json, 'ready_for_completion'),
+      completionBlockers: _completionBlockers(json['completion_blockers']),
       healthStatus: _asNullableKnownString(
         json['health_status'],
         _healthStatuses,
@@ -790,6 +813,23 @@ String _requiredCleanLabel(Map<String, dynamic> json, String key) {
   }
 
   return label;
+}
+
+List<String> _completionBlockers(Object? value) {
+  if (value == null) return const [];
+  if (value is! List) {
+    throw const FormatException('Schedule completion blockers must be a list.');
+  }
+  return List.unmodifiable(
+    value.map((item) {
+      if (item is! String || _cleanLabel(item) == null) {
+        throw const FormatException(
+          'Schedule completion blocker must be readable.',
+        );
+      }
+      return item.trim();
+    }),
+  );
 }
 
 const _scheduleStatuses = {

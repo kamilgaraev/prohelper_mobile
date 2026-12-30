@@ -12,6 +12,7 @@ import '../../../core/widgets/pro_card.dart';
 import '../../projects/domain/projects_provider.dart';
 import '../../schedule/data/schedule_model.dart';
 import '../../schedule/presentation/schedule_details_screen.dart';
+import '../../schedule/presentation/schedule_progress.dart';
 import '../../site_requests/data/site_request_model.dart';
 import '../../site_requests/presentation/screens/site_request_detail_screen.dart';
 import 'work_calendar_provider.dart';
@@ -298,7 +299,7 @@ class _DayEvents extends StatelessWidget {
               title: schedule.name,
               details: [
                 schedule.statusLabel,
-                '${schedule.overallProgressPercent.toStringAsFixed(0)}% выполнено',
+                'Прогресс ${formatScheduleProgress(schedule.overallProgressPercent)}',
               ],
               onTap: () => onOpenSchedule(schedule),
             ),
