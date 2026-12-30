@@ -108,6 +108,13 @@ void main() {
         'average_price': 320,
         'total_value': 4800,
         'is_low_stock': false,
+        'valuation': {
+          'status': 'verified',
+          'currency': 'EUR',
+          'unit_price': '0.00',
+          'total_value': '0.00000',
+          'by_currency': {'EUR': '0.00000'},
+        },
         'photo_gallery': [
           {'id': 1, 'url': 'https://example.com/balance.jpg'},
         ],
@@ -118,6 +125,12 @@ void main() {
 
       expect(balance.effectivePhotoGallery, hasLength(1));
       expect(balance.effectivePhotoGallery.first.id, 1);
+      expect(
+        balance.copyWith(photoGallery: []).valuation,
+        same(balance.valuation),
+      );
+      expect(balance.valuation?.currency, 'EUR');
+      expect(balance.valuation?.unitPrice, '0.00');
     });
   });
 }

@@ -160,6 +160,19 @@ void main() {
           );
         }
         await tester.pumpAndSettle();
+        if (flow == 'warehouse') {
+          final price = find.byWidgetPredicate(
+            (widget) =>
+                widget is TextField && widget.decoration?.labelText == 'Цена',
+          );
+          await tester.scrollUntilVisible(
+            price,
+            250,
+            scrollable: find.byType(Scrollable).first,
+          );
+          await tester.enterText(price, '10');
+          await tester.pumpAndSettle();
+        }
         final submit = find.widgetWithText(FilledButton, switch (flow) {
           'editor' => 'Сохранить приёмку',
           'warehouse' => 'Провести приход',

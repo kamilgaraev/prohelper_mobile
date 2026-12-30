@@ -671,6 +671,65 @@ class _CustodyEntryCard extends StatelessWidget {
   }
 }
 
+const _currencyUnconfirmed = 'Валюта не подтверждена';
+
+String? _valuationNote(WarehouseValuation? valuation) => switch (valuation
+    ?.status) {
+  null || WarehouseValuationStatus.unverified => _currencyUnconfirmed,
+  WarehouseValuationStatus.incomplete => 'Оценка неполная',
+  _ => null,
+};
+
+String? _formatValuationTotal(WarehouseValuation? valuation) {
+  if (valuation == null ||
+      valuation.status == WarehouseValuationStatus.unverified) {
+    return null;
+  }
+
+  final total = valuation.totalValue;
+  if (valuation.status == WarehouseValuationStatus.verified && total != null) {
+    final currency = valuation.currency;
+    if (currency != null) return _formatMoney(total, currency);
+    if (valuation.byCurrency.isEmpty && _trimDecimal(total) == '0') return '0';
+  }
+
+  if (valuation.byCurrency.isEmpty) return null;
+  return valuation.byCurrency.entries
+      .map((entry) => _formatMoney(entry.value, entry.key))
+      .join('\n');
+}
+
+String? _formatValuationUnitPrice(
+  WarehouseValuation? valuation,
+  double legacy,
+) {
+  if (valuation == null ||
+      valuation.status == WarehouseValuationStatus.unverified) {
+    return legacy.isFinite
+        ? formatQuantity(legacy, maxFractionDigits: 2)
+        : null;
+  }
+
+  final price = valuation.unitPrice;
+  final currency = valuation.currency;
+  if (valuation.status == WarehouseValuationStatus.verified &&
+      price != null &&
+      currency != null) {
+    return _formatMoney(price, currency);
+  }
+
+  return null;
+}
+
+String _formatMoney(String amount, String currency) =>
+    '${_trimDecimal(amount)} ${currency == 'RUB' ? '₽' : currency}';
+
+String _trimDecimal(String value) {
+  if (!value.contains('.')) return value;
+  final trimmed = value.replaceFirst(RegExp(r'\.?0+$'), '');
+  return trimmed == '-0' ? '0' : trimmed;
+}
+
 class _SummarySection extends StatelessWidget {
   const _SummarySection({required this.summary});
 
@@ -678,6 +737,8 @@ class _SummarySection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final total = _formatValuationTotal(summary.valuation);
+    final note = _valuationNote(summary.valuation);
     return Column(
       children: [
         ProMetricGrid(
@@ -733,14 +794,17 @@ class _SummarySection extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Стоимость доступных остатков',
+                      'Стоимость остатков',
                       style: AppTypography.bodyMedium(context),
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      _formatCurrency(summary.totalValue),
-                      style: AppTypography.h2(context),
-                    ),
+                    if (total != null) ...[
+                      const SizedBox(height: 4),
+                      Text(total, style: AppTypography.h2(context)),
+                    ],
+                    if (note != null) ...[
+                      const SizedBox(height: 4),
+                      Text(note, style: AppTypography.caption(context)),
+                    ],
                     const SizedBox(height: 4),
                     Text(
                       'Движений за 7 дней: ${summary.recentMovementsCount}',
@@ -754,13 +818,6 @@ class _SummarySection extends StatelessWidget {
         ),
       ],
     );
-  }
-
-  String _formatCurrency(double value) {
-    final formatted = value.toStringAsFixed(
-      value.truncateToDouble() == value ? 0 : 2,
-    );
-    return '$formatted ₽';
   }
 }
 
@@ -885,8 +942,9 @@ class _WarehouseCard extends StatelessWidget {
               const SizedBox(width: 12),
               Expanded(
                 child: _MetricItem(
-                  label: 'Остатки',
-                  value: _formatCurrency(warehouse.totalValue),
+                  label: 'Стоимость остатков',
+                  value: _formatValuationTotal(warehouse.valuation),
+                  note: _valuationNote(warehouse.valuation),
                   alignEnd: true,
                 ),
               ),
@@ -964,13 +1022,6 @@ class _WarehouseCard extends StatelessWidget {
         ),
     };
   }
-
-  String _formatCurrency(double value) {
-    final formatted = value.toStringAsFixed(
-      value.truncateToDouble() == value ? 0 : 2,
-    );
-    return '$formatted ₽';
-  }
 }
 
 class _MovementCard extends StatelessWidget {
@@ -981,6 +1032,12 @@ class _MovementCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final valuation = movement.valuation;
+    final unitPrice = _formatValuationUnitPrice(valuation, movement.price);
+    final showUnconfirmedPrice =
+        unitPrice != null &&
+        (valuation == null ||
+            valuation.status == WarehouseValuationStatus.unverified);
     final accentColor = switch (movement.movementType) {
       'receipt' => AppColors.success,
       'write_off' => AppColors.warning,
@@ -1043,13 +1100,21 @@ class _MovementCard extends StatelessWidget {
               const SizedBox(width: 12),
               Expanded(
                 child: _MetricItem(
-                  label: 'Сумма',
-                  value: _formatCurrency(movement.price),
+                  label: showUnconfirmedPrice ? 'Цена за единицу' : 'Сумма',
+                  value:
+                      showUnconfirmedPrice
+                          ? unitPrice
+                          : _formatValuationTotal(valuation),
+                  note: _valuationNote(valuation),
                   alignEnd: true,
                 ),
               ),
             ],
           ),
+          if (!showUnconfirmedPrice && unitPrice != null) ...[
+            const SizedBox(height: 8),
+            _MetricItem(label: 'Цена за единицу', value: unitPrice),
+          ],
           if (movement.warehouseName?.isNotEmpty == true ||
               movement.projectName?.isNotEmpty == true ||
               movement.documentNumber?.isNotEmpty == true) ...[
@@ -1104,13 +1169,6 @@ class _MovementCard extends StatelessWidget {
 
   String _formatQuantity(double value) {
     return formatQuantity(value, maxFractionDigits: 3);
-  }
-
-  String _formatCurrency(double value) {
-    final formatted = value.toStringAsFixed(
-      value.truncateToDouble() == value ? 0 : 2,
-    );
-    return '$formatted ₽';
   }
 }
 
@@ -1723,14 +1781,20 @@ class _BalanceCard extends StatelessWidget {
               Expanded(
                 child: _MetricItem(
                   label: 'Средняя цена',
-                  value: _formatCurrency(balance.averagePrice),
+                  value:
+                      _formatValuationUnitPrice(
+                        balance.valuation,
+                        balance.averagePrice,
+                      ) ??
+                      '—',
                 ),
               ),
               const SizedBox(width: 12),
               Expanded(
                 child: _MetricItem(
                   label: 'Сумма',
-                  value: _formatCurrency(balance.totalValue),
+                  value: _formatValuationTotal(balance.valuation),
+                  note: _valuationNote(balance.valuation),
                   alignEnd: true,
                 ),
               ),
@@ -1771,13 +1835,6 @@ class _BalanceCard extends StatelessWidget {
 
   String _formatQuantity(double value) {
     return formatQuantity(value, maxFractionDigits: 3);
-  }
-
-  String _formatCurrency(double value) {
-    final formatted = value.toStringAsFixed(
-      value.truncateToDouble() == value ? 0 : 2,
-    );
-    return '$formatted ₽';
   }
 }
 
@@ -2161,11 +2218,13 @@ class _MetricItem extends StatelessWidget {
   const _MetricItem({
     required this.label,
     required this.value,
+    this.note,
     this.alignEnd = false,
   });
 
   final String label;
-  final String value;
+  final String? value;
+  final String? note;
   final bool alignEnd;
 
   @override
@@ -2179,14 +2238,24 @@ class _MetricItem extends StatelessWidget {
           textAlign: alignEnd ? TextAlign.end : TextAlign.start,
           style: AppTypography.caption(context),
         ),
-        const SizedBox(height: 4),
-        Text(
-          value,
-          textAlign: alignEnd ? TextAlign.end : TextAlign.start,
-          style: AppTypography.bodyLarge(
-            context,
-          ).copyWith(fontWeight: FontWeight.w700),
-        ),
+        if (value case final amount?) ...[
+          const SizedBox(height: 4),
+          Text(
+            amount,
+            textAlign: alignEnd ? TextAlign.end : TextAlign.start,
+            style: AppTypography.bodyLarge(
+              context,
+            ).copyWith(fontWeight: FontWeight.w700),
+          ),
+        ],
+        if (note case final message?) ...[
+          const SizedBox(height: 4),
+          Text(
+            message,
+            textAlign: alignEnd ? TextAlign.end : TextAlign.start,
+            style: AppTypography.caption(context),
+          ),
+        ],
       ],
     );
   }

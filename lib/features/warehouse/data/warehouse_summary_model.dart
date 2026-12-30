@@ -36,6 +36,53 @@ WarehouseMovementModel? _tryParseMovement(Object? json) {
   }
 }
 
+enum WarehouseValuationStatus { verified, mixed, incomplete, unverified }
+
+class WarehouseValuation {
+  const WarehouseValuation({
+    required this.status,
+    this.currency,
+    this.unitPrice,
+    this.totalValue,
+    this.byCurrency = const {},
+  });
+
+  final WarehouseValuationStatus status;
+  final String? currency;
+  final String? unitPrice;
+  final String? totalValue;
+  final Map<String, String> byCurrency;
+
+  static final _currencyPattern = RegExp(r'^[A-Z]{3}$');
+  static final _decimalPattern = RegExp(r'^-?\d+(?:\.\d+)?$');
+
+  static WarehouseValuation? fromJson(Object? value) {
+    if (value == null) return null;
+    final json = _optionalMap(value);
+    final status = switch (json['status']) {
+      'verified' => WarehouseValuationStatus.verified,
+      'mixed' => WarehouseValuationStatus.mixed,
+      'incomplete' => WarehouseValuationStatus.incomplete,
+      _ => WarehouseValuationStatus.unverified,
+    };
+    return WarehouseValuation(
+      status: status,
+      currency: _match(json['currency'], _currencyPattern),
+      unitPrice: _match(json['unit_price'], _decimalPattern),
+      totalValue: _match(json['total_value'], _decimalPattern),
+      byCurrency: Map.unmodifiable({
+        for (final entry in _optionalMap(json['by_currency']).entries)
+          if (_currencyPattern.hasMatch(entry.key))
+            if (_match(entry.value, _decimalPattern) case final amount?)
+              entry.key: amount,
+      }),
+    );
+  }
+
+  static String? _match(Object? value, RegExp pattern) =>
+      value is String && pattern.hasMatch(value) ? value : null;
+}
+
 class WarehouseSummaryData {
   const WarehouseSummaryData({
     required this.warehouseCount,
@@ -44,6 +91,7 @@ class WarehouseSummaryData {
     required this.reservedItemsCount,
     required this.recentMovementsCount,
     required this.totalValue,
+    this.valuation,
   });
 
   final int warehouseCount;
@@ -52,6 +100,7 @@ class WarehouseSummaryData {
   final int reservedItemsCount;
   final int recentMovementsCount;
   final double totalValue;
+  final WarehouseValuation? valuation;
 
   factory WarehouseSummaryData.fromJson(Map<String, dynamic> json) {
     return WarehouseSummaryData(
@@ -61,6 +110,7 @@ class WarehouseSummaryData {
       reservedItemsCount: _requiredInt(json, 'reserved_items_count'),
       recentMovementsCount: _requiredInt(json, 'recent_movements_count'),
       totalValue: _requiredDouble(json, 'total_value'),
+      valuation: WarehouseValuation.fromJson(json['valuation']),
     );
   }
 }
@@ -74,6 +124,7 @@ class WarehouseCardModel {
     required this.totalValue,
     this.address,
     this.warehouseType,
+    this.valuation,
   });
 
   final int id;
@@ -83,6 +134,7 @@ class WarehouseCardModel {
   final double totalValue;
   final String? address;
   final String? warehouseType;
+  final WarehouseValuation? valuation;
 
   factory WarehouseCardModel.fromJson(Map<String, dynamic> json) {
     return WarehouseCardModel(
@@ -91,6 +143,7 @@ class WarehouseCardModel {
       isMain: _requiredBool(json, 'is_main'),
       uniqueItemsCount: _requiredInt(json, 'unique_items_count'),
       totalValue: _requiredDouble(json, 'total_value'),
+      valuation: WarehouseValuation.fromJson(json['valuation']),
       address: _asNullableString(json['address']),
       warehouseType: _asNullableString(json['warehouse_type']),
     );
@@ -112,6 +165,7 @@ class WarehouseMovementModel {
     this.documentNumber,
     this.reason,
     this.movementDate,
+    this.valuation,
   });
 
   final int id;
@@ -127,6 +181,7 @@ class WarehouseMovementModel {
   final String? documentNumber;
   final String? reason;
   final DateTime? movementDate;
+  final WarehouseValuation? valuation;
 
   WarehouseMovementModel copyWith({List<WarehousePhotoModel>? photoGallery}) {
     return WarehouseMovementModel(
@@ -143,6 +198,7 @@ class WarehouseMovementModel {
       documentNumber: documentNumber,
       reason: reason,
       movementDate: movementDate,
+      valuation: valuation,
     );
   }
 
@@ -161,6 +217,7 @@ class WarehouseMovementModel {
           _movementTypeLabels[movementType]!,
       quantity: _requiredDouble(json, 'quantity'),
       price: _requiredDouble(json, 'price'),
+      valuation: WarehouseValuation.fromJson(json['valuation']),
       warehouseName: _asNullableString(json['warehouse_name']),
       materialName: _asNullableString(json['material_name']),
       measurementUnit: _asNullableString(json['measurement_unit']),
@@ -230,6 +287,7 @@ class WarehouseBalanceModel {
     this.maxStockLevel,
     this.locationCode,
     this.lastMovementAt,
+    this.valuation,
   });
 
   final int warehouseId;
@@ -252,6 +310,7 @@ class WarehouseBalanceModel {
   final double? maxStockLevel;
   final String? locationCode;
   final DateTime? lastMovementAt;
+  final WarehouseValuation? valuation;
 
   List<WarehousePhotoModel> get effectivePhotoGallery =>
       photoGallery.isNotEmpty ? photoGallery : assetPhotoGallery;
@@ -281,6 +340,7 @@ class WarehouseBalanceModel {
       maxStockLevel: maxStockLevel,
       locationCode: locationCode,
       lastMovementAt: lastMovementAt,
+      valuation: valuation,
     );
   }
 
@@ -295,6 +355,7 @@ class WarehouseBalanceModel {
       totalQuantity: _requiredDouble(json, 'total_quantity'),
       averagePrice: _requiredDouble(json, 'average_price'),
       totalValue: _requiredDouble(json, 'total_value'),
+      valuation: WarehouseValuation.fromJson(json['valuation']),
       isLowStock: _requiredBool(json, 'is_low_stock'),
       photoGallery:
           _optionalList(
