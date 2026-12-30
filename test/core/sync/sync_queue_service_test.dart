@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:isar/isar.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
 import 'package:prohelpers_mobile/core/storage/cached_entity.dart';
@@ -21,10 +22,21 @@ import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_store.dart';
 import 'package:prohelpers_mobile/core/sync/sync_retry_schedule.dart';
 import 'package:prohelpers_mobile/features/construction_journal/data/construction_journal_repository.dart';
-import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repository.dart';
+import 'package:prohelpers_mobile/features/procurement/data/procurement_model.dart';
+import 'package:prohelpers_mobile/features/procurement/data/procurement_repository.dart';
+import 'package:prohelpers_mobile/features/projects/data/project_model.dart';
+import 'package:prohelpers_mobile/features/projects/data/projects_repository.dart';
+import 'package:prohelpers_mobile/features/projects/domain/projects_provider.dart';
+import 'package:prohelpers_mobile/features/quality_control/data/incoming_control_model.dart';
+import 'package:prohelpers_mobile/features/quality_control/data/incoming_control_repository.dart';
+import 'package:prohelpers_mobile/features/quality_control/data/incoming_control_upload.dart';
 import 'package:prohelpers_mobile/features/quality_control/data/quality_control_repository.dart';
+import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repository.dart';
+import 'package:prohelpers_mobile/features/warehouse/data/warehouse_repository.dart';
 
 void main() {
+  _testFieldAttachmentOwnershipAfterRestart();
+
   test('изменение команды с тем же ключом сохраняет исходные данные', () async {
     final service = SyncQueueService(
       store: _MemorySyncQueueStore(),
@@ -1682,6 +1694,11 @@ void main() {
                 (attachment) => cache.deleteStagedUpload(attachment.path),
           );
           final queue = Future.value(worker());
+          final projects = _fieldAttachmentProjects(dio);
+          final picker = projects.read(projectsProvider.notifier);
+          picker.selectProject(Project.fromJson({'id': 9, 'name': 'Объект А'}));
+          final originalProject =
+              projects.read(projectsProvider).selectedProject!.serverId;
           final upload =
               module == 'site_requests'
                   ? SiteRequestsRepository(
@@ -1695,7 +1712,7 @@ void main() {
                     84,
                     photo.path,
                     journalId: 3,
-                    projectId: 9,
+                    projectId: originalProject,
                   );
           await expectLater(
             upload,
@@ -1711,6 +1728,10 @@ void main() {
           final key = saved.payload['idempotency_key'] as String;
           expect(key, matches(r'^[A-Za-z0-9_-]{16,128}$'));
           expect(saved.endpoint, path);
+          if (module == 'construction_journal') {
+            expect(saved.payload['queue_journal_id'], 3);
+            expect(saved.payload['queue_project_id'], originalProject);
+          }
           expect(saved.status, SyncOperationStatuses.queued);
           expect(
             saved.payload[queuedAttachmentReplayField],
@@ -1736,13 +1757,18 @@ void main() {
           cache = openCache();
           final restarted = worker();
           now = now.add(const Duration(minutes: 2));
+          expect((await store.all()).single.payloadJson, saved.payloadJson);
           for (final otherScope in ['8:9:session-b', '7:10:session-c']) {
             scope = otherScope;
+            expect(await restarted.forCurrentOwner(), isEmpty);
             expect((await restarted.retryDueOperations()).successCount, 0);
             expect(multipartBodies, hasLength(1));
           }
 
           scope = '7:9:session-a';
+          picker.selectProject(
+            Project.fromJson({'id': 16, 'name': 'Объект Б'}),
+          );
           final retry = await restarted.retryDueOperations();
           final manualRetry = retryStatus == 404 || retryStatus == 405;
           final confirmed = retryStatus == null || manualRetry;
@@ -4563,6 +4589,417 @@ SyncQueueDraft _siteRequestDraft({String? idempotencyKey, int projectId = 15}) {
       if (idempotencyKey != null) 'idempotency_key': idempotencyKey,
     },
   );
+}
+
+void _testFieldAttachmentOwnershipAfterRestart() {
+  for (final scenario in _AttachmentScenario.values) {
+    test('ERP-020: ${scenario.name} keeps its owner after restart', () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'most-field-file-',
+      );
+      var isar = await _openPhotoQueueIsar(directory);
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        await directory.delete(recursive: true);
+      });
+      var store = IsarSyncQueueStore(isar);
+      final keyStore = _MemoryFileKeyStore();
+      EncryptedLocalFileCache openCache() => EncryptedLocalFileCache(
+        keyStore: keyStore,
+        directoryProvider: () async => directory,
+        temporaryDirectoryProvider: () async => directory,
+      );
+      var cache = openCache();
+      const owner = '7:9:session-a';
+      const otherScopes = ['8:9:session-b', '7:10:session-c', '7:9:session-d'];
+      String? scope = owner;
+      String? readScope() => scope;
+      var now = DateTime.utc(2026, 12, 29);
+      const bytes = [0, 180, 34, 255];
+      final photo = await File(
+        '${directory.path}/photo.jpg',
+      ).writeAsBytes(bytes);
+      final hash = sha256.convert(bytes).toString();
+      final requests = <RequestOptions>[];
+      final uploads = <RequestOptions>[];
+      final uploadedBytes = <List<int>>[];
+      QueuedSyncOperation? beforeFirstResponse;
+      final dio =
+          Dio()
+            ..interceptors.add(
+              InterceptorsWrapper(
+                onRequest: (options, handler) async {
+                  requests.add(options);
+                  if (options.method == 'GET') {
+                    handler.resolve(
+                      Response(
+                        requestOptions: options,
+                        statusCode: 200,
+                        data: {'success': true, 'data': []},
+                        headers: Headers.fromMap({
+                          warehouseBalancePhotoCapabilityHeader: ['v1'],
+                        }),
+                      ),
+                    );
+                    return;
+                  }
+                  uploads.add(options);
+                  final file = (options.data as FormData).files.single.value;
+                  uploadedBytes.add(
+                    await file.finalize().expand((part) => part).toList(),
+                  );
+                  if (uploads.length == 1) {
+                    beforeFirstResponse = (await store.all()).singleOrNull;
+                    handler.reject(
+                      DioException(
+                        requestOptions: options,
+                        type: DioExceptionType.receiveTimeout,
+                      ),
+                    );
+                    return;
+                  }
+                  handler.resolve(
+                    Response(
+                      requestOptions: options,
+                      statusCode: scenario.successStatus,
+                      data: {
+                        'success': true,
+                        'data': scenario.confirmation(
+                          hash,
+                          uploads.first.headers['Idempotency-Key'] as String,
+                        ),
+                      },
+                    ),
+                  );
+                },
+              ),
+            );
+      SyncQueueService worker() => SyncQueueService(
+        store: store,
+        dio: dio,
+        currentScope: readScope,
+        onlineVerified: () => true,
+        now: () => now,
+        stageQueuedAttachment:
+            (file, identity, context) => cache.stageQueuedAttachment(
+              ownerIdentity: identity,
+              context: context,
+              sourcePath: file.path,
+            ),
+        materializeAttachment:
+            (file, identity) => cache.materialize(
+              ownerIdentity: identity,
+              encryptedPath: file.path,
+              context: file.context!,
+              fileName: file.filename,
+            ),
+        deleteQueuedAttachment: (file) => cache.deleteStagedUpload(file.path),
+        deleteMaterializedAttachment: cache.deleteStagedUpload,
+      );
+
+      final projects = _fieldAttachmentProjects(dio);
+      final picker = projects.read(projectsProvider.notifier);
+      picker.selectProject(Project.fromJson({'id': 15, 'name': 'Объект А'}));
+      final initialProject =
+          projects.read(projectsProvider).selectedProject!.serverId;
+      final service = worker();
+      await expectLater(
+        scenario.submit(
+          dio,
+          Future.value(service),
+          readScope,
+          photo.path,
+          initialProject,
+        ),
+        throwsA(
+          isA<SyncQueuedException>().having(
+            (error) => error.requiresReview,
+            'requiresReview',
+            false,
+          ),
+        ),
+      );
+      final saved = (await store.all()).single;
+      final key = saved.payload['idempotency_key'];
+      final staged = saved.attachments.single;
+      expect(beforeFirstResponse?.id, saved.id);
+      expect(beforeFirstResponse?.status, SyncOperationStatuses.sending);
+      expect(saved.status, SyncOperationStatuses.queued);
+      expect(saved.payload['queue_scope'], owner);
+      expect(
+        key,
+        isA<String>().having((key) => key.isNotEmpty, 'isNotEmpty', true),
+      );
+      expect(staged.encrypted, isTrue);
+      expect(staged.path, isNot(photo.path));
+      final encrypted = File(staged.path);
+      final encryptedBytes = await encrypted.readAsBytes();
+      expect(encryptedBytes, isNot(bytes));
+      await photo.delete();
+
+      final initialRequestCount = requests.length;
+      for (final otherScope in otherScopes) {
+        scope = otherScope;
+        await expectLater(
+          service.retrySelectedQueuedOperation(saved.id),
+          throwsA(
+            isA<ApiException>().having(
+              (error) => error.message,
+              'message',
+              SyncQueueMessages.permissionDenied,
+            ),
+          ),
+        );
+        expect(requests, hasLength(initialRequestCount));
+      }
+
+      saved.status = SyncOperationStatuses.sending;
+      await store.put(saved);
+      await isar.close();
+      isar = await _openPhotoQueueIsar(directory);
+      store = IsarSyncQueueStore(isar);
+      cache = openCache();
+      final restarted = worker();
+      now = now.add(const Duration(minutes: 2));
+      for (final otherScope in [...otherScopes, null]) {
+        scope = otherScope;
+        expect(await restarted.forCurrentOwner(), isEmpty);
+        expect((await restarted.retryDueOperations()).successCount, 0);
+        expect(requests, hasLength(initialRequestCount));
+        final held = (await store.all()).single;
+        expect(held.status, SyncOperationStatuses.sending);
+        expect(held.attemptCount, 1);
+        expect(held.payloadJson, saved.payloadJson);
+        expect(held.attachmentsJson, saved.attachmentsJson);
+        expect(await encrypted.readAsBytes(), encryptedBytes);
+      }
+
+      scope = owner;
+      picker.selectProject(Project.fromJson({'id': 16, 'name': 'Объект Б'}));
+      expect(projects.read(projectsProvider).selectedProject?.serverId, 16);
+      expect((await restarted.forCurrentOwner()).single.id, saved.id);
+      expect((await restarted.retryDueOperations()).successCount, 1);
+      expect(uploads, hasLength(2));
+      expect(uploadedBytes, [bytes, bytes]);
+      expect(await store.all(), isEmpty);
+      expect(await encrypted.exists(), isFalse);
+      final fields = Map.fromEntries((uploads.first.data as FormData).fields);
+      for (final upload in uploads) {
+        final form = upload.data as FormData;
+        expect(upload.headers['Idempotency-Key'], key);
+        expect(upload.path, scenario.uploadPath);
+        expect(upload.extra[scenario.scopeExtra], owner);
+        expect(upload.followRedirects, isFalse);
+        final wireFields = Map.fromEntries(form.fields);
+        expect(wireFields, fields);
+        expect(wireFields, isNot(contains('queue_scope')));
+        if (scenario.sendsProject) {
+          expect(wireFields['project_id'], initialProject.toString());
+        }
+        expect(form.files.single.key, scenario.fileField);
+        expect(form.files.single.value.filename, 'photo.jpg');
+      }
+    });
+  }
+}
+
+ProviderContainer _fieldAttachmentProjects(Dio dio) {
+  final projects = ProviderContainer(
+    overrides: [
+      projectsProvider.overrideWith(
+        (ref) => ProjectsNotifier(ProjectsRepository(dio)),
+      ),
+    ],
+  );
+  addTearDown(projects.dispose);
+  return projects;
+}
+
+enum _AttachmentScenario {
+  incomingCreate(
+    '/quality-control/incoming-controls',
+    'files[0][file]',
+    201,
+    true,
+  ),
+  incomingDecision(
+    '/quality-control/incoming-controls/42/decision',
+    'files[0][file]',
+    200,
+    true,
+  ),
+  incomingRevision(
+    '/quality-control/incoming-controls/42/revise',
+    'files[0][file]',
+    200,
+    true,
+  ),
+  incomingAttachment(
+    '/quality-control/incoming-controls/42/attachments',
+    'file',
+    200,
+    true,
+  ),
+  defectResolution(
+    '/quality-control/defects/42/resolve',
+    'photos[0][file]',
+    200,
+    false,
+  ),
+  balanceGallery(
+    '/warehouse/balances/3/8/photos/idempotent',
+    'photos[]',
+    200,
+    false,
+  ),
+  projectDelivery(
+    '/warehouse/project-material-deliveries/42/receive',
+    'incoming_control[files][0][file]',
+    200,
+    true,
+  ),
+  purchaseOrder(
+    '/procurement/purchase-orders/42/receive-materials',
+    'items[0][incoming_control][files][0][file]',
+    200,
+    true,
+  );
+
+  const _AttachmentScenario(
+    this.uploadPath,
+    this.fileField,
+    this.successStatus,
+    this.sendsProject,
+  );
+
+  final String uploadPath;
+  final String fileField;
+  final int successStatus;
+  final bool sendsProject;
+
+  String get scopeExtra => switch (this) {
+    projectDelivery || purchaseOrder => durableCommandScopeExtra,
+    _ => attachmentScopeExtra,
+  };
+
+  Future<void> submit(
+    Dio dio,
+    Future<SyncQueueService> queue,
+    String? Function() readScope,
+    String path,
+    int projectId,
+  ) async {
+    const key = '16536ea1-b22c-4c00-9793-91e78ebd7863';
+    final incoming = IncomingControlRepository(
+      dio,
+      syncQueueServiceFuture: queue,
+      currentAttachmentScope: readScope,
+    );
+    final record = IncomingControlModel.fromJson({
+      'id': 42,
+      'project_id': projectId,
+      'version': 3,
+    });
+    final files = [IncomingControlUpload(path: path, kind: 'inspection_photo')];
+    final warehouse = WarehouseRepository(
+      dio,
+      syncQueueServiceFuture: queue,
+      currentAttachmentScope: readScope,
+    );
+    await switch (this) {
+      incomingCreate => incoming.create(
+        {'project_id': projectId},
+        files: files,
+        idempotencyKey: key,
+      ),
+      incomingDecision => incoming.decide(
+        record,
+        {'status': 'accepted'},
+        files: files,
+        idempotencyKey: key,
+      ),
+      incomingRevision => incoming.revise(
+        record,
+        {},
+        files: files,
+        idempotencyKey: key,
+      ),
+      incomingAttachment => incoming.attach(record, path, idempotencyKey: key),
+      defectResolution => QualityControlRepository(
+        dio,
+        syncQueueServiceFuture: queue,
+        currentAttachmentScope: readScope,
+      ).resolveDefect(42, photoPaths: [path]),
+      balanceGallery => warehouse.uploadBalancePhotos(3, 8, [path]),
+      projectDelivery => warehouse.receiveProjectMaterialDelivery(
+        deliveryId: 42,
+        projectId: projectId,
+        projectWarehouseId: 3,
+        quantity: 2,
+        operationKey: key,
+        incomingControlFiles: files,
+      ),
+      purchaseOrder => ProcurementRepository(
+        dio,
+        syncQueueServiceFuture: queue,
+        currentAttachmentScope: readScope,
+      ).receiveMaterials(
+        orderId: 42,
+        warehouseId: 3,
+        projectId: projectId,
+        receiptDate: '2026-12-29',
+        operationKey: key,
+        items: [
+          ProcurementReceiveItemPayload(
+            itemId: 11,
+            quantityReceived: 2,
+            price: 10,
+            incomingControlFiles: files,
+          ),
+        ],
+      ),
+    };
+  }
+
+  Object confirmation(String hash, String key) => switch (this) {
+    incomingCreate ||
+    incomingDecision ||
+    incomingRevision ||
+    incomingAttachment => {
+      'id': 42,
+      'project_id': 15,
+      'version': 4,
+      'attachments': [
+        {
+          'id': sha256.convert(utf8.encode('7:$key')).toString(),
+          'content_hash': hash,
+        },
+      ],
+    },
+    defectResolution => {
+      'id': 42,
+      'uploaded_photo_ids': [1],
+      'photos': [
+        {
+          'id': 1,
+          'type': 'after',
+          'url': 'photo',
+          'uploaded_by_id': 7,
+          'sha256': hash,
+        },
+      ],
+    },
+    balanceGallery => [
+      {
+        'id': 1,
+        'warehouse_id': 3,
+        'material_id': 8,
+        'url': 'photo',
+        'sha256': hash,
+      },
+    ],
+    projectDelivery || purchaseOrder => {'id': 42, 'project_id': 15},
+  };
 }
 
 Future<Isar> _openPhotoQueueIsar(Directory directory) async {
