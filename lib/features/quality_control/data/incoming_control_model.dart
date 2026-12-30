@@ -19,6 +19,11 @@ List<Map<String, dynamic>> incomingMaps(dynamic value) =>
 double incomingQuantity(dynamic value) =>
     double.tryParse(value?.toString() ?? '') ?? 0;
 
+int? _incomingId(Object? value) {
+  final id = int.tryParse(value?.toString() ?? '', radix: 10);
+  return id != null && id > 0 ? id : null;
+}
+
 class IncomingControlModel {
   IncomingControlModel.fromJson(Map<String, dynamic> json)
     : data = Map.unmodifiable(json),
@@ -32,6 +37,9 @@ class IncomingControlModel {
   final int version;
 
   String get number => data['number']?.toString() ?? '#$id';
+  int? get materialId =>
+      _incomingId(data['material_id'] ?? incomingMap(data['material'])['id']);
+  int? get warehouseId => _incomingId(data['warehouse_id']);
   String get materialName =>
       incomingMap(data['material'])['name']?.toString() ?? 'Материал';
   String get status => data['status']?.toString() ?? 'draft';

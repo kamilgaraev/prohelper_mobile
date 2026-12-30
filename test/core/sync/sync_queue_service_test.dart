@@ -249,6 +249,79 @@ void main() {
     );
   });
 
+  test(
+    'служебные ссылки ВК не создают повтор вложения старой команды',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'most-control-photo-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final photo = await File(
+        '${directory.path}/photo.jpg',
+      ).writeAsString('same photo');
+      final store = _MemorySyncQueueStore();
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.add(
+              const _AdapterResponse(
+                statusCode: 200,
+                body: '{"success":false}',
+              ),
+            );
+      var copies = 0;
+      final service = SyncQueueService(
+        store: store,
+        dio: _dio(adapter),
+        currentScope: () => '7:4:old',
+        stageQueuedAttachment:
+            (attachment, owner, context) async =>
+                (await File(
+                  attachment.path,
+                ).copy('${directory.path}/copy-${++copies}.jpg')).path,
+        materializeAttachment: (attachment, owner) async => attachment.path,
+        deleteQueuedAttachment:
+            (attachment) async => File(attachment.path).delete(),
+      );
+      SyncQueueDraft decide(String key, {bool withOrderMetadata = false}) =>
+          SyncQueueDraft(
+            moduleSlug: 'quality_control',
+            operationType: 'decide_incoming_control',
+            method: 'POST',
+            endpoint: '/quality-control/incoming-controls/18/decision',
+            payload: {
+              'project_id': 15,
+              'expected_version': 2,
+              'idempotency_key': key,
+              if (withOrderMetadata) ...{
+                'queue_material_id': 9,
+                'queue_warehouse_id': 6,
+              },
+            },
+            attachments: [SyncAttachmentRef(field: 'file', path: photo.path)],
+          );
+
+      await expectLater(
+        service.sendAttachmentDraft(decide('first-key')),
+        throwsA(isA<SyncQueuedException>()),
+      );
+      final original = (await store.all()).single;
+      await expectLater(
+        service.sendAttachmentDraft(
+          decide('second-key', withOrderMetadata: true),
+        ),
+        throwsA(
+          isA<SyncQueuedException>().having(
+            (error) => error.queueId,
+            'queueId',
+            original.id,
+          ),
+        ),
+      );
+      expect(await store.all(), hasLength(1));
+      expect(adapter.requests, hasLength(1));
+    },
+  );
+
   test('подтверждение фото не разбирает необязательное сообщение', () {
     final operation = QueuedSyncOperation.fromDraft(
       const SyncQueueDraft(

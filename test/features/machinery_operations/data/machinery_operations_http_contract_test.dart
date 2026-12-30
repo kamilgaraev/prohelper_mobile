@@ -207,6 +207,7 @@ void main() {
       final action = FinishShiftAction(
         10,
         shiftId: 45,
+        projectId: 30,
         actualHours: 7.5,
         fuelConsumed: 12.25,
         meterEnd: 142.75,
@@ -236,6 +237,8 @@ void main() {
           'defects': <Map<String, dynamic>>[],
         },
         'idempotency_key': key,
+        'queue_machinery_asset_id': 10,
+        'queue_project_id': 30,
       });
       expect(failed.single.headers['Idempotency-Key'], key);
     },
@@ -296,6 +299,80 @@ void main() {
       expect(await store.all(), isEmpty);
     },
   );
+
+  for (final action in [
+    FinishShiftAction(
+      10,
+      shiftId: 45,
+      projectId: 30,
+      actualHours: 8,
+      fuelConsumed: 0,
+      meterEnd: 200,
+      postShiftInspection: const {'result': 'serviceable'},
+      idempotencyKey: 'queued-finish-shift',
+    ),
+    CompleteMaintenanceAction(
+      10,
+      orderId: 45,
+      projectId: 30,
+      completionComment: 'Готово',
+      idempotencyKey: 'queued-maintenance',
+    ),
+  ]) {
+    test(
+      'в очереди ${action.operationType} ждёт только та же техника',
+      () async {
+        final store = _MemorySyncQueueStore();
+        final failed = <RequestOptions>[];
+        final replayed = <RequestOptions>[];
+        var now = DateTime.utc(2026, 9, 28);
+        final queue = SyncQueueService(
+          store: store,
+          dio: _successDio(replayed),
+          now: () => now,
+        );
+        final repository = MachineryOperationsRepository(
+          Dio(BaseOptions(baseUrl: 'https://mobile-api.test/api/v1/mobile'))
+            ..httpClientAdapter = _OfflineAdapter(failed),
+          syncQueueServiceFuture: Future.value(queue),
+        );
+        Future<void> queueAction(MachineryAction action) => expectLater(
+          repository.executeAction(action),
+          throwsA(isA<SyncQueuedException>()),
+        );
+        StartShiftAction start(int assetId) => StartShiftAction(
+          assetId,
+          assignmentId: assetId,
+          projectId: 30,
+          meterStart: 200,
+          preShiftInspection: const {'result': 'serviceable'},
+          idempotencyKey: 'queued-start-$assetId',
+        );
+
+        await queueAction(action);
+        final earlier = (await store.all()).single;
+        expect(earlier.payload['queue_project_id'], 30);
+        earlier.status = SyncOperationStatuses.conflict;
+        await queue.update(earlier);
+        await queueAction(start(10));
+        await queueAction(start(11));
+
+        now = now.add(const Duration(minutes: 5));
+        expect((await queue.retryDueOperations()).successCount, 1);
+        expect(replayed.single.headers['Idempotency-Key'], 'queued-start-11');
+        expect((await store.all()).last.payload['asset_id'], 10);
+
+        earlier.status = SyncOperationStatuses.queued;
+        await queue.update(earlier);
+        expect(
+          (await queue.retrySelectedQueuedOperation(earlier.id)).successCount,
+          1,
+        );
+        expect(replayed.last.headers['Idempotency-Key'], action.idempotencyKey);
+        expect(replayed.last.data, failed.first.data);
+      },
+    );
+  }
 }
 
 Dio _dio(_ContractAdapter adapter) =>

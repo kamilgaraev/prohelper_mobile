@@ -273,6 +273,7 @@ void main() {
     expect(notifier.attemptedActions, hasLength(2));
     final action = notifier.action! as FinishShiftAction;
     expect(action.shiftId, 45);
+    expect(action.projectId, 30);
     expect(action.meterEnd, 142.75);
     expect(action.actualHours, 7.5);
     expect(action.fuelConsumed, 12.25);

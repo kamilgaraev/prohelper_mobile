@@ -391,6 +391,140 @@ void main() {
     },
   );
 
+  group('локальные метаданные складских действий входного контроля', () {
+    late _Store store;
+    late SyncQueueService service;
+    late IncomingControlRepository repository;
+    late List<RequestOptions> requests;
+    late bool offline;
+
+    setUp(() {
+      store = _Store();
+      requests = [];
+      offline = true;
+      final dio = _dio((options, handler) {
+        requests.add(options);
+        if (offline) {
+          handler.reject(
+            DioException(
+              requestOptions: options,
+              type: DioExceptionType.receiveTimeout,
+            ),
+          );
+        } else {
+          handler.resolve(
+            Response(
+              requestOptions: options,
+              data: {'success': true, 'data': _row},
+            ),
+          );
+        }
+      });
+      service = SyncQueueService(store: store, dio: dio);
+      repository = IncomingControlRepository(
+        dio,
+        syncQueueServiceFuture: Future.value(service),
+      );
+    });
+
+    for (final (operation, route) in [
+      ('decide', 'decision'),
+      ('revise', 'revise'),
+      ('return', 'return'),
+      ('revoke', 'revoke'),
+    ]) {
+      test('$operation сохраняет материал и склад только в очереди', () async {
+        const key = 'incoming-control-operation';
+        final record = IncomingControlModel.fromJson({
+          ..._row,
+          'material': null,
+          'material_id': '13',
+          'warehouse_id': 8,
+        });
+        final request = switch (operation) {
+          'decide' => repository.decide(record, {
+            'accepted_quantity': 900,
+          }, idempotencyKey: key),
+          'revise' => repository.revise(record, {
+            'reason': 'Причина',
+          }, idempotencyKey: key),
+          'return' => repository.returnMaterials(
+            record,
+            quantity: 5,
+            reason: ' Причина ',
+            idempotencyKey: key,
+          ),
+          _ => repository.revoke(
+            record,
+            reason: ' Причина ',
+            idempotencyKey: key,
+          ),
+        };
+        await expectLater(request, throwsA(isA<SyncQueuedException>()));
+
+        final queued = (await store.all()).single;
+        expect(queued.operationType, '${operation}_incoming_control');
+        expect(queued.payload, containsPair('queue_material_id', 13));
+        expect(queued.payload, containsPair('queue_warehouse_id', 8));
+
+        offline = false;
+        await service.retryQueuedOperations();
+
+        expect(await store.all(), isEmpty);
+        expect(requests, hasLength(2));
+        for (final request in requests) {
+          expect(
+            request.path,
+            '${IncomingControlRepository.endpoint}/11/$route',
+          );
+          expect(request.headers['Idempotency-Key'], key);
+          expect(request.data, {
+            'project_id': 4,
+            'expected_version': 2,
+            'idempotency_key': key,
+            if (operation == 'decide') 'accepted_quantity': 900,
+            if (operation == 'return') 'quantity': 5,
+            if (operation != 'decide') 'reason': 'Причина',
+          });
+        }
+      });
+    }
+
+    test('берёт материал из связи, если отдельное поле отсутствует', () async {
+      await expectLater(
+        repository.revoke(
+          IncomingControlModel.fromJson(_row),
+          reason: 'Причина',
+          idempotencyKey: 'legacy-incoming-control',
+        ),
+        throwsA(isA<SyncQueuedException>()),
+      );
+
+      final queued = (await store.all()).single;
+      expect(queued.payload, containsPair('queue_material_id', 1));
+      expect(queued.payload, isNot(contains('queue_warehouse_id')));
+    });
+
+    test('не добавляет недостоверные идентификаторы', () async {
+      await expectLater(
+        repository.revoke(
+          IncomingControlModel.fromJson({
+            ..._row,
+            'material_id': 0,
+            'warehouse_id': 'склад',
+          }),
+          reason: 'Причина',
+          idempotencyKey: 'unknown-warehouse-and-material',
+        ),
+        throwsA(isA<SyncQueuedException>()),
+      );
+
+      final queued = (await store.all()).single;
+      expect(queued.payload, isNot(contains('queue_material_id')));
+      expect(queued.payload, isNot(contains('queue_warehouse_id')));
+    });
+  });
+
   test(
     'смена владельца во время запроса не переносит приёмку в новую очередь',
     () async {

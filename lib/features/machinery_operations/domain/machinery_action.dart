@@ -64,11 +64,13 @@ final class FinishShiftAction extends MachineryAction {
     required this.fuelConsumed,
     required this.meterEnd,
     required this.postShiftInspection,
+    this.projectId,
     this.workDescription,
     super.idempotencyKey,
   });
 
   final int shiftId;
+  final int? projectId;
   final double actualHours;
   final double fuelConsumed;
   final double meterEnd;
@@ -96,10 +98,12 @@ final class SubmitShiftAction extends MachineryAction {
   SubmitShiftAction(
     super.assetId, {
     required this.shiftId,
+    this.projectId,
     super.idempotencyKey,
   });
 
   final int shiftId;
+  final int? projectId;
 
   @override
   String get operationType => 'submit_shift';
@@ -198,11 +202,13 @@ final class CompleteMaintenanceAction extends MachineryAction {
   CompleteMaintenanceAction(
     super.assetId, {
     required this.orderId,
+    this.projectId,
     this.completionComment,
     super.idempotencyKey,
   });
 
   final int orderId;
+  final int? projectId;
   final String? completionComment;
 
   @override

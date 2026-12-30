@@ -184,7 +184,7 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
     'idempotency_key': idempotencyKey,
     'quantity': quantity,
     'reason': reason.trim(),
-  });
+  }, record: record);
 
   Future<IncomingControlModel> create(
     Map<String, dynamic> values, {
@@ -233,12 +233,18 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
     Map<String, dynamic> values, {
     required String idempotencyKey,
     List<IncomingControlUpload> files = const [],
-  }) => _save('$endpoint/${record.id}/decision', 'decide_incoming_control', {
-    ...values,
-    'project_id': record.projectId,
-    'expected_version': record.version,
-    'idempotency_key': idempotencyKey,
-  }, files: files);
+  }) => _save(
+    '$endpoint/${record.id}/decision',
+    'decide_incoming_control',
+    {
+      ...values,
+      'project_id': record.projectId,
+      'expected_version': record.version,
+      'idempotency_key': idempotencyKey,
+    },
+    files: files,
+    record: record,
+  );
 
   Future<IncomingControlModel> revoke(
     IncomingControlModel record, {
@@ -250,7 +256,7 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
       'expected_version': record.version,
       'reason': reason.trim(),
       'idempotency_key': idempotencyKey,
-    });
+    }, record: record);
   }
 
   Future<IncomingControlModel> revise(
@@ -258,20 +264,29 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
     Map<String, dynamic> values, {
     required String idempotencyKey,
     List<IncomingControlUpload> files = const [],
-  }) => _save('$endpoint/${record.id}/revise', 'revise_incoming_control', {
-    ...values,
-    'project_id': record.projectId,
-    'expected_version': record.version,
-    'idempotency_key': idempotencyKey,
-  }, files: files);
+  }) => _save(
+    '$endpoint/${record.id}/revise',
+    'revise_incoming_control',
+    {
+      ...values,
+      'project_id': record.projectId,
+      'expected_version': record.version,
+      'idempotency_key': idempotencyKey,
+    },
+    files: files,
+    record: record,
+  );
 
   Future<IncomingControlModel> _save(
     String path,
     String operation,
     Map<String, dynamic> payload, {
     List<IncomingControlUpload> files = const [],
+    IncomingControlModel? record,
   }) async {
     final key = payload['idempotency_key'].toString();
+    final materialId = record?.materialId;
+    final warehouseId = record?.warehouseId;
     final scope =
         captureAttachmentScope() ??
         (files.isEmpty ? (await syncQueueServiceFuture)?.currentScope : null);
@@ -298,7 +313,12 @@ class IncomingControlRepository extends SyncQueueAwareRepository {
         operationType: operation,
         method: 'POST',
         endpoint: path,
-        payload: {...wirePayload, if (scope != null) 'queue_scope': scope},
+        payload: {
+          ...wirePayload,
+          if (scope != null) 'queue_scope': scope,
+          if (materialId != null) 'queue_material_id': materialId,
+          if (warehouseId != null) 'queue_warehouse_id': warehouseId,
+        },
         attachments: attachments,
       ),
       businessMessage: 'Не удалось сохранить входной контроль.',

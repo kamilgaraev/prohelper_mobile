@@ -1,6 +1,14 @@
 import 'field_attachment_contract.dart';
 import 'queued_sync_operation.dart';
 
+const queuedMachineryAssetIdField = 'queue_machinery_asset_id';
+const syncQueueOrderMetadataFields = {
+  queuedMachineryAssetIdField,
+  'queue_project_id',
+  'queue_material_id',
+  'queue_warehouse_id',
+};
+
 enum _SyncResource {
   siteRequest(),
   siteRequestAttachment(),
@@ -17,6 +25,7 @@ enum _SyncResource {
   incomingControl(),
   stock(crossProject: true),
   warehouseMovement(),
+  warehouseMovementAttachment(),
   projectDelivery(),
   purchaseOrder(),
   workOrderLine(),
@@ -30,7 +39,7 @@ enum _SyncResource {
   final bool crossProject;
 }
 
-typedef _OrderReference = (_SyncResource, int?, int?);
+typedef _OrderReference = (_SyncResource, int?, int?, {bool lookup});
 
 class SyncQueueGroup {
   const SyncQueueGroup._(this._projectId, this._references);
@@ -43,6 +52,14 @@ _OrderReference _ref(_SyncResource resource, [int? id, int? parentId]) => (
   resource,
   id,
   parentId,
+  lookup: false,
+);
+
+_OrderReference _lookup(_SyncResource resource, int? id) => (
+  resource,
+  id,
+  null,
+  lookup: true,
 );
 
 final _journalSubmitEndpoint = RegExp(r'^/journal-entries/\d+/submit$');
@@ -73,8 +90,8 @@ bool _referencesShareOrder(
   _OrderReference right,
   bool sameProject,
 ) {
-  final (resource, id, parentId) = left;
-  final (otherResource, otherId, otherParentId) = right;
+  final (resource, id, parentId, lookup: isLookup) = left;
+  final (otherResource, otherId, otherParentId, lookup: otherIsLookup) = right;
   final equipmentIdentity =
       (resource == _SyncResource.equipment &&
           otherResource == _SyncResource.canonicalEquipment) ||
@@ -82,6 +99,7 @@ bool _referencesShareOrder(
           otherResource == _SyncResource.equipment);
   if (equipmentIdentity) return true;
   if (resource != otherResource) return false;
+  if (isLookup && otherIsLookup) return false;
   if (resource == _SyncResource.warehouseMovement &&
       id == null &&
       otherId == null) {
@@ -107,15 +125,11 @@ bool canAutomaticallyRetrySyncOperation(QueuedSyncOperation operation) =>
 
 SyncQueueGroup syncQueueGroup(QueuedSyncOperation operation) {
   final payload = operation.payload;
-  final projectId = _positiveId(payload['project_id']);
-  final queuedProjectId = _positiveId(payload['queue_project_id']);
-  final project =
-      projectId != null &&
-              queuedProjectId != null &&
-              projectId != queuedProjectId
-          ? null
-          : projectId ?? queuedProjectId;
-  return SyncQueueGroup._(project, _orderReferences(operation, payload));
+  final projectId = _orderId(
+    payload['project_id'],
+    payload['queue_project_id'],
+  );
+  return SyncQueueGroup._(projectId, _orderReferences(operation, payload));
 }
 
 List<_OrderReference> _orderReferences(
@@ -129,8 +143,11 @@ List<_OrderReference> _orderReferences(
   int? pathId(int segment) =>
       segment < pathSegments.length ? _positiveId(pathSegments[segment]) : null;
   int? id(String field) => _positiveId(payload[field]);
-  final materialId = id('material_id');
-  final assetId = id('asset_id');
+  final materialId = id('queue_material_id') ?? id('material_id');
+  final assetId = _orderId(
+    payload['asset_id'],
+    payload[queuedMachineryAssetIdField],
+  );
   final journalId = id('journal_id') ?? id('queue_journal_id');
   final taskId = id('schedule_task_id');
   final requestType = payload['request_type'];
@@ -152,6 +169,7 @@ List<_OrderReference> _orderReferences(
     return [
       _ref(_SyncResource.journalEntry, pathId(2), journalId),
       _ref(_SyncResource.journalSchedule, taskId),
+      ..._journalMaterialReferences(payload['materials']),
     ];
   }
   if (key == ('schedule', 'record_daily_work_fact') &&
@@ -161,7 +179,7 @@ List<_OrderReference> _orderReferences(
   }
   if (key == ('warehouse', 'upload_photos') && method == 'POST') {
     if (_warehouseMovementPhotoEndpoint.hasMatch(path)) {
-      return [_ref(_SyncResource.warehouseMovement, pathId(3))];
+      return [_ref(_SyncResource.warehouseMovementAttachment, pathId(3))];
     }
     if (_warehouseBalancePhotoEndpoint.hasMatch(path)) {
       return [_ref(_SyncResource.stock, pathId(4), pathId(3))];
@@ -195,8 +213,8 @@ List<_OrderReference> _orderReferences(
     ('machinery_operations', 'start_shift' || 'create_shift_report') => [
       _ref(_SyncResource.shift, id('shift_report_id'), assetId),
       _ref(_SyncResource.equipment, assetId),
-      _ref(_SyncResource.equipmentRequest, id('site_request_id')),
-      _ref(_SyncResource.journalSchedule, taskId),
+      _lookup(_SyncResource.equipmentRequest, id('site_request_id')),
+      _lookup(_SyncResource.journalSchedule, taskId),
     ],
     ('machinery_operations', 'finish_shift' || 'submit_shift') => [
       _ref(_SyncResource.shift, pathId(3), assetId),
@@ -210,7 +228,6 @@ List<_OrderReference> _orderReferences(
       _ref(_SyncResource.shift, id('shift_report_id'), assetId),
       _ref(_SyncResource.equipment, assetId),
       _ref(_SyncResource.stock, materialId, id('warehouse_id')),
-      _ref(_SyncResource.warehouseMovement),
     ],
     ('machinery_operations', 'complete_maintenance') => [
       _ref(_SyncResource.maintenanceOrder, pathId(3)),
@@ -226,6 +243,7 @@ List<_OrderReference> _orderReferences(
         pathId(2),
       ),
       _ref(_SyncResource.journalSchedule, taskId),
+      ..._journalMaterialReferences(payload['materials']),
     ],
     ('quality_control', 'create_defect') => [
       _ref(_SyncResource.defect),
@@ -265,18 +283,17 @@ List<_OrderReference> _orderReferences(
       [_ref(_SyncResource.incomingControl, pathId(3), materialId)],
     ('warehouse', 'custody_issue' || 'custody_return') => [
       _ref(_SyncResource.stock, materialId),
-      _ref(_SyncResource.warehouseMovement),
     ],
     ('warehouse', 'create_receipt' || 'write_off') => [
       _ref(_SyncResource.stock, materialId, id('warehouse_id')),
-      _ref(_SyncResource.warehouseMovement),
-      if (operation.operationType == 'create_receipt')
+      if (operation.operationType == 'create_receipt') ...[
+        _ref(_SyncResource.warehouseMovement),
         _ref(_SyncResource.incomingControl, null, materialId),
+      ],
     ],
     ('warehouse', 'create_transfer') => [
       _ref(_SyncResource.stock, materialId, id('from_warehouse_id')),
       _ref(_SyncResource.stock, materialId, id('to_warehouse_id')),
-      _ref(_SyncResource.warehouseMovement),
     ],
     ('warehouse', 'receive_project_delivery') => [
       _ref(_SyncResource.projectDelivery, pathId(3)),
@@ -304,6 +321,24 @@ List<_OrderReference> _orderReferences(
   };
 }
 
+Iterable<_OrderReference> _journalMaterialReferences(Object? rows) sync* {
+  if (rows is! List) return;
+  for (final row in rows.whereType<Map>()) {
+    final deliveryId = _positiveId(row['project_material_delivery_id']);
+    final warehouseId = _positiveId(row['custody_warehouse_id']);
+    if (deliveryId != null || warehouseId != null) {
+      yield _ref(
+        _SyncResource.stock,
+        _positiveId(row['material_id']),
+        warehouseId,
+      );
+    }
+    if (deliveryId != null) {
+      yield _ref(_SyncResource.projectDelivery, deliveryId);
+    }
+  }
+}
+
 final _dailyWorkFactEndpoint = RegExp(
   r'^/schedule/daily-plan-assignments/\d+/fact$',
 );
@@ -317,6 +352,13 @@ final _warehouseBalancePhotoEndpoint = RegExp(
 int? _positiveId(Object? value) {
   final parsed = int.tryParse(value?.toString() ?? '');
   return parsed != null && parsed > 0 ? parsed : null;
+}
+
+int? _orderId(Object? wireValue, Object? queuedValue) {
+  final wireId = _positiveId(wireValue);
+  final queuedId = _positiveId(queuedValue);
+  if (wireId != null && queuedId != null && wireId != queuedId) return null;
+  return wireId ?? queuedId;
 }
 
 bool hasConfirmedSyncIdempotencyContract(QueuedSyncOperation operation) {

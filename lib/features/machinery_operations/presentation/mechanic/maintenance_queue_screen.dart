@@ -61,6 +61,7 @@ class MaintenanceQueueScreen extends ConsumerWidget {
                                         CompleteMaintenanceAction(
                                           order.assetId,
                                           orderId: order.id,
+                                          projectId: order.projectId,
                                           completionComment:
                                               'Работы выполнены в мобильном приложении',
                                         ),

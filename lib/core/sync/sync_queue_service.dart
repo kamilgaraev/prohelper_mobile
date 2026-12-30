@@ -819,7 +819,7 @@ class SyncQueueService {
         ..remove('idempotency_key')
         ..remove('queue_scope')
         ..remove('queue_journal_id')
-        ..remove('queue_project_id')
+        ..removeWhere((key, _) => syncQueueOrderMetadataFields.contains(key))
         ..remove(attachmentFingerprintField)
         ..remove(queuedAttachmentReplayField)
         ..remove(queuedAttachmentVersionField),
@@ -1585,7 +1585,7 @@ class SyncQueueService {
     payload.remove(queuedAttachmentReplayField);
     payload.remove(queuedAttachmentVersionField);
     payload.remove('queue_journal_id');
-    payload.remove('queue_project_id');
+    payload.removeWhere((key, _) => syncQueueOrderMetadataFields.contains(key));
     if (operation.moduleSlug == 'construction_journal') {
       if (isSyncJournalSubmitEndpoint(operation.endpoint)) {
         return {'idempotency_key': payload['idempotency_key']};
