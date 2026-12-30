@@ -116,6 +116,46 @@ void main() {
           'group_id': 47,
         },
       };
+      await expectLater(
+        SiteRequestsRepository(
+          dio,
+          syncQueueServiceFuture: Future.value(queue()),
+          currentAttachmentScope: () => scope,
+        ).createSiteRequest({
+          'project_id': 15,
+          'title': 'Арматура для фундамента',
+          'request_type': 'material_request',
+          'material_name': 'Арматура',
+          'material_quantity': 10,
+          'material_unit': 'шт',
+          'idempotency_key': 'next-material-request',
+        }),
+        throwsA(
+          isA<SyncQueuedException>().having(
+            (error) => error.message,
+            'message',
+            SyncQueueMessages.waitingForPredecessor,
+          ),
+        ),
+      );
+      expect(requests, hasLength(1));
+      final next = (await queue().forCurrentOwner()).singleWhere(
+        (operation) => operation.id != id,
+      );
+      expect(next.endpoint, '/site-requests');
+      expect(next.attemptCount, 0);
+      expect(next.payload, {
+        'project_id': 15,
+        'title': 'Арматура для фундамента',
+        'request_type': 'material_request',
+        'material_name': 'Арматура',
+        'material_quantity': 10,
+        'material_unit': 'шт',
+        'idempotency_key': 'next-material-request',
+        'queue_scope': _scope,
+      });
+      await queue().delete(next.id);
+
       expect((await queue().retryDueOperations()).successCount, 1);
       expect(requests.last.headers['Idempotency-Key'], key);
       expect(requests.last.data, containsPair('idempotency_key', key));

@@ -25,6 +25,105 @@ import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repo
 import 'package:prohelpers_mobile/features/quality_control/data/quality_control_repository.dart';
 
 void main() {
+  group('порядок до первого сетевого запроса', () {
+    SyncQueueDraft issue(int material, String key) => SyncQueueDraft(
+      moduleSlug: 'warehouse',
+      operationType: 'write_off',
+      method: 'POST',
+      endpoint: '/warehouse/operations/write-off',
+      payload: {
+        'project_id': 7,
+        'warehouse_id': 11,
+        'material_id': material,
+        'idempotency_key': key,
+      },
+    );
+
+    test('форма не обгоняет конфликт и не дублирует ожидающий ключ', () async {
+      final store = _MemorySyncQueueStore();
+      var owner = 'first';
+      final service = SyncQueueService(
+        store: store,
+        dio: Dio(),
+        currentScope: () => owner,
+      );
+      final repository = _QueueAwareHarness(Future.value(service));
+      final first = await service.enqueue(issue(3, 'a'));
+      first.status = SyncOperationStatuses.conflict;
+      await service.update(first);
+      var sent = 0;
+      Future<void> start(int material) => repository.executeOrQueue<void>(
+        draft: issue(material, 'b'),
+        request: () async {
+          sent++;
+        },
+        businessMessage: 'Списание',
+      );
+
+      for (var attempt = 0; attempt < 2; attempt++) {
+        await expectLater(
+          start(3),
+          throwsA(
+            isA<SyncQueuedException>().having(
+              (error) => error.message,
+              'причина',
+              SyncQueueMessages.waitingForPredecessor,
+            ),
+          ),
+        );
+      }
+      expect(sent, 0);
+      final operations = await service.all();
+      expect(operations, hasLength(2));
+      expect(operations.last.attemptCount, 0);
+      expect(operations.last.payload['idempotency_key'], 'b');
+      expect(
+        operations.last.lastBusinessError,
+        SyncQueueMessages.waitingForPredecessor,
+      );
+      await repository.executeOrQueue<void>(
+        draft: issue(4, 'c'),
+        request: () async {
+          sent++;
+        },
+        businessMessage: 'Списание',
+      );
+      expect(sent, 1);
+      owner = 'second';
+      await start(3);
+      expect(sent, 2);
+      expect(await service.all(), hasLength(2));
+    });
+
+    test(
+      'подготовленная команда ждёт до первой отправки без расхода попытки',
+      () async {
+        final service = SyncQueueService(
+          store: _MemorySyncQueueStore(),
+          dio: Dio(),
+        );
+        final first = await service.enqueue(issue(3, 'a'));
+        final second = await service.enqueue(issue(3, 'b'));
+        await expectLater(
+          service.markOperationSending(second.id),
+          throwsA(isA<SyncQueuedException>()),
+        );
+        final saved = await service.get(second.id);
+        expect(saved?.status, SyncOperationStatuses.queued);
+        expect(saved?.attemptCount, 0);
+        expect(
+          saved?.lastBusinessError,
+          SyncQueueMessages.waitingForPredecessor,
+        );
+        await service.delete(first.id);
+        final ready = await service.markOperationSending(second.id);
+        expect(ready?.status, SyncOperationStatuses.sending);
+        expect(ready?.attemptCount, 1);
+        expect(ready?.lastBusinessError, isNull);
+      },
+    );
+  });
+
   test(
     'история доставки фото заявки хранит только доказанные исходы',
     () async {
@@ -248,6 +347,79 @@ void main() {
       isFalse,
     );
   });
+
+  test(
+    'служебные ссылки ВК не создают повтор вложения старой команды',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'most-control-photo-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final photo = await File(
+        '${directory.path}/photo.jpg',
+      ).writeAsString('same photo');
+      final store = _MemorySyncQueueStore();
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.add(
+              const _AdapterResponse(
+                statusCode: 200,
+                body: '{"success":false}',
+              ),
+            );
+      var copies = 0;
+      final service = SyncQueueService(
+        store: store,
+        dio: _dio(adapter),
+        currentScope: () => '7:4:old',
+        stageQueuedAttachment:
+            (attachment, owner, context) async =>
+                (await File(
+                  attachment.path,
+                ).copy('${directory.path}/copy-${++copies}.jpg')).path,
+        materializeAttachment: (attachment, owner) async => attachment.path,
+        deleteQueuedAttachment:
+            (attachment) async => File(attachment.path).delete(),
+      );
+      SyncQueueDraft decide(String key, {bool withOrderMetadata = false}) =>
+          SyncQueueDraft(
+            moduleSlug: 'quality_control',
+            operationType: 'decide_incoming_control',
+            method: 'POST',
+            endpoint: '/quality-control/incoming-controls/18/decision',
+            payload: {
+              'project_id': 15,
+              'expected_version': 2,
+              'idempotency_key': key,
+              if (withOrderMetadata) ...{
+                'queue_material_id': 9,
+                'queue_warehouse_id': 6,
+              },
+            },
+            attachments: [SyncAttachmentRef(field: 'file', path: photo.path)],
+          );
+
+      await expectLater(
+        service.sendAttachmentDraft(decide('first-key')),
+        throwsA(isA<SyncQueuedException>()),
+      );
+      final original = (await store.all()).single;
+      await expectLater(
+        service.sendAttachmentDraft(
+          decide('second-key', withOrderMetadata: true),
+        ),
+        throwsA(
+          isA<SyncQueuedException>().having(
+            (error) => error.queueId,
+            'queueId',
+            original.id,
+          ),
+        ),
+      );
+      expect(await store.all(), hasLength(1));
+      expect(adapter.requests, hasLength(1));
+    },
+  );
 
   test('подтверждение фото не разбирает необязательное сообщение', () {
     final operation = QueuedSyncOperation.fromDraft(
@@ -2160,21 +2332,26 @@ void main() {
       );
 
       final sendingCreate = await service.markOperationSending(create.id);
-      final sendingSubmit = await service.markOperationSending(submit.id);
       expect(sendingCreate?.status, SyncOperationStatuses.sending);
-      expect(sendingSubmit?.status, SyncOperationStatuses.sending);
+      await expectLater(
+        service.markOperationSending(submit.id),
+        throwsA(isA<SyncQueuedException>()),
+      );
 
       final createAfterFailure = await service.recordInitialFailure(
         create.id,
         error,
       );
+      expect(createAfterFailure?.status, SyncOperationStatuses.queued);
+      expect(createAfterFailure?.attemptCount, 1);
+      await service.delete(create.id);
+      final sendingSubmit = await service.markOperationSending(submit.id);
+      expect(sendingSubmit?.status, SyncOperationStatuses.sending);
       final submitAfterFailure = await service.recordInitialFailure(
         submit.id,
         error,
       );
 
-      expect(createAfterFailure?.status, SyncOperationStatuses.queued);
-      expect(createAfterFailure?.attemptCount, 1);
       expect(submitAfterFailure?.status, SyncOperationStatuses.conflict);
       expect(submitAfterFailure?.attemptCount, 1);
       expect(
@@ -2971,6 +3148,127 @@ void main() {
     expect(result.successCount, 0);
     expect(adapter.requests, isEmpty);
     expect((await store.get(linked.id))?.attemptCount, 0);
+  });
+
+  test('сбой заявки сохраняет порядок только в её проекте', () async {
+    final store = _MemorySyncQueueStore();
+    final adapter =
+        _QueueHttpAdapter()
+          ..responses.addAll([
+            const _AdapterResponse.commandAccepted(),
+            _AdapterResponse.networkError(),
+            const _AdapterResponse.commandAccepted(),
+          ]);
+    final service = SyncQueueService(store: store, dio: _dio(adapter));
+    await service.enqueue(_siteRequestDraft(idempotencyKey: 'earlier-15'));
+    final sameProject = await service.enqueue(
+      _siteRequestDraft(idempotencyKey: 'later-15'),
+    );
+    final otherProject = await service.enqueue(
+      _siteRequestDraft(idempotencyKey: 'request-16', projectId: 16),
+    );
+    final thirdProject = await service.enqueue(
+      _siteRequestDraft(idempotencyKey: 'request-17', projectId: 17),
+    );
+
+    expect(
+      (await service.retrySelectedQueuedOperation(sameProject.id)).blockedCount,
+      1,
+    );
+    expect(
+      (await service.retrySelectedQueuedOperation(
+        otherProject.id,
+      )).successCount,
+      1,
+    );
+    final result = await service.retryDueOperations();
+    expect(result.retryCount, 1);
+    expect(result.successCount, 1);
+    expect(await store.get(thirdProject.id), isNull);
+    expect((await store.get(sameProject.id))?.attemptCount, 0);
+    expect(
+      adapter.requests.map((request) => request.headers['Idempotency-Key']),
+      ['request-16', 'earlier-15', 'request-17'],
+    );
+  });
+
+  test(
+    'старая команда с известным проектом пропускает другой проект',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.add(const _AdapterResponse.commandAccepted());
+      final service = SyncQueueService(store: store, dio: _dio(adapter));
+      final legacy = await service.enqueue(
+        const SyncQueueDraft(
+          moduleSlug: 'legacy',
+          operationType: 'unknown',
+          method: 'POST',
+          endpoint: '/legacy',
+          payload: {'project_id': '15', 'idempotency_key': 'legacy-key'},
+        ),
+      );
+      legacy.status = SyncOperationStatuses.sending;
+      await service.update(legacy);
+      final dependent = await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'request-15'),
+      );
+      final independent = await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'request-16', projectId: 16),
+      );
+
+      final result = await service.retryDueOperations();
+      expect(result.blockedCount, 1);
+      expect(result.successCount, 1);
+      expect(await store.get(independent.id), isNull);
+      expect((await store.get(dependent.id))?.attemptCount, 0);
+      expect(
+        (await store.get(legacy.id))?.lastBusinessError,
+        SyncQueueMessages.unknownOutcome,
+      );
+      expect(adapter.requests.single.headers['Idempotency-Key'], 'request-16');
+    },
+  );
+
+  test('вложение блокирует отправку записи и зависимую смену', () async {
+    final store = _MemorySyncQueueStore();
+    final adapter =
+        _QueueHttpAdapter()
+          ..responses.add(const _AdapterResponse.commandAccepted());
+    final service = SyncQueueService(store: store, dio: _dio(adapter));
+    final attachment = await service.enqueue(
+      const SyncQueueDraft(
+        moduleSlug: 'construction_journal',
+        operationType: 'upload_journal_attachment',
+        method: 'POST',
+        endpoint: '/journal-entries/42/attachments',
+        payload: {},
+      ),
+    );
+    attachment.status = SyncOperationStatuses.conflict;
+    await service.update(attachment);
+    final submit = await service.enqueue(
+      const SyncQueueDraft(
+        moduleSlug: 'construction_journal',
+        operationType: 'submit_entry',
+        method: 'POST',
+        endpoint: '/journal-entries/42/submit',
+        payload: {},
+      ),
+    );
+    final shift = await service.enqueue(_startShiftDraft);
+    await service.enqueue(_siteRequestDraft(idempotencyKey: 'request-15'));
+
+    final result = await service.retryDueOperations();
+    expect(result.successCount, 1);
+    expect((await store.get(shift.id))?.attemptCount, 0);
+    expect((await store.get(submit.id))?.attemptCount, 0);
+    expect(
+      (await service.retrySelectedQueuedOperation(shift.id)).blockedCount,
+      1,
+    );
+    expect(adapter.requests.single.path, '/site-requests');
   });
 
   test(

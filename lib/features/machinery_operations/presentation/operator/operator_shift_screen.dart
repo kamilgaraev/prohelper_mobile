@@ -259,6 +259,7 @@ class _ActiveShiftCard extends ConsumerWidget {
           (_) => _FinishShiftDialog(
             assetId: asset.id,
             shiftId: shift.id,
+            projectId: shift.projectId,
             onSubmit:
                 (action) => ref
                     .read(machineryOperationsProvider.notifier)
@@ -277,11 +278,13 @@ class _FinishShiftDialog extends StatefulWidget {
   const _FinishShiftDialog({
     required this.assetId,
     required this.shiftId,
+    required this.projectId,
     required this.onSubmit,
   });
 
   final int assetId;
   final int shiftId;
+  final int projectId;
   final Future<void> Function(FinishShiftAction action) onSubmit;
 
   @override
@@ -318,6 +321,7 @@ class _FinishShiftDialogState extends State<_FinishShiftDialog> {
         FinishShiftAction(
           widget.assetId,
           shiftId: widget.shiftId,
+          projectId: widget.projectId,
           actualHours: double.tryParse(_hours.text.replaceAll(',', '.')) ?? 0,
           fuelConsumed: double.tryParse(_fuel.text.replaceAll(',', '.')) ?? 0,
           meterEnd: double.tryParse(_meter.text.replaceAll(',', '.')) ?? 0,
@@ -476,7 +480,13 @@ class _SubmitShiftCard extends ConsumerWidget {
           onPressed:
               () => ref
                   .read(machineryOperationsProvider.notifier)
-                  .execute(SubmitShiftAction(asset.id, shiftId: shift.id)),
+                  .execute(
+                    SubmitShiftAction(
+                      asset.id,
+                      shiftId: shift.id,
+                      projectId: shift.projectId,
+                    ),
+                  ),
           icon: const Icon(Icons.send_rounded),
           label: const Text('Передать рапорт на проверку'),
         ),

@@ -8,25 +8,20 @@ Duration? nextSyncRetryDelay(
 }) {
   if (scope == null || scope.isEmpty) return null;
 
-  final earlierGroups = <SyncQueueGroup>{};
+  final earlierGroups = <SyncQueueGroup>[];
   DateTime? nextRetryAt;
   for (final operation in operations) {
     if (operation.payload['queue_scope']?.toString() != scope) continue;
 
     final group = syncQueueGroup(operation);
-    if (earlierGroups.any((earlier) => syncGroupsShareOrder(earlier, group))) {
-      if (group == null) break;
-      continue;
-    }
-
-    if (canAutomaticallyRetrySyncOperation(operation)) {
+    if (!earlierGroups.any((earlier) => syncGroupsShareOrder(earlier, group)) &&
+        canAutomaticallyRetrySyncOperation(operation)) {
       final dueAt = operation.nextAttemptAt ?? now;
       if (nextRetryAt == null || dueAt.isBefore(nextRetryAt)) {
         nextRetryAt = dueAt;
       }
     }
 
-    if (group == null) break;
     earlierGroups.add(group);
   }
 

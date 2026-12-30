@@ -290,6 +290,7 @@ class _FieldConstructionJournalRepository
     required int journalId,
     required String entryDate,
     required String workDescription,
+    int? projectId,
     int? scheduleTaskId,
     int? estimateId,
     String? problemsDescription,

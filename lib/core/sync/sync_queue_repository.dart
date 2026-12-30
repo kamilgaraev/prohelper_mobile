@@ -26,11 +26,23 @@ abstract class SyncQueueAwareRepository {
     return scope;
   }
 
+  Future<void> queueIfWaitingForPredecessor(SyncQueueDraft draft) async {
+    final queue = syncQueueServiceFuture;
+    if (queue == null) return;
+    final expected = captureAttachmentScope();
+    final service = await queue;
+    if (expected != null && service.currentScope != expected) {
+      throw const ApiException(SyncQueueMessages.permissionDenied);
+    }
+    await service.queueIfWaitingForPredecessor(draft);
+  }
+
   Future<T> executeOrQueue<T>({
     required Future<T> Function() request,
     required SyncQueueDraft draft,
     required String businessMessage,
   }) async {
+    await queueIfWaitingForPredecessor(draft);
     try {
       return await request();
     } on DioException catch (error) {

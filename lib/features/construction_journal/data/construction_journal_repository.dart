@@ -497,6 +497,7 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
     required int journalId,
     required String entryDate,
     required String workDescription,
+    int? projectId,
     int? scheduleTaskId,
     int? estimateId,
     String? problemsDescription,
@@ -517,6 +518,7 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
     final payload = <String, dynamic>{
       'idempotency_key': idempotencyKey,
       'journal_id': journalId,
+      if (projectId != null) 'queue_project_id': projectId,
       'submit_after_create': submitAfterCreate,
       'submit_intent': shouldSubmit,
       if (scheduleTaskId != null) 'schedule_task_id': scheduleTaskId,
@@ -574,17 +576,7 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
             error,
           );
         }
-        await queueAndThrow(
-          SyncQueueDraft(
-            moduleSlug: 'construction_journal',
-            operationType:
-                submitAfterCreate ? 'create_and_submit_entry' : 'create_entry',
-            method: 'POST',
-            endpoint: '/construction-journals/$journalId/entries',
-            payload: payload,
-          ),
-          cause: error,
-        );
+        await queueAndThrow(draft, cause: error);
       }
 
       await _deletePreparedOperation(preparedOperation);
@@ -607,6 +599,7 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
         statusCode: 403,
       );
     }
+    await queueService?.ensureOperationTurn(operation.operation.id);
     try {
       final response = await _dio.post(
         operation.operation.endpoint,
@@ -615,17 +608,8 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
       final result = ConstructionJournalEntryModel.fromJson(
         _extractMap(MobileApiResponse.payload(response.data)),
       );
-      final queue = syncQueueServiceFuture;
-      if (queue != null && operation.payload['submit_intent'] == true) {
-        await (await queue).replaceDraftPayload(
-          operation.operation.id,
-          payload: {
-            ...operation.payload,
-            'stage': 'created',
-            'created_entry_id': result.id,
-          },
-          attachments: operation.operation.attachments,
-        );
+      if (operation.payload['submit_intent'] == true) {
+        await _persistCreatedStage(operation.operation, result.id);
       } else {
         await clearPendingEntryOperation(operation);
       }
@@ -719,8 +703,12 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
     int entryId, {
     String? idempotencyKey,
     int? journalId,
+    int? projectId,
+    ConstructionJournalEntryModel? entry,
   }) async {
     final operationKey = idempotencyKey ?? _newIdempotencyKey();
+    final targetJournalId = entry?.journalId ?? journalId;
+    final task = entry?.scheduleTask;
     final draft = SyncQueueDraft(
       moduleSlug: 'construction_journal',
       operationType: 'submit_entry',
@@ -729,7 +717,12 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
       payload: {
         'idempotency_key': operationKey,
         'entry_id': entryId,
-        if (journalId != null) 'journal_id': journalId,
+        if (targetJournalId != null) 'journal_id': targetJournalId,
+        if (projectId != null) 'queue_project_id': projectId,
+        if (task != null) 'schedule_task_id': task.id,
+        if (entry != null)
+          'materials':
+              entry.materials.map((material) => material.toJson()).toList(),
       },
     );
     final preparedOperation = await _prepareSubmitOperation(draft, entryId);
@@ -737,7 +730,10 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
       await _markPreparedOperationSending(preparedOperation);
       final response = await _dio.post(
         '/journal-entries/$entryId/submit',
-        data: {'idempotency_key': operationKey},
+        data: {
+          'idempotency_key':
+              preparedOperation?.payload['idempotency_key'] ?? operationKey,
+        },
       );
       final result = ConstructionJournalEntryModel.fromJson(
         _extractMap(MobileApiResponse.payload(response.data)),
@@ -763,16 +759,7 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
             error,
           );
         }
-        await queueAndThrow(
-          SyncQueueDraft(
-            moduleSlug: 'construction_journal',
-            operationType: 'submit_entry',
-            method: 'POST',
-            endpoint: '/journal-entries/$entryId/submit',
-            payload: {'idempotency_key': operationKey},
-          ),
-          cause: error,
-        );
+        await queueAndThrow(draft, cause: error);
       }
 
       if (preparedOperation?.payload['created_entry_id'] == null) {
@@ -887,16 +874,21 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
       return null;
     }
     final service = await future;
+    final scope = service.currentScope;
+    if (service.requiresScope && scope == null) {
+      return _prepareOperation(draft);
+    }
     for (final operation in await service.all()) {
-      if (operation.moduleSlug != 'construction_journal' ||
-          operation.payload['created_entry_id']?.toString() !=
-              entryId.toString()) {
+      final stored = operation.payload;
+      if (operation.moduleSlug != draft.moduleSlug ||
+          stored['queue_scope'] != scope) {
         continue;
       }
-      final operationScope = operation.payload['queue_scope']?.toString();
-      if (operationScope != null &&
-          (service.currentScope == null ||
-              operationScope != service.currentScope)) {
+      if (operation.endpoint == draft.endpoint &&
+          operation.operationType == draft.operationType) {
+        return operation;
+      }
+      if (stored['created_entry_id']?.toString() != entryId.toString()) {
         continue;
       }
       if (operation.status != SyncOperationStatuses.queued) {
@@ -910,11 +902,10 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
         ..nextAttemptAt = null
         ..lastBusinessError = null
         ..payloadJson = jsonEncode({
-          ...operation.payload,
+          ...stored,
           ...draft.payload,
           'create_idempotency_key':
-              operation.payload['create_idempotency_key'] ??
-              operation.payload['idempotency_key'],
+              stored['create_idempotency_key'] ?? stored['idempotency_key'],
           'stage': 'submit',
         });
       await service.update(operation);
@@ -1161,6 +1152,7 @@ class ConstructionJournalRepository extends SyncQueueAwareRepository {
     final wire = Map<String, dynamic>.from(payload);
     for (final key in const [
       'queue_scope',
+      'queue_project_id',
       'stage',
       'created_entry_id',
       'submit_intent',

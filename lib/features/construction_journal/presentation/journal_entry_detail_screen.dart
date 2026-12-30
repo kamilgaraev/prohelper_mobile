@@ -659,7 +659,11 @@ class _JournalEntryDetailScreenState
                             ? () async => _runAction('submit', () async {
                               await ref
                                   .read(constructionJournalRepositoryProvider)
-                                  .submitEntry(entryId);
+                                  .submitEntry(
+                                    entryId,
+                                    entry: entry,
+                                    projectId: projectId,
+                                  );
                               await notifier.load();
                             })
                             : null,

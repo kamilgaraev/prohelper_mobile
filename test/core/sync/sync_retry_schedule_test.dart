@@ -88,6 +88,25 @@ void main() {
     expect(nextSyncRetryDelay(operations, scope: 'current', now: now), isNull);
   });
 
+  test('таймер учитывает независимую заявку после неизвестной команды', () {
+    final operations = [
+      _operation(
+        'current',
+        status: SyncOperationStatuses.conflict,
+      )..payloadJson = jsonEncode({'queue_scope': 'current', 'project_id': 15}),
+      _materialRequest(projectId: 15),
+      _materialRequest(
+        projectId: 16,
+        nextAttemptAt: now.add(const Duration(minutes: 2)),
+      ),
+    ];
+
+    expect(
+      nextSyncRetryDelay(operations, scope: 'current', now: now),
+      const Duration(minutes: 2),
+    );
+  });
+
   test(
     'ставит таймер только для подтверждённого повтора отправленной команды',
     () {
@@ -137,13 +156,17 @@ QueuedSyncOperation _shift({
         if (operationType == 'record_fuel') 'shift_report_id': 42,
       });
 
-QueuedSyncOperation _materialRequest({DateTime? nextAttemptAt}) =>
+QueuedSyncOperation _materialRequest({
+  DateTime? nextAttemptAt,
+  int? projectId,
+}) =>
     _operation('current', nextAttemptAt: nextAttemptAt)
       ..moduleSlug = 'site_requests'
       ..operationType = 'create_site_request'
       ..endpoint = '/site-requests'
       ..payloadJson = jsonEncode({
         'queue_scope': 'current',
+        if (projectId != null) 'project_id': projectId,
         'request_type': 'material_request',
         'idempotency_key': 'material-request',
       });

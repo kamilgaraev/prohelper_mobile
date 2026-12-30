@@ -1,13 +1,16 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:isar/isar.dart';
 import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_draft.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_store.dart';
+import 'package:prohelpers_mobile/features/quality_control/data/incoming_control_upload.dart';
 import 'package:prohelpers_mobile/features/warehouse/data/warehouse_repository.dart';
 import 'package:prohelpers_mobile/features/warehouse/data/warehouse_scan_model.dart';
 import 'package:prohelpers_mobile/features/warehouse/data/warehouse_summary_model.dart';
@@ -205,6 +208,150 @@ void main() {
     },
   );
 
+  test('related warehouse POSTs wait and replay with staged files', () async {
+    final directory = await Directory.systemTemp.createTemp('warehouse-queue-');
+    addTearDown(() async {
+      await for (final file in directory.list()) {
+        await file.delete();
+      }
+      await directory.delete();
+    });
+    final photo = await File(
+      '${directory.path}/receipt.jpg',
+    ).writeAsString('photo');
+    final document = await File(
+      '${directory.path}/certificate.pdf',
+    ).writeAsString('certificate');
+    final requests = <RequestOptions>[];
+    final dio = Dio(BaseOptions(baseUrl: 'https://api.example.test'))
+      ..httpClientAdapter = _JsonAdapter((request) {
+        requests.add(request);
+        return const {
+          'success': true,
+          'data': {'movement_id': 101},
+        };
+      });
+    final store = _MemorySyncQueueStore();
+    var fileIndex = 0;
+    final queue = SyncQueueService(
+      store: store,
+      dio: dio,
+      currentScope: () => '6:10:warehouse-session',
+      stageQueuedAttachment: (attachment, _, _) async {
+        final staged = await File(
+          attachment.path,
+        ).copy('${directory.path}/staged-${fileIndex++}');
+        return staged.path;
+      },
+      materializeAttachment: (attachment, _) async => attachment.path,
+    );
+    final repository = WarehouseRepository(
+      dio,
+      syncQueueServiceFuture: Future.value(queue),
+    );
+    await queue.enqueue(
+      const SyncQueueDraft(
+        moduleSlug: 'warehouse',
+        operationType: 'create_transfer',
+        method: 'POST',
+        endpoint: '/warehouse/operations/transfer',
+        payload: {
+          'from_warehouse_id': 10,
+          'to_warehouse_id': 11,
+          'material_id': 20,
+          'quantity': 1,
+          'idempotency_key': 'earlier-transfer',
+        },
+      ),
+    );
+
+    await expectLater(
+      repository.writeOff(
+        warehouseId: 10,
+        materialId: 20,
+        quantity: 1,
+        reason: '  Повреждение  ',
+        operationCategory: WarehouseWriteOffCategory.damage,
+      ),
+      throwsA(isA<SyncQueuedException>()),
+    );
+    await expectLater(
+      repository.createReceipt(
+        WarehouseReceiptPayload(
+          warehouseId: 10,
+          materialId: 20,
+          quantity: 2,
+          price: 150,
+          idempotencyKey: 'queued-receipt',
+          photos: [photo.path],
+          incomingControl: const {'notes': 'Проверено'},
+          incomingControlFiles: [
+            IncomingControlUpload(path: document.path, kind: 'certificate'),
+          ],
+        ),
+      ),
+      throwsA(isA<SyncQueuedException>()),
+    );
+    await expectLater(
+      repository.uploadBalancePhotos(10, 20, [photo.path]),
+      throwsA(isA<SyncQueuedException>()),
+    );
+    expect(requests, isEmpty);
+    final operations = await store.all();
+    expect(operations, hasLength(4));
+    expect(
+      operations.map((operation) => operation.attemptCount),
+      everyElement(0),
+    );
+    final writeOff = operations.singleWhere(
+      (operation) => operation.operationType == 'write_off',
+    );
+    final receipt = operations.singleWhere(
+      (operation) => operation.operationType == 'create_receipt',
+    );
+    final upload = operations.singleWhere(
+      (operation) => operation.operationType == 'upload_photos',
+    );
+    expect(receipt.payload['idempotency_key'], 'queued-receipt');
+    expect(receipt.attachments, hasLength(2));
+    expect(upload.attachments, hasLength(1));
+    for (final operation in [receipt, upload]) {
+      for (final attachment in operation.attachments) {
+        expect(attachment.encrypted, isTrue);
+        expect(attachment.path, isNot(anyOf(photo.path, document.path)));
+      }
+    }
+    await photo.delete();
+    await document.delete();
+
+    expect((await queue.retryQueuedOperations()).successCount, 4);
+    expect(requests.map((request) => request.path), [
+      '/warehouse/operations/transfer',
+      '/warehouse/operations/write-off',
+      '/warehouse/operations/receipt',
+      '/warehouse/balances/10/20/photos',
+    ]);
+    expect(
+      requests[1].headers['Idempotency-Key'],
+      writeOff.payload['idempotency_key'],
+    );
+    expect(requests[1].data, containsPair('reason', 'Повреждение'));
+    expect(requests[2].headers['Idempotency-Key'], 'queued-receipt');
+    final receiptForm = requests[2].data as FormData;
+    expect(
+      Map.fromEntries(receiptForm.fields),
+      containsPair('incoming_control[files][0][kind]', 'certificate'),
+    );
+    expect(receiptForm.files.map((file) => (file.key, file.value.filename)), [
+      ('photos[]', 'receipt.jpg'),
+      ('incoming_control[files][0][file]', 'certificate.pdf'),
+    ]);
+    final uploadForm = requests[3].data as FormData;
+    expect(uploadForm.files.single.key, 'photos[]');
+    expect(uploadForm.files.single.value.filename, 'receipt.jpg');
+    expect(await store.all(), isEmpty);
+  });
+
   test('manual transfer queues its idempotency key on network error', () async {
     final store = _MemorySyncQueueStore();
     final dio = Dio(BaseOptions(baseUrl: 'https://api.example.test'));
@@ -331,10 +478,7 @@ class _MemorySyncQueueStore implements SyncQueueStore {
 
   @override
   Future<List<QueuedSyncOperation>> all() async {
-    final operations =
-        _operations.values.toList()
-          ..sort((left, right) => left.createdAt.compareTo(right.createdAt));
-    return operations;
+    return _operations.values.toList();
   }
 
   @override

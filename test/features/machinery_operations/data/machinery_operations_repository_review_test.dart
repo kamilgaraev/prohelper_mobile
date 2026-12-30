@@ -2,7 +2,13 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_draft.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_order.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_store.dart';
 import 'package:prohelpers_mobile/features/machinery_operations/data/machinery_operations_repository.dart';
+import 'package:prohelpers_mobile/features/machinery_operations/domain/machinery_action.dart';
 
 void main() {
   test(
@@ -51,6 +57,93 @@ void main() {
     );
     expect(adapter.requests, isEmpty);
   });
+
+  test('related shift mutations wait before the first POST', () async {
+    final adapter = _CaptureAdapter();
+    final dio = Dio()..httpClientAdapter = adapter;
+    final store = _MemoryQueueStore();
+    final queue = SyncQueueService(store: store, dio: dio);
+    final repository = MachineryOperationsRepository(
+      dio,
+      syncQueueServiceFuture: Future.value(queue),
+    );
+    await queue.enqueue(
+      const SyncQueueDraft(
+        moduleSlug: 'machinery_operations',
+        operationType: 'finish_shift',
+        method: 'POST',
+        endpoint: '/machinery-operations/shift-reports/71/finish',
+        payload: {
+          'idempotency_key': 'earlier-finish',
+          queuedMachineryAssetIdField: 15,
+          'queue_project_id': 9,
+        },
+      ),
+    );
+
+    await expectLater(
+      repository.executeAction(
+        SubmitShiftAction(
+          15,
+          shiftId: 71,
+          projectId: 9,
+          idempotencyKey: 'queued-submit',
+        ),
+      ),
+      throwsA(isA<SyncQueuedException>()),
+    );
+    await expectLater(
+      repository.createShiftReport(
+        assetId: 15,
+        projectId: 9,
+        reportDate: '2026-09-28',
+        actualHours: 3,
+        fuelConsumed: 10,
+        workDescription: '  Разработка грунта  ',
+      ),
+      throwsA(isA<SyncQueuedException>()),
+    );
+
+    expect(adapter.requests, isEmpty);
+    final operations = await store.all();
+    final submit = operations.singleWhere(
+      (operation) => operation.operationType == 'submit_shift',
+    );
+    expect(submit.endpoint, '/machinery-operations/shift-reports/71/submit');
+    expect(submit.attemptCount, 0);
+    expect(submit.payload, {
+      'idempotency_key': 'queued-submit',
+      queuedMachineryAssetIdField: 15,
+      'queue_project_id': 9,
+    });
+    final report = operations.singleWhere(
+      (operation) => operation.operationType == 'create_shift_report',
+    );
+    expect(report.endpoint, '/machinery-operations/shift-reports');
+    expect(report.attemptCount, 0);
+    expect(report.payload, {
+      'asset_id': 15,
+      'project_id': 9,
+      'report_date': '2026-09-28',
+      'actual_hours': 3,
+      'fuel_consumed': 10,
+      'work_description': 'Разработка грунта',
+    });
+
+    await repository.executeAction(
+      SubmitShiftAction(
+        16,
+        shiftId: 72,
+        projectId: 9,
+        idempotencyKey: 'independent-submit',
+      ),
+    );
+    final sent = adapter.requests.single;
+    expect(sent.path, '/machinery-operations/shift-reports/72/submit');
+    expect(sent.headers['Idempotency-Key'], 'independent-submit');
+    expect(sent.data, {'idempotency_key': 'independent-submit'});
+    expect(await store.all(), hasLength(3));
+  });
 }
 
 class _CaptureAdapter implements HttpClientAdapter {
@@ -68,4 +161,18 @@ class _CaptureAdapter implements HttpClientAdapter {
     requests.add(options);
     return ResponseBody.fromString('{"success":true}', 200);
   }
+}
+
+class _MemoryQueueStore extends Fake implements SyncQueueStore {
+  final _operations = <QueuedSyncOperation>[];
+
+  @override
+  Future<QueuedSyncOperation> put(QueuedSyncOperation operation) async {
+    operation.id = _operations.length + 1;
+    _operations.add(operation);
+    return operation;
+  }
+
+  @override
+  Future<List<QueuedSyncOperation>> all() async => List.of(_operations);
 }
