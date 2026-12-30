@@ -7,6 +7,10 @@ import '../sync/sync_queue_draft.dart';
 import '../../features/auth/domain/auth_provider.dart';
 import '../../features/auth/domain/auth_session_provider.dart';
 
+const scopedReadSessionExtra = 'scoped_read_session';
+
+typedef ScopedReadSession = ({String owner, int sessionVersion});
+
 final authRefreshClientFactoryProvider = Provider<Dio Function(BaseOptions)>(
   (ref) => (options) => Dio(options),
 );
@@ -60,13 +64,25 @@ class AuthInterceptor extends Interceptor {
     handler.next(options);
   }
 
-  Object? _expectedScope(RequestOptions options) =>
-      options.extra[attachmentScopeExtra] ??
-      options.extra[siteRequestCreationScopeExtra] ??
-      options.extra[durableCommandScopeExtra];
+  Object? _expectedScope(RequestOptions options) {
+    final readSession = options.extra[scopedReadSessionExtra];
+    return options.extra[attachmentScopeExtra] ??
+        options.extra[siteRequestCreationScopeExtra] ??
+        options.extra[durableCommandScopeExtra] ??
+        (readSession is ScopedReadSession ? readSession.owner : null);
+  }
 
   bool _requestContextCurrent(RequestOptions options) {
     final expected = _expectedScope(options);
+    final readSession = options.extra[scopedReadSessionExtra];
+    if (readSession != null &&
+        (readSession is! ScopedReadSession ||
+            options.method.toUpperCase() != 'GET' ||
+            readSession.owner != expected ||
+            readSession.sessionVersion !=
+                _ref.read(authSessionVersionProvider))) {
+      return false;
+    }
     if (expected == null) return true;
     return _ref.read(authOrganizationSwitchCountProvider) == 0 &&
         attachmentScopeForAuth(_ref.read(authProvider)) == expected;
@@ -91,7 +107,8 @@ class AuthInterceptor extends Interceptor {
   ) {
     final options = response.requestOptions;
     if ((options.extra.containsKey(siteRequestCreationScopeExtra) ||
-            options.extra.containsKey(durableCommandScopeExtra)) &&
+            options.extra.containsKey(durableCommandScopeExtra) ||
+            options.extra.containsKey(scopedReadSessionExtra)) &&
         !_requestContextCurrent(options)) {
       handler.reject(_contextChanged(options));
       return;
@@ -207,7 +224,9 @@ class AuthInterceptor extends Interceptor {
 
     try {
       final retryClient = _ref.read(authRetryClientFactoryProvider)();
-      if (!_requestContextCurrent(requestOptions)) {
+      if (!_requestContextCurrent(requestOptions) ||
+          (requestOptions.extra.containsKey(scopedReadSessionExtra) &&
+              requestOptions.cancelToken?.isCancelled == true)) {
         handler.next(_contextChanged(requestOptions));
         return;
       }

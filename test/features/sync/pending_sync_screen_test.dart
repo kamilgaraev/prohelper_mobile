@@ -1,13 +1,23 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:prohelpers_mobile/core/providers/module_provider.dart';
+import 'package:prohelpers_mobile/core/network/auth_interceptor.dart';
 import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_draft.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
 import 'package:prohelpers_mobile/core/theme/pro_theme.dart';
+import 'package:prohelpers_mobile/core/widgets/app_loading_state.dart';
+import 'package:prohelpers_mobile/features/auth/data/auth_session_identity.dart';
+import 'package:prohelpers_mobile/features/auth/domain/auth_session_provider.dart';
+import 'package:prohelpers_mobile/features/projects/domain/projects_provider.dart';
 import 'package:prohelpers_mobile/features/sync/domain/pending_sync_provider.dart';
 import 'package:prohelpers_mobile/features/sync/presentation/pending_sync_screen.dart';
+import 'package:prohelpers_mobile/features/warehouse/data/warehouse_repository.dart';
+
+import '../../helpers/mobile_integration_test_helpers.dart';
 
 void main() {
   testWidgets('shows queued and uncertain operations with safe retry', (
@@ -115,6 +125,233 @@ void main() {
       expect(find.byTooltip('Повторить отправку'), findsNothing);
     });
   }
+
+  testWidgets('одноимённые фото ведут к своим складским галереям', (
+    tester,
+  ) async {
+    final requests = <(String, String)>[];
+    final dio =
+        Dio()
+          ..interceptors.add(
+            InterceptorsWrapper(
+              onRequest: (options, handler) {
+                requests.add((options.method, options.path));
+                handler.resolve(
+                  Response(
+                    requestOptions: options,
+                    data: {
+                      'data': [
+                        if (options.path == '/warehouse/movements/84/photos')
+                          {
+                            'id': 42,
+                            'url': 'https://example.test/received.jpg',
+                            'original_name': 'photo.jpg',
+                          },
+                      ],
+                    },
+                  ),
+                );
+              },
+            ),
+          );
+    final (_, notifier) = await _pumpWarehouseQueue(tester, dio, [
+      _warehousePhoto(44, '/warehouse/movements/84/photos'),
+      _warehousePhoto(45, '/warehouse/balances/3/84/photos'),
+    ]);
+
+    final movement = find.text('Движение №84');
+    final balance = find.text('Остаток · склад №3 · материал №84');
+    expect(find.text('photo.jpg'), findsNWidgets(2));
+    expect(movement, findsOneWidget);
+    expect(balance, findsOneWidget);
+    expect(find.text(SyncQueueMessages.unknownOutcome), findsNWidgets(2));
+
+    await tester.tap(find.text('Открыть галерею движения'));
+    await tester.pumpAndSettle();
+    expect(find.text('Фотографии движения №84'), findsOneWidget);
+    expect(find.text('photo.jpg'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Открыть галерею остатка'));
+    await tester.pumpAndSettle();
+    expect(find.text('Остаток · склад №3 · материал №84'), findsOneWidget);
+    expect(find.text('В галерее пока нет фотографий'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    final balanceCard = find.ancestor(of: balance, matching: find.byType(Card));
+    final discardBalance = find.descendant(
+      of: balanceCard,
+      matching: find.text('Удалить с устройства'),
+    );
+    await tester.ensureVisible(discardBalance);
+    await tester.pumpAndSettle();
+    await tester.tap(discardBalance);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Удалить'));
+    await tester.pumpAndSettle();
+
+    expect(requests, [
+      ('GET', '/warehouse/movements/84/photos'),
+      ('GET', '/warehouse/balances/3/84/photos'),
+    ]);
+    expect(notifier.retryCount, 0);
+    expect(notifier.selectedIds, isEmpty);
+    expect(notifier.discardedIds, [45]);
+    expect(movement, findsOneWidget);
+    expect(balance, findsNothing);
+  });
+
+  for (final (label, changeContext)
+      in <(String, void Function(ProviderContainer))>[
+        (
+          'объекта',
+          (container) => container
+              .read(projectsProvider.notifier)
+              .selectProject(MostTestData.project(id: 16)),
+        ),
+        (
+          'роли на объекте',
+          (container) => container
+              .read(projectsProvider.notifier)
+              .selectProject(MostTestData.project()..myRole = 'Observer'),
+        ),
+        (
+          'организации',
+          (container) =>
+              container
+                  .read(authOrganizationSwitchCountProvider.notifier)
+                  .state++,
+        ),
+        (
+          'сессии',
+          (container) =>
+              container.read(authSessionVersionProvider.notifier).state++,
+        ),
+      ]) {
+    testWidgets('поздний ответ галереи скрыт после смены $label', (
+      tester,
+    ) async {
+      RequestOptions? request;
+      RequestInterceptorHandler? pending;
+      final dio =
+          Dio()
+            ..interceptors.add(
+              InterceptorsWrapper(
+                onRequest: (options, handler) {
+                  request = options;
+                  pending = handler;
+                },
+              ),
+            );
+      final (container, _) = await _pumpWarehouseQueue(tester, dio, [
+        _warehousePhoto(44, '/warehouse/movements/84/photos'),
+      ]);
+      await tester.tap(find.text('Открыть галерею движения'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byType(AppLoadingState), findsOneWidget);
+      expect(request!.extra[scopedReadSessionExtra], (
+        owner: '7:10:session-a',
+        sessionVersion: 0,
+      ));
+
+      changeContext(container);
+      await tester.pumpAndSettle();
+      expect(request!.cancelToken!.isCancelled, isTrue);
+      pending!.resolve(
+        Response(
+          requestOptions: request!,
+          data: {
+            'data': [
+              {
+                'id': 42,
+                'url': 'https://example.test/hidden.jpg',
+                'name': 'Чужое фото',
+              },
+            ],
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Галерея недоступна'), findsOneWidget);
+      expect(find.text('Фотографии движения №84'), findsNothing);
+      expect(find.text('Чужое фото'), findsNothing);
+    });
+  }
+
+  testWidgets('галерея чужой записи недоступна', (tester) async {
+    await _pumpWarehouseQueue(tester, Dio(), [
+      _warehousePhoto(
+        44,
+        '/warehouse/movements/84/photos',
+        owner: '7:20:session-a',
+      ),
+    ]);
+    expect(find.text('Движение №84'), findsNothing);
+    expect(find.text('Открыть галерею движения'), findsNothing);
+    expect(find.text('Нет неотправленных действий'), findsOneWidget);
+  });
+
+  testWidgets('смена объекта при переходе отменяет открытие галереи', (
+    tester,
+  ) async {
+    final requests = <RequestOptions>[];
+    final dio =
+        Dio()
+          ..interceptors.add(
+            InterceptorsWrapper(
+              onRequest: (options, handler) {
+                requests.add(options);
+                handler.resolve(
+                  Response(requestOptions: options, data: {'data': []}),
+                );
+              },
+            ),
+          );
+    final (container, _) = await _pumpWarehouseQueue(tester, dio, [
+      _warehousePhoto(44, '/warehouse/movements/84/photos'),
+    ]);
+
+    await tester.tap(find.text('Открыть галерею движения'));
+    final projects = container.read(projectsProvider.notifier);
+    projects.selectProject(MostTestData.project(id: 16));
+    await tester.pumpAndSettle();
+    projects.selectProject(MostTestData.project());
+    await tester.pumpAndSettle();
+
+    expect(requests, isEmpty);
+    expect(find.text('Галерея недоступна'), findsOneWidget);
+  });
+
+  testWidgets('ошибка исходной галереи видна при исправлении фото', (
+    tester,
+  ) async {
+    final dio =
+        Dio()
+          ..interceptors.add(
+            InterceptorsWrapper(
+              onRequest:
+                  (options, handler) => handler.reject(
+                    DioException.connectionError(
+                      requestOptions: options,
+                      reason: 'offline',
+                    ),
+                  ),
+            ),
+          );
+    await _pumpWarehouseQueue(tester, dio, [
+      _warehousePhoto(44, '/warehouse/movements/84/photos')
+        ..status = SyncOperationStatuses.needsEdit,
+    ]);
+    expect(find.textContaining('добавьте исправленное фото'), findsOneWidget);
+    expect(find.text('Выбрать другое фото'), findsNothing);
+    await tester.tap(find.text('Открыть галерею движения'));
+    await tester.pumpAndSettle();
+    expect(find.text('Не удалось загрузить фотографии'), findsOneWidget);
+    expect(find.text('Повторить'), findsOneWidget);
+  });
 
   testWidgets('недоступный маршрут фото повторяет выбранную операцию', (
     tester,
@@ -365,6 +602,72 @@ QueuedSyncOperation _operation({
   return operation;
 }
 
+QueuedSyncOperation _warehousePhoto(
+  int id,
+  String path, {
+  String owner = '7:10:session-a',
+}) =>
+    QueuedSyncOperation.fromDraft(
+        SyncQueueDraft(
+          moduleSlug: 'warehouse',
+          operationType: 'upload_photos',
+          method: 'POST',
+          endpoint: path,
+          payload: {'queue_scope': owner},
+          attachments: const [
+            SyncAttachmentRef(
+              field: 'photos[]',
+              path: 'local',
+              filename: 'photo.jpg',
+            ),
+          ],
+        ),
+        createdAt: DateTime(2026, 9, 18, 10),
+      )
+      ..id = id
+      ..status = SyncOperationStatuses.conflict
+      ..lastBusinessError = SyncQueueMessages.unknownOutcome;
+
+Future<(ProviderContainer, _StubPendingSyncNotifier)> _pumpWarehouseQueue(
+  WidgetTester tester,
+  Dio dio,
+  List<QueuedSyncOperation> operations,
+) async {
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        ...mostCoreOverrides(
+          sessionIdentity: const AuthSessionIdentity(
+            userId: 7,
+            organizationId: 10,
+            sessionId: 'session-a',
+          ),
+          selectedProject: MostTestData.project(),
+          modulePermissions: const {
+            AppModule.basicWarehouse: {'warehouse.view'},
+          },
+        ),
+        warehouseRepositoryProvider.overrideWithValue(WarehouseRepository(dio)),
+        pendingSyncProvider.overrideWith(
+          (ref) => _StubPendingSyncNotifier(ref, operations),
+        ),
+      ],
+      child: MaterialApp(
+        theme: MostTheme.lightTheme,
+        home: const PendingSyncScreen(),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  final container = ProviderScope.containerOf(
+    tester.element(find.byType(PendingSyncScreen)),
+  );
+  return (
+    container,
+    container.read(pendingSyncProvider.notifier) as _StubPendingSyncNotifier,
+  );
+}
+
 class _StubPendingSyncNotifier extends PendingSyncNotifier {
   _StubPendingSyncNotifier(super.ref, this._operations, {this.error});
 
@@ -398,5 +701,9 @@ class _StubPendingSyncNotifier extends PendingSyncNotifier {
   @override
   Future<void> discardReviewed(int id) async {
     discardedIds.add(id);
+    state = state.copyWith(
+      operations:
+          state.operations.where((operation) => operation.id != id).toList(),
+    );
   }
 }

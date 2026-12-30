@@ -5,6 +5,7 @@ import 'package:dio/dio.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/network/api_exception.dart';
+import '../../../core/network/auth_interceptor.dart';
 import '../../../core/network/dio_client.dart';
 import '../../../core/network/mobile_api_response.dart';
 import '../../../core/sync/field_attachment_contract.dart';
@@ -625,8 +626,16 @@ class WarehouseRepository extends SyncQueueAwareRepository {
     return WarehouseTransferResultModel.fromJson(_extractData(response.data));
   }
 
-  Future<List<WarehousePhotoModel>> getMovementPhotos(int movementId) async {
-    return _loadPhotos('/warehouse/movements/$movementId/photos');
+  Future<List<WarehousePhotoModel>> getMovementPhotos(
+    int movementId, {
+    ScopedReadSession? scopedSession,
+    CancelToken? cancelToken,
+  }) {
+    return _loadPhotos(
+      '/warehouse/movements/$movementId/photos',
+      scopedSession: scopedSession,
+      cancelToken: cancelToken,
+    );
   }
 
   Future<List<WarehousePhotoModel>> uploadMovementPhotos(
@@ -639,9 +648,15 @@ class WarehouseRepository extends SyncQueueAwareRepository {
 
   Future<List<WarehousePhotoModel>> getBalancePhotos(
     int warehouseId,
-    int materialId,
-  ) async {
-    return _loadPhotos('/warehouse/balances/$warehouseId/$materialId/photos');
+    int materialId, {
+    ScopedReadSession? scopedSession,
+    CancelToken? cancelToken,
+  }) {
+    return _loadPhotos(
+      '/warehouse/balances/$warehouseId/$materialId/photos',
+      scopedSession: scopedSession,
+      cancelToken: cancelToken,
+    );
   }
 
   Future<List<WarehousePhotoModel>> uploadBalancePhotos(
@@ -663,9 +678,22 @@ class WarehouseRepository extends SyncQueueAwareRepository {
     );
   }
 
-  Future<List<WarehousePhotoModel>> _loadPhotos(String path) async {
+  Future<List<WarehousePhotoModel>> _loadPhotos(
+    String path, {
+    required ScopedReadSession? scopedSession,
+    required CancelToken? cancelToken,
+  }) async {
     try {
-      final response = await _dio.get(path);
+      final response = await _dio.get(
+        path,
+        cancelToken: cancelToken,
+        options: Options(
+          extra: {
+            if (scopedSession != null) scopedReadSessionExtra: scopedSession,
+          },
+          followRedirects: false,
+        ),
+      );
       final payload = _extractList(response.data);
 
       return payload.map(WarehousePhotoModel.fromJson).toList();
