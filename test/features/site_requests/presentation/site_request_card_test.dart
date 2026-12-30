@@ -4,6 +4,114 @@ import 'package:prohelpers_mobile/features/site_requests/data/site_request_model
 import 'package:prohelpers_mobile/features/site_requests/presentation/widgets/site_request_card.dart';
 
 void main() {
+  testWidgets('карточка черновика показывает адресата и открывает заявку', (
+    tester,
+  ) async {
+    var opened = 0;
+    final request = _request(status: 'draft', statusLabel: 'Черновик');
+
+    await tester.pumpWidget(_card(request, onTap: () => opened++));
+
+    expect(find.text('Черновик'), findsOneWidget);
+    expect(find.text('Адресат не назначен'), findsOneWidget);
+    expect(find.text('Отправить'), findsNothing);
+    await tester.tap(find.text('Открыть заявку'));
+    expect(opened, 1);
+  });
+
+  testWidgets('карточка показывает адресата и действие согласования', (
+    tester,
+  ) async {
+    var approved = 0;
+    final request = _request(
+      status: 'pending',
+      statusLabel: 'Ожидает обработки',
+      assignedUser: {'id': 12, 'name': 'Анна Сидорова'},
+      transitions: [
+        {'status': 'approved'},
+      ],
+    );
+
+    await tester.pumpWidget(
+      _card(
+        request,
+        primaryActionLabel: 'Согласовать',
+        onPrimaryAction: () => approved++,
+      ),
+    );
+
+    expect(find.text('Ожидает обработки'), findsOneWidget);
+    expect(find.text('Адресат: Анна Сидорова'), findsOneWidget);
+    expect(find.text('Открыть заявку'), findsNothing);
+    await tester.tap(find.text('Согласовать'));
+    expect(approved, 1);
+  });
+
+  testWidgets('карточка сообщает о доставке по статусу последней поставки', (
+    tester,
+  ) async {
+    final delivered = _request(
+      status: 'fulfilled',
+      statusLabel: 'Выполнена',
+      assignedTo: 12,
+      deliveryStatus: 'delivered',
+    );
+
+    await tester.pumpWidget(_card(delivered));
+
+    expect(find.text('Выполнена'), findsOneWidget);
+    expect(find.text('Адресат назначен, имя недоступно'), findsOneWidget);
+    expect(find.text('Последняя поставка доставлена'), findsOneWidget);
+    expect(find.text('Подтвердить получение'), findsNothing);
+
+    final onlyFulfilled = _request(
+      status: 'fulfilled',
+      statusLabel: 'Выполнена',
+    );
+    await tester.pumpWidget(_card(onlyFulfilled));
+
+    expect(find.text('Выполнена'), findsOneWidget);
+    expect(find.text('Последняя поставка доставлена'), findsNothing);
+    expect(
+      find.text('Нужно подтвердить получение или закрытие.'),
+      findsNothing,
+    );
+    expect(find.text('Открыть заявку'), findsOneWidget);
+  });
+
+  testWidgets('сохранённая заявка не предлагает переходы из кеша', (
+    tester,
+  ) async {
+    final request = _request(
+      status: 'pending',
+      statusLabel: 'Ожидает обработки',
+      transitions: [
+        {'status': 'approved'},
+        {'status': 'rejected'},
+      ],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SiteRequestCard(
+            request: request,
+            showWorkflowActions: false,
+            onTap: () {},
+            primaryActionLabel: 'Согласовать',
+            onPrimaryAction: () {},
+            secondaryActionLabel: 'Отклонить',
+            onSecondaryAction: () {},
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('Согласовать'), findsNothing);
+    expect(find.text('Отклонить'), findsNothing);
+    expect(find.text('Открыть заявку'), findsOneWidget);
+  });
+
   testWidgets('карточка не округляет малое количество до нуля', (tester) async {
     final request =
         SiteRequestModel()
@@ -127,4 +235,46 @@ void main() {
     );
     expect(find.text('Одобрена'), findsOneWidget);
   });
+}
+
+SiteRequestModel _request({
+  required String status,
+  required String statusLabel,
+  int? assignedTo,
+  Map<String, Object?>? assignedUser,
+  String? deliveryStatus,
+  List<Map<String, Object?>> transitions = const [],
+}) {
+  return SiteRequestModel.fromJson({
+    'id': 1,
+    'title': 'Заявка на цемент',
+    'status': status,
+    'status_label': statusLabel,
+    'priority': 'medium',
+    'priority_label': 'Средний',
+    'request_type': 'material_request',
+    'request_type_label': 'Материалы',
+    'assigned_to': assignedTo,
+    'assigned_user': assignedUser,
+    'available_transitions': transitions,
+    if (deliveryStatus != null) 'delivery_summary': {'status': deliveryStatus},
+  });
+}
+
+Widget _card(
+  SiteRequestModel request, {
+  VoidCallback? onTap,
+  String? primaryActionLabel,
+  VoidCallback? onPrimaryAction,
+}) {
+  return MaterialApp(
+    home: Scaffold(
+      body: SiteRequestCard(
+        request: request,
+        onTap: onTap ?? () {},
+        primaryActionLabel: primaryActionLabel,
+        onPrimaryAction: onPrimaryAction,
+      ),
+    ),
+  );
 }

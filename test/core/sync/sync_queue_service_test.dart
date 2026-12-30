@@ -24,6 +24,100 @@ import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repo
 import 'package:prohelpers_mobile/features/quality_control/data/quality_control_repository.dart';
 
 void main() {
+  test(
+    'история доставки фото заявки хранит только доказанные исходы',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'most-request-delivery-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final photo = await File(
+        '${directory.path}/plan.jpg',
+      ).writeAsString('file');
+      final adapter =
+          _QueueHttpAdapter()
+            ..responses.addAll(const [
+              _AdapterResponse(
+                statusCode: 201,
+                body: '{"success":true,"data":{"id":41}}',
+              ),
+              _AdapterResponse(
+                statusCode: 201,
+                body: '{"success":true,"data":{"id":42}}',
+              ),
+              _AdapterResponse(
+                statusCode: 201,
+                body: '{"success":true,"data":{}}',
+              ),
+            ]);
+      const owner = '7:10:session-a';
+      var scope = owner;
+      final service = SyncQueueService(
+        store: _MemorySyncQueueStore(),
+        dio: _dio(adapter),
+        currentScope: () => scope,
+      );
+      final repository = SiteRequestsRepository(
+        _dio(adapter),
+        syncQueueServiceFuture: Future.value(service),
+        currentAttachmentScope: () => scope,
+      );
+      List<SiteRequestAttachmentDelivery> history({
+        int request = 84,
+        int project = 15,
+      }) => service.siteRequestAttachmentDeliveries(
+        scope: owner,
+        requestId: request,
+        projectId: project,
+      );
+      Future<QueuedSyncOperation> stage(String key) => service.enqueue(
+        SyncQueueDraft(
+          moduleSlug: 'site_requests',
+          operationType: 'upload_site_request_file',
+          method: 'POST',
+          endpoint: '/site-requests/84/files',
+          payload: {'idempotency_key': key, 'queue_project_id': 15},
+          attachments: [
+            SyncAttachmentRef(
+              field: 'file',
+              path: photo.path,
+              filename: 'plan.jpg',
+            ),
+          ],
+        ),
+      );
+
+      await repository.uploadFile(84, photo.path, projectId: 15);
+      expect(history().map((entry) => entry.fileId), [41]);
+      expect(history().single.name, 'plan.jpg');
+      final queued = await stage('queued-photo-replayed');
+      await service.retrySelectedQueuedOperation(queued.id);
+      expect(history().last.operationId, queued.id);
+      expect(history().last.fileId, 42);
+      expect(await service.get(queued.id), isNull);
+
+      final unconfirmed = await stage('queued-photo-no-id');
+      await service.retrySelectedQueuedOperation(unconfirmed.id);
+      expect(history().map((entry) => entry.fileId), [41, 42]);
+      expect(await service.discardForCurrentOwner(unconfirmed.id), isTrue);
+      expect(history().last.operationId, unconfirmed.id);
+      expect(history().last.fileId, isNull);
+      expect(history(project: 16), isEmpty);
+      expect(history(request: 85), isEmpty);
+      scope = '8:10:session-b';
+      expect(history(), isEmpty);
+      scope = owner;
+      service.forgetSiteRequestAttachment(
+        scope: owner,
+        requestId: 84,
+        fileId: 41,
+      );
+      expect(history().map((entry) => entry.fileId), [42, null]);
+      await service.clearScope(owner);
+      expect(history(), isEmpty);
+    },
+  );
+
   test('входной контроль подтверждает то же вложение, хеш и рост версии', () {
     final operation = QueuedSyncOperation.fromDraft(
       const SyncQueueDraft(

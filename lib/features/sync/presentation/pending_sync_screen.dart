@@ -43,9 +43,16 @@ void showPendingFieldAttachment(
 }
 
 class PendingSyncScreen extends ConsumerWidget {
-  const PendingSyncScreen({super.key, this.operationId});
+  const PendingSyncScreen({
+    super.key,
+    this.operationId,
+    this.canAct,
+    this.emptyState,
+  });
 
   final int? operationId;
+  final bool Function()? canAct;
+  final Widget? emptyState;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -72,7 +79,9 @@ class PendingSyncScreen extends ConsumerWidget {
         if (hasQueued && operationId == null)
           IconButton(
             tooltip: 'Повторить отправку',
-            onPressed: () => unawaited(notifier.retryQueued()),
+            onPressed: () {
+              if (canAct?.call() != false) unawaited(notifier.retryQueued());
+            },
             icon: const Icon(Icons.sync_rounded),
           ),
       ],
@@ -80,6 +89,8 @@ class PendingSyncScreen extends ConsumerWidget {
         state: state,
         notifier: notifier,
         focused: operationId != null,
+        canAct: canAct,
+        emptyState: emptyState,
       ),
     );
   }
@@ -90,11 +101,35 @@ class _PendingSyncBody extends StatelessWidget {
     required this.state,
     required this.notifier,
     required this.focused,
+    required this.canAct,
+    required this.emptyState,
   });
 
   final PendingSyncState state;
   final PendingSyncNotifier notifier;
   final bool focused;
+  final bool Function()? canAct;
+  final Widget? emptyState;
+
+  bool get _actionsAvailable => canAct?.call() != false;
+
+  VoidCallback? _retryAction(QueuedSyncOperation operation) {
+    final Future<void> Function()? retry = switch (operation.status) {
+      SyncOperationStatuses.queued =>
+        focused
+            ? () => notifier.retryOneQueued(operation.id)
+            : notifier.retryQueued,
+      SyncOperationStatuses.attachmentRouteUnavailable =>
+        () => notifier.retryOneQueued(operation.id),
+      SyncOperationStatuses.permissionDenied =>
+        () => notifier.retryPermissionDenied(operation.id),
+      _ => null,
+    };
+    if (retry == null) return null;
+    return () {
+      if (_actionsAvailable) unawaited(retry());
+    };
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -114,6 +149,12 @@ class _PendingSyncBody extends StatelessWidget {
     }
 
     if (state.operations.isEmpty) {
+      if (emptyState case final result?) return result;
+      if (focused) {
+        return const Text(
+          'Операции больше нет в очереди. Проверьте результат в исходной карточке.',
+        );
+      }
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -140,28 +181,18 @@ class _PendingSyncBody extends StatelessWidget {
         for (final operation in state.operations)
           _PendingSyncTile(
             operation: operation,
-            onRetry:
-                operation.status == SyncOperationStatuses.queued
-                    ? () => unawaited(
-                      focused
-                          ? notifier.retryOneQueued(operation.id)
-                          : notifier.retryQueued(),
-                    )
-                    : operation.status ==
-                        SyncOperationStatuses.attachmentRouteUnavailable
-                    ? () => unawaited(notifier.retryOneQueued(operation.id))
-                    : operation.status == SyncOperationStatuses.permissionDenied
-                    ? () =>
-                        unawaited(notifier.retryPermissionDenied(operation.id))
-                    : null,
+            onRetry: _retryAction(operation),
             onReplacePhoto:
                 operation.status == SyncOperationStatuses.needsEdit &&
                         isStandaloneAttachmentUpload(operation)
                     ? () async {
+                      if (!_actionsAvailable) return;
                       final photo = await ImagePicker().pickImage(
                         source: ImageSource.gallery,
                       );
-                      if (photo != null) {
+                      if (context.mounted &&
+                          _actionsAvailable &&
+                          photo != null) {
                         await notifier.replacePhoto(operation, photo.path);
                       }
                     }
@@ -186,6 +217,7 @@ class _PendingSyncBody extends StatelessWidget {
     PendingSyncNotifier notifier,
     QueuedSyncOperation operation,
   ) async {
+    if (!_actionsAvailable) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder:
@@ -207,7 +239,7 @@ class _PendingSyncBody extends StatelessWidget {
             ],
           ),
     );
-    if (confirmed == true) {
+    if (context.mounted && _actionsAvailable && confirmed == true) {
       await notifier.discardReviewed(operation.id);
     }
   }
