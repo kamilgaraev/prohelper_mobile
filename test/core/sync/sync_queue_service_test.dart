@@ -10,6 +10,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:isar/isar.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
+import 'package:prohelpers_mobile/core/storage/cached_entity.dart';
 import 'package:prohelpers_mobile/core/storage/encrypted_local_file_cache.dart';
 import 'package:prohelpers_mobile/core/sync/isar_sync_queue_store.dart';
 import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
@@ -279,7 +280,8 @@ void main() {
             ..responses.add(
               const _AdapterResponse(
                 statusCode: 201,
-                body: '{"success":true,"data":{"id":12}}',
+                body:
+                    '{"success":true,"data":{"id":12,"project_id":15,"status":"draft"}}',
               ),
             );
       final service = SyncQueueService(store: store, dio: _dio(adapter));
@@ -642,7 +644,11 @@ void main() {
                         statusCode: 201,
                         data: {
                           'success': true,
-                          'data': {'id': 67},
+                          'data': {
+                            'id': 67,
+                            'project_id': (options.data as Map)['project_id'],
+                            'status': 'draft',
+                          },
                         },
                       ),
                     );
@@ -1210,9 +1216,7 @@ void main() {
     final store = _MemorySyncQueueStore();
     final adapter =
         _QueueHttpAdapter()
-          ..responses.add(
-            const _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
-          );
+          ..responses.add(const _AdapterResponse.commandAccepted());
     var scope = '27:4:session-a';
     final service = SyncQueueService(
       store: store,
@@ -1222,7 +1226,9 @@ void main() {
       verifyOnline: () async => true,
     );
 
-    final operation = await service.enqueue(_siteRequestDraft());
+    final operation = await service.enqueue(
+      _siteRequestDraft(idempotencyKey: 'queued-site-request'),
+    );
     expect(operation.payload['queue_scope'], scope);
 
     for (final otherScope in [
@@ -1247,13 +1253,153 @@ void main() {
     expect((await store.get(operation.id))?.attemptCount, 0);
   });
 
+  test(
+    'site request retry rechecks its context after connection verification',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter = _QueueHttpAdapter();
+      final started = Completer<void>();
+      final verified = Completer<bool>();
+      var contextIsCurrent = true;
+      final service = SyncQueueService(
+        store: store,
+        dio: _dio(adapter),
+        currentScope: () => '27:4:session-a',
+        verifyOnline: () {
+          started.complete();
+          return verified.future;
+        },
+      );
+      final operation = await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'guarded-retry'),
+      );
+
+      final result = service.retrySelectedQueuedOperation(
+        operation.id,
+        canRetry: () => contextIsCurrent,
+      );
+      await started.future;
+      contextIsCurrent = false;
+      verified.complete(true);
+
+      expect((await result).successCount, 0);
+      expect(adapter.requests, isEmpty);
+      expect((await store.get(operation.id))?.attemptCount, 0);
+    },
+  );
+
+  test(
+    'site request retry rechecks its context after waiting for the queue',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter = _QueueHttpAdapter();
+      final verification = Completer<bool>();
+      var verifications = 0;
+      var contextIsCurrent = true;
+      final service = SyncQueueService(
+        store: store,
+        dio: _dio(adapter),
+        currentScope: () => '27:4:session-a',
+        verifyOnline: () {
+          verifications++;
+          return verification.future;
+        },
+      );
+      final operation = await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'waiting-retry'),
+      );
+      final background = service.retryDueOperations();
+      final retry = service.retrySelectedQueuedOperation(
+        operation.id,
+        canRetry: () => contextIsCurrent,
+      );
+      contextIsCurrent = false;
+      verification.complete(false);
+
+      await Future.wait([background, retry]);
+      expect(verifications, 1);
+      expect(adapter.requests, isEmpty);
+      expect((await store.get(operation.id))?.attemptCount, 0);
+    },
+  );
+
+  test(
+    'site request retry restores the previous attempt when context changes before HTTP',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter = _QueueHttpAdapter();
+      var contextIsCurrent = true;
+      final service = SyncQueueService(
+        store: store,
+        dio: _dio(adapter),
+        now: () => DateTime(2026, 8, 23, 10),
+        currentScope: () => '27:4:session-a',
+      );
+      final operation = await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'permission-retry'),
+      );
+      operation
+        ..status = SyncOperationStatuses.permissionDenied
+        ..lastBusinessError = SyncQueueMessages.permissionDenied;
+      await store.put(operation);
+      store.onPut = (saved) {
+        if (saved.status == SyncOperationStatuses.sending) {
+          contextIsCurrent = false;
+        }
+      };
+
+      final result = await service.retryPermissionDenied(
+        operation.id,
+        canRetry: () => contextIsCurrent,
+      );
+
+      expect(result.successCount, 0);
+      expect(adapter.requests, isEmpty);
+      final retained = await store.get(operation.id);
+      expect(retained?.status, SyncOperationStatuses.permissionDenied);
+      expect(retained?.lastBusinessError, SyncQueueMessages.permissionDenied);
+      expect(retained?.attemptCount, 0);
+      expect(retained?.lastAttemptAt, isNull);
+    },
+  );
+
+  test(
+    'site request retry processes the acknowledgement after its screen closes',
+    () async {
+      final store = _MemorySyncQueueStore();
+      final adapter =
+          _QueueHttpAdapter()
+            ..requestStarted = Completer<void>()
+            ..responseGate = Completer<void>()
+            ..responses.add(const _AdapterResponse.commandAccepted());
+      var contextIsCurrent = true;
+      final service = SyncQueueService(
+        store: store,
+        dio: _dio(adapter),
+        currentScope: () => '27:4:session-a',
+      );
+      final operation = await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'confirmed-retry'),
+      );
+      final retry = service.retrySelectedQueuedOperation(
+        operation.id,
+        canRetry: () => contextIsCurrent,
+      );
+      await adapter.requestStarted!.future;
+      contextIsCurrent = false;
+      adapter.responseGate!.complete();
+
+      expect((await retry).successCount, 1);
+      expect(await store.get(operation.id), isNull);
+      expect(adapter.requests, hasLength(1));
+    },
+  );
+
   test('manual retry bypasses backoff for a queued operation', () async {
     final store = _MemorySyncQueueStore();
     final adapter =
         _QueueHttpAdapter()
-          ..responses.add(
-            const _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
-          );
+          ..responses.add(const _AdapterResponse.commandAccepted());
     final now = DateTime(2026, 9, 28, 10);
     var verificationCount = 0;
     final service = SyncQueueService(
@@ -1306,9 +1452,7 @@ void main() {
                 body: '{"message":"denied"}',
               ),
             )
-            ..responses.add(
-              const _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
-            );
+            ..responses.add(const _AdapterResponse.commandAccepted());
       final service = SyncQueueService(
         store: store,
         dio: _dio(adapter),
@@ -1383,9 +1527,7 @@ void main() {
     final store = _MemorySyncQueueStore();
     final adapter =
         _QueueHttpAdapter()
-          ..responses.add(
-            const _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
-          );
+          ..responses.add(const _AdapterResponse.commandAccepted());
     final service = SyncQueueService(
       store: store,
       dio: _dio(adapter),
@@ -1394,7 +1536,9 @@ void main() {
       verifyOnline: () async => true,
     );
 
-    await service.enqueue(_siteRequestDraft());
+    await service.enqueue(
+      _siteRequestDraft(idempotencyKey: 'queued-site-request'),
+    );
     expect((await service.retryDueOperations()).successCount, 1);
     expect(
       adapter.requests.single.data.toString(),
@@ -1549,9 +1693,7 @@ void main() {
       final store = _MemorySyncQueueStore();
       final adapter =
           _QueueHttpAdapter()
-            ..responses.add(
-              const _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
-            );
+            ..responses.add(const _AdapterResponse.commandAccepted());
       final service = SyncQueueService(
         store: store,
         dio: _dio(adapter),
@@ -1569,14 +1711,18 @@ void main() {
       }
 
       final enqueueChange = expectChange('enqueue');
-      final deleted = await service.enqueue(_siteRequestDraft());
+      final deleted = await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'queued-site-request'),
+      );
       await enqueueChange;
       final deleteChange = expectChange('delete');
       await service.delete(deleted.id);
       await deleteChange;
 
       final secondEnqueueChange = expectChange('second enqueue');
-      await service.enqueue(_siteRequestDraft());
+      await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'queued-site-request'),
+      );
       await secondEnqueueChange;
       final result = await service.retryDueOperations();
       await expectChange('mark sending');
@@ -1591,16 +1737,16 @@ void main() {
     final store = _MemorySyncQueueStore();
     final adapter =
         _QueueHttpAdapter()
-          ..responses.add(
-            const _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
-          );
+          ..responses.add(const _AdapterResponse.commandAccepted());
     final verification = Completer<bool>();
     final service = SyncQueueService(
       store: store,
       dio: _dio(adapter),
       verifyOnline: () => verification.future,
     );
-    await service.enqueue(_siteRequestDraft());
+    await service.enqueue(
+      _siteRequestDraft(idempotencyKey: 'queued-site-request'),
+    );
 
     final first = service.retryDueOperations();
     final second = service.retryDueOperations();
@@ -1689,15 +1835,13 @@ void main() {
       final store = _MemorySyncQueueStore();
       await store.put(
         QueuedSyncOperation.fromDraft(
-          _siteRequestDraft(),
+          _siteRequestDraft(idempotencyKey: 'queued-site-request'),
           createdAt: DateTime(2026, 9, 20),
         ),
       );
       final adapter =
           _QueueHttpAdapter()
-            ..responses.add(
-              const _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
-            );
+            ..responses.add(const _AdapterResponse.commandAccepted());
       final service = SyncQueueService(
         store: store,
         dio: _dio(adapter),
@@ -1706,7 +1850,9 @@ void main() {
         verifyOnline: () async => true,
       );
 
-      await service.enqueue(_siteRequestDraft());
+      await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'queued-site-request'),
+      );
       final result = await service.retryDueOperations();
       expect(result.successCount, 1);
       expect(result.blockedCount, 1);
@@ -2041,10 +2187,7 @@ void main() {
   test('retries queued draft after network returns', () async {
     final store = _MemorySyncQueueStore();
     final adapter =
-        _QueueHttpAdapter()
-          ..responses.add(
-            _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
-          );
+        _QueueHttpAdapter()..responses.add(_AdapterResponse.commandAccepted());
     final dio = _dio(adapter);
     final service = SyncQueueService(
       store: store,
@@ -2052,7 +2195,9 @@ void main() {
       now: () => DateTime(2026, 5, 22, 10),
     );
 
-    await service.enqueue(_siteRequestDraft());
+    await service.enqueue(
+      _siteRequestDraft(idempotencyKey: 'queued-site-request'),
+    );
     final result = await service.retryDueOperations();
 
     expect(result.successCount, 1);
@@ -2258,7 +2403,7 @@ void main() {
           operationType: 'create_site_request',
           method: 'POST',
           endpoint: '/site-requests',
-          payload: {'idempotency_key': 'site-request-42'},
+          payload: {'idempotency_key': 'site-request-42', 'project_id': 15},
         ),
       );
 
@@ -2269,9 +2414,7 @@ void main() {
       now = now.add(const Duration(minutes: 2));
       final retryAdapter =
           _QueueHttpAdapter()
-            ..responses.add(
-              const _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
-            );
+            ..responses.add(const _AdapterResponse.commandAccepted());
       final restartedService = SyncQueueService(
         store: store,
         dio: _dio(retryAdapter),
@@ -2431,16 +2574,16 @@ void main() {
               body: '{"message":"Проверьте количество"}',
             ),
           )
-          ..responses.add(
-            _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
-          );
+          ..responses.add(_AdapterResponse.commandAccepted());
     final service = SyncQueueService(
       store: store,
       dio: _dio(adapter),
       now: () => DateTime(2026, 5, 22, 10),
     );
 
-    final queued = await service.enqueue(_siteRequestDraft());
+    final queued = await service.enqueue(
+      _siteRequestDraft(idempotencyKey: 'queued-site-request'),
+    );
     final blockedResult = await service.retryDueOperations();
 
     expect(blockedResult.blockedCount, 1);
@@ -2459,6 +2602,7 @@ void main() {
         'request_type': 'material_request',
         'title': 'Материалы',
         'quantity': 12,
+        'idempotency_key': 'queued-site-request',
       },
       attachments: const <SyncAttachmentRef>[],
     );
@@ -2481,15 +2625,15 @@ void main() {
                 body: '{"message":"Операция конфликтует с текущими данными"}',
               ),
             )
-            ..responses.add(
-              _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
-            );
+            ..responses.add(_AdapterResponse.commandAccepted());
       final service = SyncQueueService(
         store: store,
         dio: _dio(adapter),
         now: () => DateTime(2026, 8, 23, 10),
       );
-      final conflicted = await service.enqueue(_siteRequestDraft());
+      final conflicted = await service.enqueue(
+        _siteRequestDraft(idempotencyKey: 'queued-site-request'),
+      );
       await service.enqueue(
         const SyncQueueDraft(
           moduleSlug: 'warehouse',
@@ -2584,10 +2728,10 @@ void main() {
               ),
             )
             ..responses.add(
-              const _AdapterResponse(statusCode: 201, body: '{"ok":true}'),
+              const _AdapterResponse.commandAccepted(statusCode: 201),
             )
             ..responses.add(
-              const _AdapterResponse(statusCode: 201, body: '{"ok":true}'),
+              const _AdapterResponse.commandAccepted(statusCode: 201),
             );
       SyncQueueService createService() => SyncQueueService(
         store: store,
@@ -2659,10 +2803,7 @@ void main() {
               ),
             )
             ..responses.addAll(
-              List.filled(
-                5,
-                const _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
-              ),
+              List.filled(5, const _AdapterResponse.commandAccepted()),
             );
       var now = DateTime(2026, 8, 23, 10);
       SyncQueueService createService() => SyncQueueService(
@@ -2778,10 +2919,7 @@ void main() {
       final adapter =
           _QueueHttpAdapter()
             ..responses.addAll(
-              List.filled(
-                2,
-                const _AdapterResponse(statusCode: 200, body: '{"ok":true}'),
-              ),
+              List.filled(2, const _AdapterResponse.commandAccepted()),
             );
       final service = SyncQueueService(
         store: store,
@@ -2842,7 +2980,7 @@ void main() {
       final adapter =
           _QueueHttpAdapter()
             ..responses.add(
-              const _AdapterResponse(statusCode: 201, body: '{"ok":true}'),
+              const _AdapterResponse.commandAccepted(statusCode: 201),
             );
       final service = SyncQueueService(store: store, dio: _dio(adapter));
       final journal = await service.enqueue(_journalEntryDraft);
@@ -2875,7 +3013,7 @@ void main() {
                 statusCode: 503,
                 body: '{"message":"Повторите позже"}',
               ),
-              const _AdapterResponse(statusCode: 201, body: '{"ok":true}'),
+              const _AdapterResponse.commandAccepted(statusCode: 201),
             ]);
       var now = DateTime(2026, 8, 23, 10);
       const scope = '27:4:session-a';
@@ -2931,7 +3069,7 @@ void main() {
       final adapter =
           _QueueHttpAdapter()
             ..responses.add(
-              const _AdapterResponse(statusCode: 201, body: '{"ok":true}'),
+              const _AdapterResponse.commandAccepted(statusCode: 201),
             );
       final service = SyncQueueService(store: store, dio: _dio(adapter));
       final legacy = await service.enqueue(
@@ -2967,14 +3105,14 @@ void main() {
       store: store,
       dio: _dio(
         _QueueHttpAdapter()
-          ..responses.add(
-            _AdapterResponse(statusCode: 201, body: '{"ok":true}'),
-          ),
+          ..responses.add(_AdapterResponse.commandAccepted(statusCode: 201)),
       ),
       now: () => DateTime(2026, 5, 22, 10),
     );
 
-    final queued = await service.enqueue(_siteRequestDraft());
+    final queued = await service.enqueue(
+      _siteRequestDraft(idempotencyKey: 'queued-site-request'),
+    );
     await service.retryDueOperations();
 
     expect(await store.get(queued.id), isNull);
@@ -3341,7 +3479,7 @@ Future<Isar> _openPhotoQueueIsar(Directory directory) async {
     );
   }
   return Isar.open(
-    [QueuedSyncOperationSchema],
+    [QueuedSyncOperationSchema, CachedEntitySchema],
     directory: directory.path,
     name: 'queue-restart',
   );
@@ -3382,6 +3520,7 @@ class _QueueAwareHarness extends SyncQueueAwareRepository {
 
 class _MemorySyncQueueStore implements SyncQueueStore {
   final _operations = <int, QueuedSyncOperation>{};
+  void Function(QueuedSyncOperation)? onPut;
   var _nextId = 1;
 
   @override
@@ -3390,6 +3529,7 @@ class _MemorySyncQueueStore implements SyncQueueStore {
       operation.id = _nextId++;
     }
     _operations[operation.id] = operation;
+    onPut?.call(operation);
 
     return operation;
   }
@@ -3464,8 +3604,19 @@ class _QueueHttpAdapter implements HttpClientAdapter {
       throw DioException(requestOptions: options, type: response.errorType!);
     }
 
+    final body =
+        response.commandAccepted && options.path == '/site-requests'
+            ? jsonEncode({
+              'success': true,
+              'data': {
+                'id': 101,
+                'project_id': (options.data as Map)['project_id'],
+                'status': 'draft',
+              },
+            })
+            : response.body;
     return ResponseBody.fromString(
-      response.body,
+      body,
       response.statusCode,
       headers: <String, List<String>>{
         Headers.contentTypeHeader: <String>['application/json'],
@@ -3482,7 +3633,12 @@ class _AdapterResponse {
     required this.statusCode,
     required this.body,
     this.errorType,
-  });
+  }) : commandAccepted = false;
+
+  const _AdapterResponse.commandAccepted({this.statusCode = 200})
+    : body = '{"ok":true}',
+      errorType = null,
+      commandAccepted = true;
 
   factory _AdapterResponse.networkError() {
     return const _AdapterResponse(
@@ -3495,4 +3651,5 @@ class _AdapterResponse {
   final int statusCode;
   final String body;
   final DioExceptionType? errorType;
+  final bool commandAccepted;
 }

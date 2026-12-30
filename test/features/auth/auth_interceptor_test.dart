@@ -8,13 +8,253 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:prohelpers_mobile/core/network/auth_interceptor.dart';
 import 'package:prohelpers_mobile/core/network/dio_client.dart';
 import 'package:prohelpers_mobile/core/storage/secure_storage_service.dart';
+import 'package:prohelpers_mobile/core/sync/field_attachment_contract.dart';
+import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_draft.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_store.dart';
 import 'package:prohelpers_mobile/features/auth/data/auth_repository.dart';
 import 'package:prohelpers_mobile/features/auth/data/auth_session_identity.dart';
 import 'package:prohelpers_mobile/features/auth/data/user_model.dart';
 import 'package:prohelpers_mobile/features/auth/domain/auth_provider.dart';
 import 'package:prohelpers_mobile/features/auth/domain/auth_session_provider.dart';
+import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repository.dart';
 
 void main() {
+  for (final queued in [false, true]) {
+    test(
+      'site request ${queued ? 'replay' : 'creation'} refreshes once with the same key',
+      () async {
+        final storage = _MemorySecureStorage()..token = 'expired-token';
+        final auth = _ScopedAuthNotifier(storage);
+        final adapter = _AuthHttpAdapter();
+        final authorizations = <Object?>[];
+        final keys = <Object?>[];
+        adapter.respond = (options) async {
+          if (options.path == '/auth/refresh') {
+            return const _AdapterResponse(
+              statusCode: 200,
+              body: '{"data":{"token":"fresh-token"}}',
+            );
+          }
+          authorizations.add(options.headers['Authorization']);
+          keys.add(options.headers['Idempotency-Key']);
+          expect(
+            options.data,
+            containsPair('idempotency_key', _siteRequestKey),
+          );
+          return authorizations.length == 1
+              ? const _AdapterResponse(statusCode: 401, body: '{}')
+              : const _AdapterResponse(
+                statusCode: 201,
+                body: _createdSiteRequestReply,
+              );
+        };
+        final container = _container(adapter, storage, auth: auth);
+        addTearDown(container.dispose);
+        final dio =
+            container.read(dioProvider)
+              ..options.baseUrl = 'https://mobile-api.test'
+              ..httpClientAdapter = adapter;
+
+        if (queued) {
+          final queue = SyncQueueService(
+            store: _MemoryQueueStore(),
+            dio: dio,
+            currentScope: () => auth.scope,
+          );
+          await queue.enqueue(
+            const SyncQueueDraft(
+              moduleSlug: 'site_requests',
+              operationType: 'create_site_request',
+              method: 'POST',
+              endpoint: '/site-requests',
+              payload: _siteRequestPayload,
+            ),
+          );
+          expect((await queue.retryDueOperations()).successCount, 1);
+          expect(await queue.all(), isEmpty);
+        } else {
+          final created = await _siteRequests(
+            dio,
+            auth,
+          ).createSiteRequest(_siteRequestPayload);
+          expect(created.serverId, 21);
+        }
+
+        expect(adapter.requests.map((options) => options.path), [
+          '/site-requests',
+          '/auth/refresh',
+          '/site-requests',
+        ]);
+        expect(authorizations, ['Bearer expired-token', 'Bearer fresh-token']);
+        expect(keys, [_siteRequestKey, _siteRequestKey]);
+        expect(storage.token, 'fresh-token');
+        expect(container.read(authSessionVersionProvider), 0);
+      },
+    );
+  }
+
+  for (final phase in ['original', 'refresh', 'retry']) {
+    for (final responseStatus in [200, 403]) {
+      test(
+        'site request ignores stale $phase response $responseStatus after organization changes',
+        () async {
+          final storage = _MemorySecureStorage()..token = 'expired-token';
+          final auth = _ScopedAuthNotifier(storage);
+          final adapter = _AuthHttpAdapter();
+          adapter.respond = (options) async {
+            final currentPhase =
+                options.path == '/auth/refresh'
+                    ? 'refresh'
+                    : (options.headers['Authorization'] == 'Bearer fresh-token'
+                        ? 'retry'
+                        : 'original');
+            if (currentPhase == phase) {
+              auth.useOrganization(44);
+              return _AdapterResponse(
+                statusCode: responseStatus,
+                body:
+                    responseStatus == 403
+                        ? '{"code":"organization_membership_inactive"}'
+                        : '{"data":{"id":21,"project_id":15,"status":"draft","token":"stale-token"}}',
+              );
+            }
+            return currentPhase == 'refresh'
+                ? const _AdapterResponse(
+                  statusCode: 200,
+                  body: '{"data":{"token":"fresh-token"}}',
+                )
+                : const _AdapterResponse(statusCode: 401, body: '{}');
+          };
+          final container = _container(adapter, storage, auth: auth);
+          addTearDown(container.dispose);
+          final dio =
+              container.read(dioProvider)
+                ..options.baseUrl = 'https://mobile-api.test'
+                ..httpClientAdapter = adapter;
+
+          await expectLater(
+            _siteRequests(dio, auth).createSiteRequest(_siteRequestPayload),
+            throwsA(isA<Exception>()),
+          );
+
+          final expectedCalls = switch (phase) {
+            'original' => 1,
+            'refresh' => 2,
+            _ => 3,
+          };
+          expect(adapter.requests, hasLength(expectedCalls));
+          expect(auth.scope, '7:44:session-1');
+          expect(container.read(authSessionVersionProvider), 0);
+          expect(
+            storage.token,
+            phase == 'retry' ? 'fresh-token' : 'expired-token',
+          );
+        },
+      );
+    }
+  }
+
+  test(
+    'site request in a new organization does not join the previous refresh',
+    () async {
+      final storage = _MemorySecureStorage()..token = 'expired-token';
+      final auth = _ScopedAuthNotifier(storage);
+      final oldRefreshStarted = Completer<void>();
+      final releaseOldRefresh = Completer<void>();
+      addTearDown(() {
+        if (!releaseOldRefresh.isCompleted) releaseOldRefresh.complete();
+      });
+      final adapter = _AuthHttpAdapter();
+      adapter.respond = (options) async {
+        final token = options.headers['Authorization'];
+        if (options.path == '/auth/refresh') {
+          if (token == 'Bearer expired-token') {
+            oldRefreshStarted.complete();
+            await releaseOldRefresh.future;
+            return const _AdapterResponse(
+              statusCode: 403,
+              body: '{"code":"organization_membership_inactive"}',
+            );
+          }
+          expect(token, 'Bearer next-expired-token');
+          return const _AdapterResponse(
+            statusCode: 200,
+            body: '{"data":{"token":"next-fresh-token"}}',
+          );
+        }
+        return token == 'Bearer next-fresh-token'
+            ? const _AdapterResponse(
+              statusCode: 201,
+              body: _createdSiteRequestReply,
+            )
+            : const _AdapterResponse(statusCode: 401, body: '{}');
+      };
+      final container = _container(adapter, storage, auth: auth);
+      addTearDown(container.dispose);
+      final dio =
+          container.read(dioProvider)
+            ..options.baseUrl = 'https://mobile-api.test'
+            ..httpClientAdapter = adapter;
+
+      final previous = expectLater(
+        _siteRequests(dio, auth).createSiteRequest(_siteRequestPayload),
+        throwsA(isA<Exception>()),
+      );
+      await oldRefreshStarted.future;
+      auth.useOrganization(44);
+      await storage.saveToken('next-expired-token');
+      final created = await _siteRequests(
+        dio,
+        auth,
+      ).createSiteRequest(_siteRequestPayload);
+      expect(created.serverId, 21);
+      releaseOldRefresh.complete();
+      await previous;
+
+      expect(adapter.requests.map((options) => options.path), [
+        '/site-requests',
+        '/auth/refresh',
+        '/site-requests',
+        '/auth/refresh',
+        '/site-requests',
+      ]);
+      expect(storage.token, 'next-fresh-token');
+      expect(container.read(authSessionVersionProvider), 0);
+    },
+  );
+
+  test(
+    'scoped photo 401 ends the session without refreshing or replaying the upload',
+    () async {
+      final storage = _MemorySecureStorage()..token = 'expired-token';
+      final auth = _ScopedAuthNotifier(storage);
+      final adapter =
+          _AuthHttpAdapter()
+            ..responses.add(
+              const _AdapterResponse(statusCode: 401, body: '{}'),
+            );
+      final container = _container(adapter, storage, auth: auth);
+      addTearDown(container.dispose);
+      final dio =
+          container.read(dioProvider)
+            ..options.baseUrl = 'https://mobile-api.test'
+            ..httpClientAdapter = adapter;
+      await expectLater(
+        dio.post(
+          '/site-requests/21/files',
+          data: FormData.fromMap({'label': 'photo'}),
+          options: Options(extra: {attachmentScopeExtra: auth.scope}),
+        ),
+        throwsA(isA<DioException>()),
+      );
+      expect(adapter.requests.single.path, '/site-requests/21/files');
+      expect(storage.token, isNull);
+      expect(container.read(authSessionVersionProvider), 1);
+    },
+  );
+
   test(
     'refresh waits for a pending offline save and keeps its new token',
     () async {
@@ -580,10 +820,12 @@ class _OfflineUnlockedNotifier extends AuthNotifier {
 
 ProviderContainer _container(
   _AuthHttpAdapter adapter,
-  _MemorySecureStorage storage,
-) {
+  _MemorySecureStorage storage, {
+  AuthNotifier? auth,
+}) {
   return ProviderContainer(
     overrides: [
+      if (auth != null) authProvider.overrideWith((ref) => auth),
       secureStorageProvider.overrideWithValue(storage),
       authRefreshClientFactoryProvider.overrideWithValue(
         (options) => Dio(options)..httpClientAdapter = adapter,
@@ -593,6 +835,67 @@ ProviderContainer _container(
       ),
     ],
   );
+}
+
+const _createdSiteRequestReply =
+    '{"data":{"id":21,"project_id":15,'
+    '"title":"Материалы для объекта","status":"draft","priority":"medium",'
+    '"request_type":"material_request"}}';
+const _siteRequestKey = 'site-create-key';
+const _siteRequestPayload = {
+  'project_id': 15,
+  'title': 'Материалы для объекта',
+  'request_type': 'material_request',
+  'idempotency_key': _siteRequestKey,
+};
+
+SiteRequestsRepository _siteRequests(Dio dio, _ScopedAuthNotifier auth) =>
+    SiteRequestsRepository(dio, currentAttachmentScope: () => auth.scope);
+
+class _ScopedAuthNotifier extends AuthNotifier {
+  _ScopedAuthNotifier(_MemorySecureStorage storage)
+    : super(AuthRepository(Dio(), storage), storage, autoCheckAuth: false) {
+    useOrganization(12);
+  }
+
+  String? get scope => attachmentScopeForAuth(state);
+
+  void useOrganization(int organizationId) {
+    state = AuthAuthenticated(
+      User()..serverId = 7,
+      sessionIdentity: AuthSessionIdentity(
+        userId: 7,
+        organizationId: organizationId,
+        sessionId: 'session-1',
+      ),
+    );
+  }
+}
+
+class _MemoryQueueStore implements SyncQueueStore {
+  QueuedSyncOperation? operation;
+
+  @override
+  Future<List<QueuedSyncOperation>> all() async => [
+    if (operation case final queued?) queued,
+  ];
+
+  @override
+  Future<void> delete(int id) async {
+    operation = null;
+  }
+
+  @override
+  Future<List<QueuedSyncOperation>> due(DateTime now) => all();
+
+  @override
+  Future<QueuedSyncOperation?> get(int id) async => operation;
+
+  @override
+  Future<QueuedSyncOperation> put(QueuedSyncOperation queued) async {
+    queued.id = 1;
+    return operation = queued;
+  }
 }
 
 class _MemorySecureStorage extends SecureStorageService {

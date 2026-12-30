@@ -386,7 +386,7 @@ void main() {
       await tester.pump();
 
       expect(find.text('Список заявок'), findsOneWidget);
-      expect(find.text(SyncQueueMessages.queuedForNetwork), findsOneWidget);
+      expect(find.text('Заявка сохранена на устройстве.'), findsOneWidget);
       expect(find.text('Создать заявку'), findsNothing);
     },
   );

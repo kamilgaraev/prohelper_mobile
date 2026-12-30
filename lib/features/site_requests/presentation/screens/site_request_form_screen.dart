@@ -254,9 +254,15 @@ class SiteRequestFormScreen extends HookConsumerWidget {
       } catch (error) {
         if (context.mounted) {
           if (!isEditing && error is SyncQueuedException) {
-            ScaffoldMessenger.of(
-              context,
-            ).showSnackBar(SnackBar(content: Text(error.message)));
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  error.requiresReview
+                      ? 'Заявка на устройстве. Сервер не подтвердил сохранение.'
+                      : 'Заявка сохранена на устройстве.',
+                ),
+              ),
+            );
             Navigator.of(context).pop();
           } else {
             AppErrorNotice.show(context, error);

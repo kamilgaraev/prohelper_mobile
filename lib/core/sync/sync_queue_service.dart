@@ -10,11 +10,14 @@ import '../network/api_exception.dart';
 import '../network/mobile_api_response.dart';
 import 'field_attachment_contract.dart';
 import 'queued_sync_operation.dart';
+import 'site_request_creation.dart';
 import 'sync_queue_draft.dart';
 import 'sync_queue_order.dart';
 import 'sync_queue_store.dart';
 
 class SyncQueueMessages {
+  static const siteRequestNotConfirmed =
+      'Сервер не подтвердил создание заявки. Проверьте список заявок.';
   static const queuedForNetwork = 'Будет отправлено при восстановлении связи';
   static const serverFailure =
       'На сервере произошла ошибка. Операция сохранена и доступна для повтора.';
@@ -137,6 +140,7 @@ class SyncQueueService {
   Future<SyncQueueProcessResult>? _processing;
 
   String? get currentScope => _currentScope?.call();
+  DateTime get currentTime => _now();
   bool get requiresScope => _currentScope != null;
   Stream<int> get changes => _changes.stream;
 
@@ -339,7 +343,10 @@ class SyncQueueService {
     return discardForCurrentOwner(id);
   }
 
-  Future<bool> discardForCurrentOwner(int id) async {
+  Future<bool> discardForCurrentOwner(
+    int id, {
+    SiteRequestOutboxScope? siteRequestScope,
+  }) async {
     final operation = await _store.get(id);
     if (operation == null) return false;
 
@@ -348,6 +355,13 @@ class SyncQueueService {
     if (requiresScope &&
         (scope == null || scope.isEmpty || operationScope != scope)) {
       throw const ApiException(SyncQueueMessages.permissionDenied);
+    }
+    if (siteRequestScope != null &&
+        (!isSiteRequestCreation(operation) ||
+            siteRequestScope.owner != scope ||
+            siteRequestPositiveId(operation.payload['project_id']) !=
+                siteRequestScope.projectId)) {
+      return false;
     }
     if (operation.status != SyncOperationStatuses.conflict &&
         operation.status != SyncOperationStatuses.needsEdit &&
@@ -378,6 +392,10 @@ class SyncQueueService {
       try {
         await processing;
       } catch (_) {}
+    }
+    final store = _store;
+    if (store is SiteRequestReceiptStore) {
+      await store.clearSiteRequestReceipts(ownerIdentity);
     }
     _siteRequestAttachmentHistory.removeWhere(
       (_, entry) => entry.scope == ownerIdentity,
@@ -464,9 +482,21 @@ class SyncQueueService {
     final scope = currentScope;
     if (scope == null || scope.isEmpty) return const [];
     final operations = await _store.all();
+    if (scope != currentScope) return const [];
     return operations
         .where((operation) => operation.payload['queue_scope'] == scope)
         .toList();
+  }
+
+  Future<List<SiteRequestCreationReceipt>> siteRequestCreationReceipts(
+    SiteRequestOutboxScope scope,
+  ) async {
+    final store = _store;
+    if (scope.owner != currentScope || store is! SiteRequestReceiptStore) {
+      return const [];
+    }
+    final receipts = await store.siteRequestReceipts(scope, _now());
+    return scope.owner == currentScope ? receipts : const [];
   }
 
   Future<void> update(QueuedSyncOperation operation) {
@@ -870,26 +900,41 @@ class SyncQueueService {
     return _startProcessing(ignoreBackoff: true);
   }
 
-  Future<SyncQueueProcessResult> retrySelectedQueuedOperation(int id) =>
-      _retrySelectedOperation(id, const {
-        SyncOperationStatuses.queued,
-        SyncOperationStatuses.attachmentRouteUnavailable,
-      });
+  Future<SyncQueueProcessResult> retrySelectedQueuedOperation(
+    int id, {
+    bool Function()? canRetry,
+  }) => _retrySelectedOperation(id, const {
+    SyncOperationStatuses.queued,
+    SyncOperationStatuses.attachmentRouteUnavailable,
+  }, canRetry: canRetry);
 
-  Future<SyncQueueProcessResult> retryPermissionDenied(int id) =>
-      _retrySelectedOperation(id, const {
-        SyncOperationStatuses.permissionDenied,
-      });
+  Future<SyncQueueProcessResult> retryPermissionDenied(
+    int id, {
+    bool Function()? canRetry,
+  }) => _retrySelectedOperation(id, const {
+    SyncOperationStatuses.permissionDenied,
+  }, canRetry: canRetry);
 
   Future<SyncQueueProcessResult> _retrySelectedOperation(
     int id,
-    Set<String> expectedStatuses,
-  ) async {
-    final processing = _processing;
-    if (processing != null) await processing;
-    return _processing ??= _verifyAndRetrySelectedOperation(
+    Set<String> expectedStatuses, {
+    required bool Function()? canRetry,
+  }) async {
+    final scope = currentScope;
+    bool isCurrent() => scope == currentScope && canRetry?.call() != false;
+
+    if (!isCurrent()) return _singleOutcome(null);
+    var processing = _processing;
+    while (processing != null) {
+      await processing;
+      if (!isCurrent()) return _singleOutcome(null);
+      processing = _processing;
+    }
+    return _processing = _verifyAndRetrySelectedOperation(
       id,
       expectedStatuses,
+      scope: scope,
+      isCurrent: isCurrent,
     ).whenComplete(() {
       _processing = null;
     });
@@ -897,40 +942,28 @@ class SyncQueueService {
 
   Future<SyncQueueProcessResult> _verifyAndRetrySelectedOperation(
     int id,
-    Set<String> expectedStatuses,
-  ) async {
-    final scope = currentScope;
-    if ((_verifyOnline == null && _onlineVerified?.call() == false) ||
+    Set<String> expectedStatuses, {
+    required String? scope,
+    required bool Function() isCurrent,
+  }) async {
+    if (!isCurrent() ||
+        (_verifyOnline == null && _onlineVerified?.call() == false) ||
         (requiresScope && scope == null)) {
-      return const SyncQueueProcessResult(
-        successCount: 0,
-        retryCount: 0,
-        blockedCount: 0,
-      );
+      return _singleOutcome(null);
     }
     final verifyOnline = _verifyOnline;
     if (verifyOnline != null && !await verifyOnline()) {
-      return const SyncQueueProcessResult(
-        successCount: 0,
-        retryCount: 0,
-        blockedCount: 0,
-      );
+      return _singleOutcome(null);
     }
-    if (scope != currentScope || _onlineVerified?.call() == false) {
-      return const SyncQueueProcessResult(
-        successCount: 0,
-        retryCount: 0,
-        blockedCount: 0,
-      );
+    if (!isCurrent() || _onlineVerified?.call() == false) {
+      return _singleOutcome(null);
     }
 
     final operation = await _store.get(id);
-    if (operation == null || !expectedStatuses.contains(operation.status)) {
-      return const SyncQueueProcessResult(
-        successCount: 0,
-        retryCount: 0,
-        blockedCount: 0,
-      );
+    if (!isCurrent() ||
+        operation == null ||
+        !expectedStatuses.contains(operation.status)) {
+      return _singleOutcome(null);
     }
     final operationScope = operation.payload['queue_scope']?.toString();
     if (requiresScope &&
@@ -939,15 +972,16 @@ class SyncQueueService {
     }
 
     final operations = await forCurrentOwner();
+    if (!isCurrent()) return _singleOutcome(null);
     if (_waitsForPredecessor(operation, operations)) {
-      return const SyncQueueProcessResult(
-        successCount: 0,
-        retryCount: 0,
-        blockedCount: 1,
-      );
+      return _singleOutcome(_RetryOutcome.blocked);
     }
 
-    final outcome = await _retryOperation(operation, verifiedScope: scope);
+    final outcome = await _retryOperation(
+      operation,
+      verifiedScope: scope,
+      canRetry: isCurrent,
+    );
     return _singleOutcome(outcome);
   }
 
@@ -1079,7 +1113,9 @@ class SyncQueueService {
     QueuedSyncOperation operation, {
     required String? verifiedScope,
     void Function(Response<dynamic>)? onAccepted,
+    bool Function()? canRetry,
   }) async {
+    if (canRetry?.call() == false) return _RetryOutcome.blocked;
     final photo = isFieldAttachment(operation);
     if (photo && !_canStartPhoto(verifiedScope)) return _RetryOutcome.blocked;
     final operationScope = operation.payload['queue_scope']?.toString();
@@ -1103,6 +1139,15 @@ class SyncQueueService {
       await _save(operation);
       return _RetryOutcome.blocked;
     }
+    final siteRequest = isSiteRequestCreation(operation);
+    if (siteRequest && !hasConfirmedSyncIdempotencyContract(operation)) {
+      operation
+        ..status = SyncOperationStatuses.conflict
+        ..nextAttemptAt = null
+        ..lastBusinessError = SyncQueueMessages.siteRequestNotConfirmed;
+      await _save(operation);
+      return _RetryOutcome.blocked;
+    }
     final attachmentReplay = hasStandaloneAttachmentReplay(operation);
     if (!attachmentReplay &&
         (operation.status == SyncOperationStatuses.attachmentRouteUnavailable ||
@@ -1114,6 +1159,12 @@ class SyncQueueService {
       await _save(operation);
       return _RetryOutcome.blocked;
     }
+    final previousAttempt = (
+      status: operation.status,
+      count: operation.attemptCount,
+      at: operation.lastAttemptAt,
+      error: operation.lastBusinessError,
+    );
     operation
       ..status = SyncOperationStatuses.sending
       ..attemptCount = operation.attemptCount + 1
@@ -1147,6 +1198,15 @@ class SyncQueueService {
                 ? (hash) => incomingAttachmentHash = hash
                 : null,
       );
+      if (canRetry?.call() == false) {
+        operation
+          ..status = previousAttempt.status
+          ..attemptCount = previousAttempt.count
+          ..lastAttemptAt = previousAttempt.at
+          ..lastBusinessError = previousAttempt.error;
+        await _save(operation);
+        return _RetryOutcome.blocked;
+      }
       if (requiresScope && verifiedScope != currentScope) {
         operation
           ..status = SyncOperationStatuses.queued
@@ -1166,11 +1226,15 @@ class SyncQueueService {
         data: requestData,
         options: Options(
           method: operation.method,
-          followRedirects: photo ? false : null,
+          followRedirects: photo || siteRequest ? false : null,
           extra:
-              photo && verifiedScope != null
-                  ? {attachmentScopeExtra: verifiedScope}
-                  : null,
+              verifiedScope == null
+                  ? null
+                  : {
+                    if (photo) attachmentScopeExtra: verifiedScope,
+                    if (siteRequest)
+                      siteRequestCreationScopeExtra: verifiedScope,
+                  },
           headers: {
             if (idempotencyKey != null && idempotencyKey.isNotEmpty)
               'Idempotency-Key': idempotencyKey,
@@ -1234,7 +1298,10 @@ class SyncQueueService {
           );
         }
       }
-      await _remove(operation.id);
+      if (siteRequest && !await _confirmSiteRequest(operation, response)) {
+        return _RetryOutcome.blocked;
+      }
+      if (!siteRequest) await _remove(operation.id);
       await _deleteQueuedAttachments(operation.attachments);
       onAccepted?.call(response);
       return _RetryOutcome.success;
@@ -1248,7 +1315,7 @@ class SyncQueueService {
         await _save(operation);
         return _RetryOutcome.blocked;
       }
-      if (photo &&
+      if ((photo || siteRequest) &&
           (error.type == DioExceptionType.cancel || statusCode == 401)) {
         operation
           ..status = SyncOperationStatuses.queued
@@ -1286,6 +1353,48 @@ class SyncQueueService {
     } finally {
       await _removeTemporaryAttachments(temporaryAttachments);
     }
+  }
+
+  Future<bool> _confirmSiteRequest(
+    QueuedSyncOperation operation,
+    Response<dynamic> response,
+  ) async {
+    final projectId = siteRequestPositiveId(operation.payload['project_id']);
+    final store = _store;
+    final scope = siteRequestOutboxScope(currentScope, projectId);
+    final request = confirmedSiteRequestCreation(
+      response.statusCode,
+      response.data,
+      expectedProjectId: projectId,
+      expectedScope: scope,
+    );
+    if (request == null ||
+        (store is SiteRequestReceiptStore &&
+            (scope == null ||
+                scope.owner != operation.payload['queue_scope']))) {
+      operation
+        ..status = SyncOperationStatuses.conflict
+        ..nextAttemptAt = null
+        ..lastBusinessError = SyncQueueMessages.siteRequestNotConfirmed;
+      await _save(operation);
+      return false;
+    }
+
+    if (store is SiteRequestReceiptStore && scope != null) {
+      await store.acknowledgeSiteRequest(
+        scope,
+        SiteRequestCreationReceipt(
+          operationId: operation.id,
+          serverId: request.id,
+          createdAt: _now(),
+          serverStatus: request.status,
+        ),
+      );
+      _changes.add(++_changeVersion);
+    } else {
+      await _remove(operation.id);
+    }
+    return true;
   }
 
   Future<void> _advanceJournalToSubmit(
