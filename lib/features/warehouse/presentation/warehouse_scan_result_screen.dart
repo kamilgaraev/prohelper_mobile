@@ -408,7 +408,8 @@ class _EntityDetailsCard extends StatelessWidget {
       if (entity.totalQuantity != null)
         'Всего: ${warehouseFormatNumber(entity.totalQuantity!)}',
       if (entity.defaultPrice != null)
-        'Цена: ${warehouseFormatNumber(entity.defaultPrice!)} ₽',
+        'Справочная цена: ${warehouseFormatNumber(entity.defaultPrice!)} '
+            '(валюта не подтверждена)',
       if ((entity.fullAddress ?? '').isNotEmpty) 'Адрес: ${entity.fullAddress}',
       if (entity.storedQuantity != null)
         'Заполнено: ${warehouseFormatNumber(entity.storedQuantity!)}',

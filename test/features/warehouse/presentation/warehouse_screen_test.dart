@@ -10,6 +10,7 @@ import 'package:prohelpers_mobile/core/models/user_context.dart';
 import 'package:prohelpers_mobile/core/providers/module_provider.dart';
 import 'package:prohelpers_mobile/core/services/permission_service.dart';
 import 'package:prohelpers_mobile/core/theme/pro_theme.dart';
+import 'package:prohelpers_mobile/core/widgets/industrial_card.dart';
 import 'package:prohelpers_mobile/core/widgets/pro_metric_tile.dart';
 import 'package:prohelpers_mobile/features/auth/data/auth_session_identity.dart';
 import 'package:prohelpers_mobile/features/auth/data/user_model.dart';
@@ -24,11 +25,15 @@ import 'package:prohelpers_mobile/features/warehouse/presentation/warehouse_scre
 import '../../../helpers/mobile_integration_test_helpers.dart';
 
 class _FakeWarehouseRepository extends WarehouseRepository {
-  _FakeWarehouseRepository({this.summary = _summary, this.balanceQuantity = 15})
-    : super(Dio());
+  _FakeWarehouseRepository({
+    this.summary = _summary,
+    this.balanceQuantity = 15,
+    this.balanceValuation,
+  }) : super(Dio());
 
   final WarehouseSummaryModel summary;
   final double balanceQuantity;
+  final WarehouseValuation? balanceValuation;
 
   WarehouseReceiptPayload? createdReceipt;
   Object? createReceiptError;
@@ -90,6 +95,7 @@ class _FakeWarehouseRepository extends WarehouseRepository {
         totalQuantity: balanceQuantity + 2,
         averagePrice: 320,
         totalValue: 4800,
+        valuation: balanceValuation,
         isLowStock: false,
         photoGallery: const [
           WarehousePhotoModel(id: 1, url: 'https://example.com/balance.jpg'),
@@ -362,6 +368,161 @@ void main() {
     id: 3,
     url: 'https://example.test/uploaded.jpg',
   );
+
+  testWidgets('оценка склада показывает подтверждённые валюты и неполноту', (
+    tester,
+  ) async {
+    final summary = WarehouseSummaryModel.fromJson({
+      'summary': {
+        'warehouse_count': 1,
+        'unique_items_count': 1,
+        'low_stock_count': 0,
+        'reserved_items_count': 0,
+        'recent_movements_count': 1,
+        'total_value': 125000,
+        'valuation': {
+          'status': 'incomplete',
+          'by_currency': {'RUB': '0.00000', 'USD': '81.23450'},
+        },
+      },
+      'warehouses': [
+        {
+          'id': 1,
+          'name': 'Основной склад',
+          'is_main': true,
+          'unique_items_count': 1,
+          'total_value': 98000,
+          'valuation': {
+            'status': 'mixed',
+            'by_currency': {'EUR': '12.50000', 'USD': '81.23450'},
+          },
+        },
+      ],
+      'recent_movements': [
+        {
+          'id': 10,
+          'movement_type': 'receipt',
+          'quantity': 2,
+          'price': 900,
+          'material_name': 'Цемент М500',
+          'valuation': {
+            'status': 'verified',
+            'currency': 'EUR',
+            'unit_price': '6.25000',
+            'total_value': '12.50000',
+            'by_currency': {'EUR': '12.50000'},
+          },
+        },
+      ],
+    });
+
+    await _pumpWarehouseScreen(
+      tester,
+      repository: _FakeWarehouseRepository(summary: summary),
+      mediaPicker: _FakeMediaPicker(),
+    );
+
+    expect(find.text('0 ₽\n81.2345 USD'), findsOneWidget);
+    expect(find.text('Оценка неполная'), findsOneWidget);
+    expect(find.textContaining('125000'), findsNothing);
+
+    await _ensureVisible(tester, find.text('Основной склад'));
+    expect(find.text('12.5 EUR\n81.2345 USD'), findsOneWidget);
+    expect(find.textContaining('98000'), findsNothing);
+
+    await _ensureVisible(tester, find.text('Цемент М500'));
+    expect(find.text('12.5 EUR'), findsOneWidget);
+    expect(find.text('6.25 EUR'), findsOneWidget);
+    expect(find.textContaining('900'), findsNothing);
+  });
+
+  testWidgets(
+    'оценка склада показывает подтверждённый пустой срез без валюты',
+    (tester) async {
+      final summary = WarehouseSummaryModel.fromJson({
+        'summary': {
+          'warehouse_count': 0,
+          'unique_items_count': 0,
+          'low_stock_count': 0,
+          'reserved_items_count': 0,
+          'recent_movements_count': 0,
+          'total_value': 132,
+          'valuation': {
+            'status': 'verified',
+            'currency': null,
+            'unit_price': null,
+            'total_value': '0.00000',
+            'by_currency': {},
+          },
+        },
+        'warehouses': [],
+        'recent_movements': [],
+      });
+
+      await _pumpWarehouseScreen(
+        tester,
+        repository: _FakeWarehouseRepository(summary: summary),
+        mediaPicker: _FakeMediaPicker(),
+      );
+
+      final valuationCard = find.ancestor(
+        of: find.text('Стоимость остатков'),
+        matching: find.byType(IndustrialCard),
+      );
+      expect(
+        find.descendant(of: valuationCard, matching: find.text('0')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('₽'), findsNothing);
+      expect(find.textContaining('132'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'оценка склада в остатках сохраняет подтверждённую нулевую цену',
+    (tester) async {
+      await _pumpWarehouseScreen(
+        tester,
+        repository: _FakeWarehouseRepository(
+          balanceValuation: WarehouseValuation.fromJson({
+            'status': 'verified',
+            'currency': 'USD',
+            'unit_price': '0.00',
+            'total_value': '0.00000',
+            'by_currency': {'USD': '0.00000'},
+          }),
+        ),
+        mediaPicker: _FakeMediaPicker(),
+      );
+
+      final balances = find.widgetWithText(OutlinedButton, 'Остатки').last;
+      await _ensureVisible(tester, balances);
+      await tester.tap(balances);
+      await tester.pumpAndSettle();
+      expect(find.text('0 USD'), findsNWidgets(2));
+      expect(find.text('320'), findsNothing);
+      expect(find.text('4800'), findsNothing);
+    },
+  );
+
+  testWidgets('оценка склада на старом API скрывает общие суммы', (
+    tester,
+  ) async {
+    await _pumpWarehouseScreen(
+      tester,
+      repository: _FakeWarehouseRepository(),
+      mediaPicker: _FakeMediaPicker(),
+    );
+
+    expect(find.text('Валюта не подтверждена'), findsOneWidget);
+    expect(find.textContaining('125000'), findsNothing);
+    await _ensureVisible(tester, find.text('Основной склад'));
+    expect(find.textContaining('98000'), findsNothing);
+    await _ensureVisible(tester, find.text('Цемент М500'));
+    expect(find.text('5600'), findsOneWidget);
+    expect(find.text('Валюта не подтверждена'), findsWidgets);
+    expect(find.textContaining('₽'), findsNothing);
+  });
 
   testWidgets(
     'галерея движения добавляет результат и сохраняет удаление фото',
@@ -875,9 +1036,14 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Цемент М500'), findsWidgets);
+    expect(find.textContaining('320 ₽'), findsNothing);
     await tester.tap(find.text('Цемент М500').last);
     await tester.pumpAndSettle();
 
+    expect(
+      tester.widget<TextField>(_receiptPriceField).controller!.text,
+      isEmpty,
+    );
     await _ensureVisible(tester, find.byIcon(Icons.camera_alt_outlined));
     await tester.tap(find.byIcon(Icons.camera_alt_outlined).last);
     await tester.pumpAndSettle();
@@ -952,6 +1118,38 @@ void main() {
     expect(find.byType(SnackBar), findsNothing);
   });
 
+  testWidgets('форма прихода запрашивает цену при смене материала', (
+    tester,
+  ) async {
+    await _pumpReceiptSheet(
+      tester,
+      repository: _FakeWarehouseRepository(),
+      mediaPicker: _FakeMediaPicker(),
+      initialWarehouseId: 1,
+      initialMaterial: const WarehouseMaterialOption(
+        id: 8,
+        name: 'Песок',
+        defaultPrice: 710,
+      ),
+    );
+
+    expect(
+      tester.widget<TextField>(_receiptPriceField).controller!.text,
+      isEmpty,
+    );
+    await tester.enterText(_receiptPriceField, '777');
+    await tester.enterText(find.byType(TextField).first, 'Цем');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Цемент М500').last);
+    await tester.pumpAndSettle();
+
+    expect(
+      tester.widget<TextField>(_receiptPriceField).controller!.text,
+      isEmpty,
+    );
+  });
+
   testWidgets('форма прихода очищает техническую ошибку отправки', (
     tester,
   ) async {
@@ -979,6 +1177,7 @@ void main() {
       ),
       '4',
     );
+    await tester.enterText(_receiptPriceField, '320');
     await _ensureVisible(tester, find.text('Провести приход'));
     await tester.tap(find.text('Провести приход'));
     await tester.pumpAndSettle();
@@ -1158,11 +1357,16 @@ Future<void> _pumpWarehouseScreen(
   await tester.pumpAndSettle();
 }
 
+final _receiptPriceField = find.byWidgetPredicate(
+  (widget) => widget is TextField && widget.decoration?.labelText == 'Цена',
+);
+
 Future<void> _pumpReceiptSheet(
   WidgetTester tester, {
   required _FakeWarehouseRepository repository,
   required _FakeMediaPicker mediaPicker,
   int? initialWarehouseId,
+  WarehouseMaterialOption? initialMaterial,
 }) async {
   await tester.pumpWidget(
     ProviderScope(
@@ -1176,6 +1380,7 @@ Future<void> _pumpReceiptSheet(
           body: WarehouseReceiptSheet(
             summary: _summary,
             initialWarehouseId: initialWarehouseId,
+            initialMaterial: initialMaterial,
           ),
         ),
       ),

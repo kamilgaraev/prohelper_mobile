@@ -79,9 +79,6 @@ class _WarehouseReceiptSheetState extends ConsumerState<WarehouseReceiptSheet> {
 
     if (widget.initialMaterial != null) {
       _materialController.text = widget.initialMaterial!.name;
-      if (widget.initialMaterial!.defaultPrice > 0) {
-        _priceController.text = widget.initialMaterial!.defaultPrice.toString();
-      }
     }
   }
 
@@ -184,6 +181,7 @@ class _WarehouseReceiptSheetState extends ConsumerState<WarehouseReceiptSheet> {
                           ),
                 ),
                 onChanged: (value) {
+                  if (_selectedMaterial != null) _priceController.clear();
                   _selectedMaterial = null;
                   _searchDebounce?.cancel();
                   _searchDebounce = Timer(
@@ -244,12 +242,12 @@ class _WarehouseReceiptSheetState extends ConsumerState<WarehouseReceiptSheet> {
                     child: InkWell(
                       onTap: () {
                         setState(() {
+                          if (_selectedMaterial != null &&
+                              _selectedMaterial!.id != item.id) {
+                            _priceController.clear();
+                          }
                           _selectedMaterial = item;
                           _materialController.text = item.name;
-                          if (item.defaultPrice > 0) {
-                            _priceController.text =
-                                item.defaultPrice.toString();
-                          }
                           _suggestions = const <WarehouseMaterialOption>[];
                         });
                       },
@@ -279,8 +277,6 @@ class _WarehouseReceiptSheetState extends ConsumerState<WarehouseReceiptSheet> {
                                   if ((item.code ?? '').isNotEmpty) item.code!,
                                   if (item.measurementLabel.isNotEmpty)
                                     item.measurementLabel,
-                                  if (item.defaultPrice > 0)
-                                    'Цена: ${_formatNumber(item.defaultPrice)} ₽',
                                 ].join(' • '),
                                 style: AppTypography.caption(context),
                               ),
@@ -683,10 +679,6 @@ class _WarehouseReceiptSheetState extends ConsumerState<WarehouseReceiptSheet> {
   String _fileName(String path) {
     final segments = path.replaceAll('\\', '/').split('/');
     return segments.isEmpty ? path : segments.last;
-  }
-
-  String _formatNumber(double value) {
-    return value.toStringAsFixed(value.truncateToDouble() == value ? 0 : 2);
   }
 
   String? _validateQuantity(String? value) {
