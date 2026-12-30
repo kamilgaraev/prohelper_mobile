@@ -13,11 +13,11 @@ import '../../../core/sync/sync_queue_provider.dart';
 import '../../../core/sync/sync_queue_repository.dart';
 import '../../../core/sync/sync_queue_service.dart';
 import '../../auth/domain/auth_provider.dart';
+import '../../quality_control/data/incoming_control_upload.dart';
 import 'project_material_delivery_model.dart';
 import 'warehouse_custody_model.dart';
 import 'warehouse_scan_model.dart';
 import 'warehouse_summary_model.dart';
-import '../../quality_control/data/incoming_control_upload.dart';
 
 final warehouseRepositoryProvider = Provider<WarehouseRepository>((ref) {
   return WarehouseRepository(
@@ -213,7 +213,7 @@ class WarehouseRepository extends SyncQueueAwareRepository {
     String? reason,
   }) async {
     const endpoint = '/warehouse/custody/issue';
-    final idempotencyKey = _newWarehouseIdempotencyKey();
+    final idempotencyKey = newWarehouseIdempotencyKey();
     final payload = <String, dynamic>{
       'project_id': projectId,
       'project_warehouse_id': projectWarehouseId,
@@ -226,9 +226,9 @@ class WarehouseRepository extends SyncQueueAwareRepository {
       'idempotency_key': idempotencyKey,
     };
 
-    return executeOrQueue(
+    await executeDurableCommand(
       request:
-          () => _dio.post<void>(
+          () => _dio.post<dynamic>(
             endpoint,
             data: payload,
             options: Options(headers: {'Idempotency-Key': idempotencyKey}),
@@ -253,7 +253,7 @@ class WarehouseRepository extends SyncQueueAwareRepository {
     required WarehouseWriteOffCategory operationCategory,
   }) async {
     const endpoint = '/warehouse/operations/write-off';
-    final idempotencyKey = _newWarehouseIdempotencyKey();
+    final idempotencyKey = newWarehouseIdempotencyKey();
     final payload = <String, dynamic>{
       'warehouse_id': warehouseId,
       'material_id': materialId,
@@ -264,30 +264,22 @@ class WarehouseRepository extends SyncQueueAwareRepository {
         'document_number': documentNumber!.trim(),
       'idempotency_key': idempotencyKey,
     };
-    final draft = SyncQueueDraft(
-      moduleSlug: 'warehouse',
-      operationType: 'write_off',
-      method: 'POST',
-      endpoint: endpoint,
-      payload: payload,
+    await executeDurableCommand(
+      request:
+          () => _dio.post(
+            endpoint,
+            data: payload,
+            options: Options(headers: {'Idempotency-Key': idempotencyKey}),
+          ),
+      draft: SyncQueueDraft(
+        moduleSlug: 'warehouse',
+        operationType: 'write_off',
+        method: 'POST',
+        endpoint: endpoint,
+        payload: payload,
+      ),
+      businessMessage: 'Не удалось списать материал.',
     );
-    await queueIfWaitingForPredecessor(draft);
-
-    try {
-      await _dio.post(
-        endpoint,
-        data: payload,
-        options: Options(headers: {'Idempotency-Key': idempotencyKey}),
-      );
-    } on DioException catch (error) {
-      if (SyncQueueService.shouldQueueDioException(error)) {
-        await queueAndThrow(draft, cause: error);
-      }
-      throw ApiException.fromDio(
-        error,
-        fallbackMessage: 'Не удалось списать материал.',
-      );
-    }
   }
 
   Future<void> returnFromResponsible({
@@ -299,7 +291,7 @@ class WarehouseRepository extends SyncQueueAwareRepository {
     String? reason,
   }) async {
     const endpoint = '/warehouse/custody/return';
-    final idempotencyKey = _newWarehouseIdempotencyKey();
+    final idempotencyKey = newWarehouseIdempotencyKey();
     final payload = <String, dynamic>{
       'project_id': projectId,
       'custody_warehouse_id': custodyWarehouseId,
@@ -311,9 +303,9 @@ class WarehouseRepository extends SyncQueueAwareRepository {
       'idempotency_key': idempotencyKey,
     };
 
-    return executeOrQueue(
+    await executeDurableCommand(
       request:
-          () => _dio.post<void>(
+          () => _dio.post<dynamic>(
             endpoint,
             data: payload,
             options: Options(headers: {'Idempotency-Key': idempotencyKey}),
@@ -358,8 +350,11 @@ class WarehouseRepository extends SyncQueueAwareRepository {
   }) async {
     final endpoint =
         '/warehouse/project-material-deliveries/$deliveryId/receive';
-    final idempotencyKey = operationKey ?? _newWarehouseIdempotencyKey();
-    final scope = (await syncQueueServiceFuture)?.currentScope;
+    final scope = captureAttachmentScope();
+    final idempotencyKey =
+        (operationKey ?? '').trim().isEmpty
+            ? newWarehouseIdempotencyKey()
+            : operationKey!;
     final payload = <String, dynamic>{
       'idempotency_key': idempotencyKey,
       'quantity': quantity,
@@ -379,7 +374,7 @@ class WarehouseRepository extends SyncQueueAwareRepository {
       wirePayload.addAll(incomingControlFiles[index].fields(prefix));
       attachments.add(incomingControlFiles[index].attachment(prefix));
     }
-    final response = await executeOrQueue(
+    final response = await executeDurableCommand(
       request:
           () async => _dio.post(
             endpoint,
@@ -394,19 +389,23 @@ class WarehouseRepository extends SyncQueueAwareRepository {
         operationType: 'receive_project_delivery',
         method: 'POST',
         endpoint: endpoint,
-        payload: {...wirePayload, if (scope != null) 'queue_scope': scope},
+        payload: wirePayload,
         attachments: attachments,
       ),
       businessMessage: 'Не удалось подтвердить приемку материала.',
+      expectedScope: scope,
     );
 
     return ProjectMaterialDeliveryModel.fromJson(_extractData(response.data));
   }
 
   Future<void> createReceipt(WarehouseReceiptPayload payload) async {
+    final scope = captureAttachmentScope();
+    final operationKey = payload.idempotencyKey;
     final idempotencyKey =
-        payload.idempotencyKey ?? _newWarehouseIdempotencyKey();
-    final scope = (await syncQueueServiceFuture)?.currentScope;
+        (operationKey ?? '').trim().isEmpty
+            ? newWarehouseIdempotencyKey()
+            : operationKey!;
     final receiptPayload = <String, dynamic>{
       'idempotency_key': idempotencyKey,
       'warehouse_id': payload.warehouseId.toString(),
@@ -422,16 +421,7 @@ class WarehouseRepository extends SyncQueueAwareRepository {
       if (payload.incomingControl != null)
         'incoming_control': jsonEncode(payload.incomingControl),
     };
-    final attachments =
-        payload.photos
-            .map(
-              (path) => SyncAttachmentRef(
-                field: 'photos[]',
-                path: path,
-                filename: _fileNameFromPath(path),
-              ),
-            )
-            .toList();
+    final attachments = _photoAttachments(payload.photos);
 
     final wirePayload =
         payload.incomingControlFiles.isEmpty
@@ -445,40 +435,32 @@ class WarehouseRepository extends SyncQueueAwareRepository {
       wirePayload.addAll(payload.incomingControlFiles[index].fields(prefix));
       attachments.add(payload.incomingControlFiles[index].attachment(prefix));
     }
-    final draft = SyncQueueDraft(
-      moduleSlug: 'warehouse',
-      operationType: 'create_receipt',
-      method: 'POST',
-      endpoint: '/warehouse/operations/receipt',
-      payload: {...wirePayload, if (scope != null) 'queue_scope': scope},
-      attachments: attachments,
+    const endpoint = '/warehouse/operations/receipt';
+    final response = await executeDurableCommand(
+      request:
+          () async => _dio.post(
+            endpoint,
+            data: await incomingControlMultipart(wirePayload, attachments),
+            options: Options(headers: {'Idempotency-Key': idempotencyKey}),
+          ),
+      draft: SyncQueueDraft(
+        moduleSlug: 'warehouse',
+        operationType: 'create_receipt',
+        method: 'POST',
+        endpoint: endpoint,
+        payload: wirePayload,
+        attachments: attachments,
+        multipart: true,
+      ),
+      businessMessage: 'Не удалось выполнить оприходование.',
+      expectedScope: scope,
     );
-    await queueIfWaitingForPredecessor(draft);
+    final data = _extractData(response.data);
 
-    try {
-      final formData = await incomingControlMultipart(wirePayload, attachments);
-
-      final response = await _dio.post(
-        draft.endpoint,
-        data: formData,
-        options: Options(headers: {'Idempotency-Key': idempotencyKey}),
-      );
-      final data = _extractData(response.data);
-
-      if (payload.incomingControl != null && payload.quantity == 0) {
-        _requirePositiveInt(_extractData(data['incoming_control']), 'id');
-      } else {
-        _requirePositiveInt(data, 'movement_id');
-      }
-    } on DioException catch (error) {
-      if (SyncQueueService.shouldQueueDioException(error)) {
-        await queueAndThrow(draft, cause: error);
-      }
-
-      throw ApiException.fromDio(
-        error,
-        fallbackMessage: 'Не удалось выполнить оприходование.',
-      );
+    if (payload.incomingControl != null && payload.quantity == 0) {
+      _requirePositiveInt(_extractData(data['incoming_control']), 'id');
+    } else {
+      _requirePositiveInt(data, 'movement_id');
     }
   }
 
@@ -617,13 +599,13 @@ class WarehouseRepository extends SyncQueueAwareRepository {
     WarehouseTransferPayload payload,
   ) async {
     const endpoint = '/warehouse/operations/transfer';
-    final idempotencyKey = _newWarehouseIdempotencyKey();
+    final idempotencyKey = newWarehouseIdempotencyKey();
     final requestPayload = <String, dynamic>{
       ...payload.toJson(),
       'idempotency_key': idempotencyKey,
     };
 
-    final response = await executeOrQueue(
+    final response = await executeDurableCommand(
       request:
           () => _dio.post(
             endpoint,
@@ -650,51 +632,10 @@ class WarehouseRepository extends SyncQueueAwareRepository {
   Future<List<WarehousePhotoModel>> uploadMovementPhotos(
     int movementId,
     List<String> photoPaths,
-  ) async {
-    if (photoPaths.isEmpty || photoPaths.length > 4) {
-      throw const ApiException('Выберите от 1 до 4 фотографий.');
-    }
-    final scope = captureAttachmentScope();
-    final endpoint = '/warehouse/movements/$movementId/photos';
-    final idempotencyKey = _newWarehouseIdempotencyKey();
-    final attachments = _photoAttachments(photoPaths);
-    final response = await executeWithDurableAttachments(
-      draft: SyncQueueDraft(
-        moduleSlug: 'warehouse',
-        operationType: 'upload_photos',
-        method: 'POST',
-        endpoint: endpoint,
-        payload: {'idempotency_key': idempotencyKey},
-        attachments: attachments,
-      ),
-      request:
-          () async => _dio.post(
-            endpoint,
-            data: await _photoForm(attachments, idempotencyKey: idempotencyKey),
-            options: Options(
-              headers: {'Idempotency-Key': idempotencyKey},
-              extra: {if (scope != null) attachmentScopeExtra: scope},
-              followRedirects: false,
-            ),
-          ),
-      businessMessage: 'Не удалось загрузить фотографии.',
-      expectedScope: scope,
-    );
-    return _extractList(
-      response.data,
-    ).map(WarehousePhotoModel.fromJson).toList();
-  }
+  ) => _uploadPhotos('/warehouse/movements/$movementId/photos', photoPaths);
 
-  Future<void> deleteMovementPhoto(int movementId, int fileId) async {
-    final scope = captureAttachmentScope();
-    await _deletePhoto(
-      '/warehouse/movements/$movementId/photos/$fileId',
-      options: Options(
-        extra: {if (scope != null) attachmentScopeExtra: scope},
-        followRedirects: false,
-      ),
-    );
-  }
+  Future<void> deleteMovementPhoto(int movementId, int fileId) =>
+      _deletePhoto('/warehouse/movements/$movementId/photos/$fileId');
 
   Future<List<WarehousePhotoModel>> getBalancePhotos(
     int warehouseId,
@@ -707,12 +648,10 @@ class WarehouseRepository extends SyncQueueAwareRepository {
     int warehouseId,
     int materialId,
     List<String> photoPaths,
-  ) async {
-    return _uploadPhotos(
-      '/warehouse/balances/$warehouseId/$materialId/photos',
-      photoPaths,
-    );
-  }
+  ) => _uploadPhotos(
+    '/warehouse/balances/$warehouseId/$materialId/photos',
+    photoPaths,
+  );
 
   Future<void> deleteBalancePhoto(
     int warehouseId,
@@ -739,38 +678,41 @@ class WarehouseRepository extends SyncQueueAwareRepository {
   }
 
   Future<List<WarehousePhotoModel>> _uploadPhotos(
-    String path,
+    String endpoint,
     List<String> photoPaths,
   ) async {
-    final attachments = _photoAttachments(photoPaths);
-    final draft = SyncQueueDraft(
-      moduleSlug: 'warehouse',
-      operationType: 'upload_photos',
-      method: 'POST',
-      endpoint: path,
-      payload: const <String, dynamic>{},
-      attachments: attachments,
-    );
-    await queueIfWaitingForPredecessor(draft);
-
-    try {
-      final response = await _dio.post(
-        path,
-        data: await _photoForm(attachments),
-      );
-      final payload = _extractList(response.data);
-
-      return payload.map(WarehousePhotoModel.fromJson).toList();
-    } on DioException catch (error) {
-      if (SyncQueueService.shouldQueueDioException(error)) {
-        await queueAndThrow(draft, cause: error);
-      }
-
-      throw ApiException.fromDio(
-        error,
-        fallbackMessage: 'Не удалось загрузить фотографии.',
-      );
+    if (photoPaths.isEmpty || photoPaths.length > 4) {
+      throw const ApiException('Выберите от 1 до 4 фотографий.');
     }
+    final scope = captureAttachmentScope();
+    final idempotencyKey = newWarehouseIdempotencyKey();
+    final payload = {'idempotency_key': idempotencyKey};
+    final attachments = _photoAttachments(photoPaths);
+    final response = await executeWithDurableAttachments(
+      draft: SyncQueueDraft(
+        moduleSlug: 'warehouse',
+        operationType: 'upload_photos',
+        method: 'POST',
+        endpoint: endpoint,
+        payload: payload,
+        attachments: attachments,
+      ),
+      request:
+          () async => _dio.post(
+            endpoint,
+            data: await incomingControlMultipart(payload, attachments),
+            options: Options(
+              headers: {'Idempotency-Key': idempotencyKey},
+              extra: {if (scope != null) attachmentScopeExtra: scope},
+              followRedirects: false,
+            ),
+          ),
+      businessMessage: 'Не удалось загрузить фотографии.',
+      expectedScope: scope,
+    );
+    return _extractList(
+      response.data,
+    ).map(WarehousePhotoModel.fromJson).toList();
   }
 
   List<SyncAttachmentRef> _photoAttachments(List<String> paths) => [
@@ -782,29 +724,16 @@ class WarehouseRepository extends SyncQueueAwareRepository {
       ),
   ];
 
-  Future<FormData> _photoForm(
-    List<SyncAttachmentRef> attachments, {
-    String? idempotencyKey,
-  }) async =>
-      FormData()
-        ..fields.addAll([
-          if (idempotencyKey != null)
-            MapEntry('idempotency_key', idempotencyKey),
-        ])
-        ..files.addAll([
-          for (final attachment in attachments)
-            MapEntry(
-              attachment.field,
-              await MultipartFile.fromFile(
-                attachment.path,
-                filename: attachment.filename,
-              ),
-            ),
-        ]);
-
-  Future<void> _deletePhoto(String path, {Options? options}) async {
+  Future<void> _deletePhoto(String path) async {
+    final scope = captureAttachmentScope();
     try {
-      await _dio.delete(path, options: options);
+      await _dio.delete(
+        path,
+        options: Options(
+          extra: {if (scope != null) attachmentScopeExtra: scope},
+          followRedirects: false,
+        ),
+      );
     } on DioException catch (error) {
       throw ApiException.fromDio(
         error,
@@ -850,7 +779,7 @@ int _warehouseTaskInt(dynamic value, {required int fallback}) {
   return int.tryParse(value?.toString() ?? '') ?? fallback;
 }
 
-String _newWarehouseIdempotencyKey() {
+String newWarehouseIdempotencyKey() {
   final bytes = List<int>.generate(
     16,
     (_) => _warehouseSecureRandom.nextInt(256),

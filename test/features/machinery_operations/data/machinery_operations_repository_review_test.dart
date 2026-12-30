@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:isar/isar.dart';
 import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_draft.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_order.dart';
@@ -111,24 +112,26 @@ void main() {
     );
     expect(submit.endpoint, '/machinery-operations/shift-reports/71/submit');
     expect(submit.attemptCount, 0);
-    expect(submit.payload, {
-      'idempotency_key': 'queued-submit',
-      queuedMachineryAssetIdField: 15,
-      'queue_project_id': 9,
-    });
+    expect(submit.payload, containsPair('idempotency_key', 'queued-submit'));
+    expect(submit.payload, containsPair(queuedMachineryAssetIdField, 15));
+    expect(submit.payload, containsPair('queue_project_id', 9));
     final report = operations.singleWhere(
       (operation) => operation.operationType == 'create_shift_report',
     );
     expect(report.endpoint, '/machinery-operations/shift-reports');
     expect(report.attemptCount, 0);
-    expect(report.payload, {
+    expect(report.payload, containsPair('idempotency_key', isNotEmpty));
+    final expectedReport = {
       'asset_id': 15,
       'project_id': 9,
       'report_date': '2026-09-28',
       'actual_hours': 3,
       'fuel_consumed': 10,
       'work_description': 'Разработка грунта',
-    });
+    };
+    for (final entry in expectedReport.entries) {
+      expect(report.payload, containsPair(entry.key, entry.value));
+    }
 
     await repository.executeAction(
       SubmitShiftAction(
@@ -164,15 +167,22 @@ class _CaptureAdapter implements HttpClientAdapter {
 }
 
 class _MemoryQueueStore extends Fake implements SyncQueueStore {
-  final _operations = <QueuedSyncOperation>[];
+  final _operations = <int, QueuedSyncOperation>{};
+  var _nextId = 1;
 
   @override
   Future<QueuedSyncOperation> put(QueuedSyncOperation operation) async {
-    operation.id = _operations.length + 1;
-    _operations.add(operation);
+    if (operation.id == Isar.autoIncrement) operation.id = _nextId++;
+    _operations[operation.id] = operation;
     return operation;
   }
 
   @override
-  Future<List<QueuedSyncOperation>> all() async => List.of(_operations);
+  Future<List<QueuedSyncOperation>> all() async => _operations.values.toList();
+
+  @override
+  Future<QueuedSyncOperation?> get(int id) async => _operations[id];
+
+  @override
+  Future<void> delete(int id) async => _operations.remove(id);
 }

@@ -313,84 +313,137 @@ void main() {
       },
     );
   }
+  Future<void> replayPassport({required bool confirmed}) async {
+    final directory = await Directory.systemTemp.createTemp(
+      'most-incoming-test-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final file = await File(
+      '${directory.path}/passport.pdf',
+    ).writeAsString('passport-test');
+    final hash = sha256.convert(await file.readAsBytes()).toString();
+    final upload = IncomingControlUpload(
+      path: file.path,
+      kind: 'quality_document',
+      metadata: const {
+        'document_number': '12',
+        'document_date': '2026-11-03',
+        'issuer': 'Завод',
+        'coverage_batch_number': 'П-1',
+      },
+    );
+    final store = _Store();
+    var fail = true;
+    final requests = <RequestOptions>[];
+    final dio = _dio((options, handler) {
+      requests.add(options);
+      if (fail) {
+        handler.reject(
+          DioException(
+            requestOptions: options,
+            type: DioExceptionType.receiveTimeout,
+          ),
+        );
+      } else {
+        handler.resolve(
+          Response(
+            requestOptions: options,
+            statusCode: 201,
+            data: {
+              'success': true,
+              'data': {
+                ..._row,
+                'version': 1,
+                if (confirmed)
+                  'attachments': [
+                    {
+                      'id': '5db2ada6-133f-44f4-8e92-d2b79d6783e7',
+                      'kind': 'quality_document',
+                      'name': 'passport.pdf',
+                      'content_hash': hash,
+                      'url':
+                          '/api/v1/mobile/quality-control/incoming-controls/11/attachments/5db2ada6-133f-44f4-8e92-d2b79d6783e7',
+                    },
+                  ],
+              },
+            },
+          ),
+        );
+      }
+    });
+    final service = SyncQueueService(store: store, dio: dio);
+    final repository = IncomingControlRepository(
+      dio,
+      syncQueueServiceFuture: Future.value(service),
+    );
+    await expectLater(
+      repository.create(
+        {
+          'project_id': 4,
+          'material_id': 1,
+          'source_type': 'direct',
+          'complete': true,
+          'document_quantity': 1000,
+          'presented_quantity': 1000,
+          'accepted_quantity': 900,
+          'pending_quantity': 100,
+          'quality_document_versions': [
+            {'document_id': 5, 'version_id': 6, 'coverage_confirmed': true},
+          ],
+          'permitted_work_type_ids': [7],
+        },
+        idempotencyKey: 'passport-one',
+        files: [upload],
+      ),
+      throwsA(isA<SyncQueuedException>()),
+    );
+    final queued = (await store.all()).single;
+    expect(queued.attachments.single.field, 'files[0][file]');
+    expect(queued.payload['files[0][kind]'], 'quality_document');
+    expect(queued.payload['files[0][coverage_batch_number]'], 'П-1');
+    expect(queued.payload['quality_document_versions[0][version_id]'], '6');
+    expect(queued.payload['permitted_work_type_ids[0]'], '7');
+    expect(queued.payload['complete'], '1');
+    fail = false;
+    final result = await service.retryQueuedOperations();
+    expect(requests, hasLength(2));
+    final replay = requests.last.data as FormData;
+    expect(replay.files.single.key, 'files[0][file]');
+    final first = requests.first.data as FormData;
+    final fields = Map.fromEntries(replay.fields);
+    expect(fields, Map.fromEntries(first.fields));
+    expect(fields, hasLength(replay.fields.length));
+    expect(fields, containsPair('presented_quantity', '1000'));
+    expect(fields, containsPair('accepted_quantity', '900'));
+    expect(fields, containsPair('pending_quantity', '100'));
+    expect(
+      fields,
+      containsPair('quality_document_versions[0][version_id]', '6'),
+    );
+    expect(fields, isNot(contains('quality_document_versions')));
+    expect(fields, isNot(contains('files')));
+    expect(requests.last.headers['Idempotency-Key'], 'passport-one');
+    if (confirmed) {
+      expect(result.successCount, 1);
+      expect(await store.all(), isEmpty);
+    } else {
+      expect(result.blockedCount, 1);
+      final retained = (await store.all()).single;
+      expect(retained.id, queued.id);
+      expect(retained.status, SyncOperationStatuses.conflict);
+      expect(retained.payload['idempotency_key'], 'passport-one');
+      expect(retained.attachments.single.path, file.path);
+      expect(await file.exists(), isTrue);
+    }
+  }
+
   test(
     'новый паспорт и количества переживают неизвестный исход без JSON/bracket коллизии',
-    () async {
-      final directory = await Directory.systemTemp.createTemp(
-        'most-incoming-test-',
-      );
-      addTearDown(() => directory.delete(recursive: true));
-      final file = await File(
-        '${directory.path}/passport.pdf',
-      ).writeAsString('passport-test');
-      final upload = IncomingControlUpload(
-        path: file.path,
-        kind: 'quality_document',
-        metadata: const {
-          'document_number': '12',
-          'document_date': '2026-11-03',
-          'issuer': 'Завод',
-          'coverage_batch_number': 'П-1',
-        },
-      );
-      final store = _Store();
-      var fail = true;
-      final requests = <RequestOptions>[];
-      final dio = _dio((options, handler) {
-        requests.add(options);
-        if (fail) {
-          handler.reject(
-            DioException(
-              requestOptions: options,
-              type: DioExceptionType.receiveTimeout,
-            ),
-          );
-        } else {
-          handler.resolve(
-            Response(
-              requestOptions: options,
-              statusCode: 201,
-              data: {'success': true, 'data': _row},
-            ),
-          );
-        }
-      });
-      final service = SyncQueueService(store: store, dio: dio);
-      final repository = IncomingControlRepository(
-        dio,
-        syncQueueServiceFuture: Future.value(service),
-      );
-      await expectLater(
-        repository.create(
-          {
-            'project_id': 4,
-            'complete': true,
-            'presented_quantity': 1000,
-            'quality_document_versions': [
-              {'document_id': 5, 'version_id': 6},
-            ],
-            'permitted_work_type_ids': [7],
-          },
-          idempotencyKey: 'passport-one',
-          files: [upload],
-        ),
-        throwsA(isA<SyncQueuedException>()),
-      );
-      final queued = (await store.all()).single;
-      expect(queued.attachments.single.field, 'files[0][file]');
-      expect(queued.payload['files[0][kind]'], 'quality_document');
-      expect(queued.payload['files[0][coverage_batch_number]'], 'П-1');
-      expect(queued.payload['quality_document_versions[0][version_id]'], '6');
-      expect(queued.payload['permitted_work_type_ids[0]'], '7');
-      expect(queued.payload['complete'], '1');
-      fail = false;
-      await service.retryQueuedOperations();
-      final replay = requests.last.data as FormData;
-      expect(replay.files.single.key, 'files[0][file]');
-      expect(Map.fromEntries(replay.fields)['presented_quantity'], '1000');
-      expect(requests.last.headers['Idempotency-Key'], 'passport-one');
-      expect(await store.all(), isEmpty);
-    },
+    () => replayPassport(confirmed: true),
+  );
+  test(
+    'повтор создания ВК без подтверждения паспорта сохраняет операцию для сверки',
+    () => replayPassport(confirmed: false),
   );
 
   test(

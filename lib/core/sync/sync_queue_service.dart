@@ -30,6 +30,8 @@ class SyncQueueMessages {
   static const waitingForPredecessor = 'Ждёт предыдущей операции.';
   static const attachmentUnavailable =
       'Не удалось открыть вложение. Прикрепите файл повторно.';
+  static const differentCommandForKey =
+      'Сохранённая операция с этим ключом содержит другие данные.';
 }
 
 class SyncQueuedException extends ApiException {
@@ -136,6 +138,7 @@ class SyncQueueService {
   final StreamController<int> _changes = StreamController<int>.broadcast();
   final _siteRequestAttachmentHistory =
       <int, ({String scope, SiteRequestAttachmentDelivery delivery})>{};
+  final _receiptValidationFailures = <int>{};
   var _changeVersion = 0;
   Future<SyncQueueProcessResult>? _processing;
 
@@ -219,6 +222,7 @@ class SyncQueueService {
 
   Future<void> _remove(int id) async {
     await _store.delete(id);
+    _receiptValidationFailures.remove(id);
     _changes.add(++_changeVersion);
   }
 
@@ -257,6 +261,7 @@ class SyncQueueService {
               endpoint: draft.endpoint,
               payload: {...draft.payload, 'queue_scope': scope},
               attachments: draft.attachments,
+              multipart: draft.multipart,
             );
     final (preparedDraft, stagedAttachments) = await _stageDraftAttachments(
       scopedDraft,
@@ -332,6 +337,12 @@ class SyncQueueService {
           earlier.endpoint == draft.endpoint &&
           earlier.method == draft.method &&
           earlier.payload['idempotency_key'] == key) {
+        if (draft.payload[syncQueueDurableCommandField] == true) {
+          await _ensureSameCommand(earlier, pending);
+          if (!_canStartPhoto(scope)) {
+            throw const ApiException(SyncQueueMessages.permissionDenied);
+          }
+        }
         if (earlier.status == SyncOperationStatuses.permissionDenied) {
           throw const ApiException(
             SyncQueueMessages.permissionDenied,
@@ -352,6 +363,48 @@ class SyncQueueService {
       queueId: operation.id,
       message: SyncQueueMessages.waitingForPredecessor,
     );
+  }
+
+  Future<void> _ensureSameCommand(
+    QueuedSyncOperation saved,
+    QueuedSyncOperation pending,
+  ) async {
+    String intent(QueuedSyncOperation operation) => _attachmentIntent(
+      operation.moduleSlug,
+      operation.operationType,
+      operation.method,
+      operation.endpoint,
+      operation.payload,
+    );
+    if (intent(saved) == intent(pending)) {
+      try {
+        if (pending.attachments.isEmpty && saved.attachments.isEmpty) return;
+        if (await _sameAttachmentContents(saved, pending)) return;
+      } on FileSystemException {
+        throw const ApiException(SyncQueueMessages.attachmentUnavailable);
+      }
+    }
+    throw const ApiException(
+      SyncQueueMessages.differentCommandForKey,
+      statusCode: 409,
+    );
+  }
+
+  Future<bool> _sameAttachmentContents(
+    QueuedSyncOperation saved,
+    QueuedSyncOperation pending,
+  ) async {
+    final before = await _attachmentFingerprint(
+      saved.attachments,
+      saved: saved,
+      includeFilenames: true,
+    );
+    final after = await _attachmentFingerprint(
+      pending.attachments,
+      saved: pending,
+      includeFilenames: true,
+    );
+    return before == after;
   }
 
   Future<void> ensureOperationTurn(int operationId) async {
@@ -518,7 +571,7 @@ class SyncQueueService {
         final encrypted = SyncAttachmentRef(
           field: attachment.field,
           path: await stageAttachment(attachment, ownerIdentity, context),
-          filename: attachment.filename,
+          filename: attachment.filename ?? _fileName(attachment.path),
           encrypted: true,
           context: context,
         );
@@ -538,6 +591,7 @@ class SyncQueueService {
         endpoint: draft.endpoint,
         payload: draft.payload,
         attachments: attachments,
+        multipart: draft.multipart,
       ),
       staged,
     );
@@ -658,6 +712,163 @@ class SyncQueueService {
   bool _canStartPhoto(String? scope) =>
       scope == currentScope && _attachmentContextAvailable?.call() != false;
 
+  Future<Response<dynamic>> sendCommandDraft(
+    SyncQueueDraft draft, {
+    String? expectedScope,
+  }) async {
+    final scope = expectedScope ?? currentScope;
+    final draftScope = draft.payload['queue_scope'];
+    if ((draftScope != null && draftScope != scope) || !_canStartPhoto(scope)) {
+      throw const ApiException(SyncQueueMessages.permissionDenied);
+    }
+    final command = SyncQueueDraft(
+      moduleSlug: draft.moduleSlug,
+      operationType: draft.operationType,
+      method: draft.method,
+      endpoint: draft.endpoint,
+      payload: {
+        ...jsonDecode(draft.encodePayload()) as Map<String, dynamic>,
+        if (scope != null) 'queue_scope': scope,
+        syncQueueDurableCommandField: true,
+      },
+      attachments: List.of(draft.attachments),
+      multipart: draft.multipart,
+    );
+    final pending = QueuedSyncOperation.fromDraft(command, createdAt: _now());
+    if (!hasConfirmedSyncIdempotencyContract(pending)) {
+      throw ArgumentError(
+        'Для команды должен быть подтверждён повтор с тем же ключом.',
+      );
+    }
+    if (command.attachments.any((file) => !file.encrypted) &&
+        (scope == null || scope.isEmpty || _stageQueuedAttachment == null)) {
+      throw const ApiException(SyncQueueMessages.attachmentUnavailable);
+    }
+    var processing = _processing;
+    while (processing != null) {
+      await processing;
+      processing = _processing;
+    }
+    if (!_canStartPhoto(scope)) {
+      throw const ApiException(SyncQueueMessages.permissionDenied);
+    }
+
+    final completion = Completer<SyncQueueProcessResult>();
+    _processing = completion.future;
+    _RetryOutcome? outcome;
+    try {
+      var operation = await _correctRejectedReceipt(pending, scope);
+      if (operation == null) {
+        await queueIfWaitingForPredecessor(command);
+        if (!_canStartPhoto(scope)) {
+          throw const ApiException(SyncQueueMessages.permissionDenied);
+        }
+        operation = await enqueue(command);
+      }
+      final operations =
+          requiresScope ? await forCurrentOwner() : await _store.all();
+      if (!_canStartPhoto(scope)) {
+        throw const ApiException(SyncQueueMessages.permissionDenied);
+      }
+      if (_waitsForPredecessor(operation, operations)) {
+        operation.lastBusinessError = SyncQueueMessages.waitingForPredecessor;
+        await _save(operation);
+      } else if (_onlineVerified?.call() != false) {
+        Response<dynamic>? accepted;
+        DioException? failure;
+        outcome = await _retryOperation(
+          operation,
+          verifiedScope: scope,
+          onAccepted: (response) => accepted = response,
+          onDioFailure: (error) => failure = error,
+        );
+        if (!_canStartPhoto(scope)) {
+          throw const ApiException(SyncQueueMessages.permissionDenied);
+        }
+        if (accepted != null) return accepted!;
+        final status = failure?.response?.statusCode;
+        if (status != null &&
+            status >= 400 &&
+            status < 500 &&
+            status != 401 &&
+            operation.status !=
+                SyncOperationStatuses.attachmentRouteUnavailable) {
+          throw failure!;
+        }
+      }
+      throw SyncQueuedException(
+        queueId: operation.id,
+        requiresReview: operation.status == SyncOperationStatuses.conflict,
+        message: operation.lastBusinessError,
+      );
+    } finally {
+      _processing = null;
+      completion.complete(_singleOutcome(outcome));
+    }
+  }
+
+  Future<QueuedSyncOperation?> _correctRejectedReceipt(
+    QueuedSyncOperation pending,
+    String? scope,
+  ) async {
+    final files = pending.attachments;
+    if (_receiptValidationFailures.isEmpty ||
+        scope == null ||
+        !isWarehouseReceipt(pending) ||
+        files.isEmpty ||
+        files.any((file) => file.encrypted)) {
+      return null;
+    }
+
+    final inputs = pending.payload;
+    final operations = await forCurrentOwner();
+    final saved =
+        operations.where((operation) {
+          return _receiptValidationFailures.contains(operation.id) &&
+              operation.status == SyncOperationStatuses.needsEdit &&
+              operation.attemptCount == 1 &&
+              isWarehouseReceipt(operation) &&
+              operation.payload['idempotency_key'] == inputs['idempotency_key'];
+        }).firstOrNull;
+    if (saved == null) return null;
+    if (!_canStartPhoto(scope)) {
+      throw const ApiException(SyncQueueMessages.permissionDenied);
+    }
+
+    final previous = saved.payload;
+    const identityFields = ['warehouse_id', 'project_id', 'material_id'];
+    if (previous['queue_scope'] != scope ||
+        identityFields.any((field) => previous[field] != inputs[field]) ||
+        saved.attachments.length != files.length ||
+        saved.attachments.any((file) => !file.encrypted) ||
+        !await _sameAttachmentContents(saved, pending)) {
+      throw const ApiException(
+        SyncQueueMessages.differentCommandForKey,
+        statusCode: 409,
+      );
+    }
+
+    await ensureOperationTurn(saved.id);
+    final current = await _store.get(saved.id);
+    if (!_canStartPhoto(scope) ||
+        current == null ||
+        current.status != SyncOperationStatuses.needsEdit ||
+        current.attemptCount != 1 ||
+        current.payloadJson != saved.payloadJson ||
+        current.attachmentsJson != saved.attachmentsJson) {
+      throw const ApiException(SyncQueueMessages.permissionDenied);
+    }
+    _receiptValidationFailures.remove(saved.id);
+    current
+      ..payloadJson = pending.payloadJson
+      ..status = SyncOperationStatuses.queued
+      ..attemptCount = 0
+      ..lastAttemptAt = null
+      ..nextAttemptAt = null
+      ..lastBusinessError = null;
+    return _save(current);
+  }
+
   Future<Response<dynamic>> sendAttachmentDraft(
     SyncQueueDraft draft, {
     String? expectedScope,
@@ -723,8 +934,7 @@ class SyncQueueService {
               final content = await _attachmentFingerprint(
                 candidate.attachments,
                 saved: candidate,
-                includeFilenames:
-                    warehouseMovementPhotoMovementId(candidate) != null,
+                includeFilenames: warehousePhotoTarget(candidate) != null,
               );
               same = 'staged:$content' == fingerprint;
             } on FileSystemException {
@@ -801,11 +1011,18 @@ class SyncQueueService {
         ownerDraft,
         createdAt: _now(),
       );
+      if (newUpload &&
+          warehousePhotoTarget(stagedOperation)?.requiresCapability == true &&
+          (!hasWarehousePhotoKey(stagedOperation) ||
+              scope == null ||
+              scope.isEmpty ||
+              ownerDraft.attachments.any((file) => !file.encrypted))) {
+        throw const ApiException(SyncQueueMessages.attachmentUnavailable);
+      }
       final fingerprint = await _attachmentFingerprint(
         ownerDraft.attachments,
         saved: stagedOperation,
-        includeFilenames:
-            warehouseMovementPhotoMovementId(stagedOperation) != null,
+        includeFilenames: warehousePhotoTarget(stagedOperation) != null,
       );
       final payload = {
         ...ownerDraft.payload,
@@ -908,10 +1125,12 @@ class SyncQueueService {
         ..remove('idempotency_key')
         ..remove('queue_scope')
         ..remove('queue_journal_id')
+        ..remove(syncQueueDurableCommandField)
         ..removeWhere((key, _) => syncQueueOrderMetadataFields.contains(key))
         ..remove(attachmentFingerprintField)
         ..remove(queuedAttachmentReplayField)
         ..remove(queuedWarehouseMovementPhotoReplayField)
+        ..remove(queuedWarehouseBalancePhotoReplayField)
         ..remove(queuedAttachmentVersionField),
     ),
   ]);
@@ -969,7 +1188,9 @@ class SyncQueueService {
                 for (var index = 0; index < attachments.length; index++)
                   [
                     attachments[index].field,
-                    if (includeFilenames) attachments[index].filename,
+                    if (includeFilenames)
+                      attachments[index].filename ??
+                          _fileName(attachments[index].path),
                     hashes[index],
                   ],
               ]),
@@ -1228,11 +1449,18 @@ class SyncQueueService {
     QueuedSyncOperation operation, {
     required String? verifiedScope,
     void Function(Response<dynamic>)? onAccepted,
+    void Function(DioException)? onDioFailure,
     bool Function()? canRetry,
   }) async {
     if (canRetry?.call() == false) return _RetryOutcome.blocked;
     final photo = isFieldAttachment(operation);
-    if (photo && !_canStartPhoto(verifiedScope)) return _RetryOutcome.blocked;
+    final durable = operation.payload[syncQueueDurableCommandField] == true;
+    final receipt = isWarehouseReceipt(operation);
+    final receiptWithPhotos = hasWarehouseReceiptPhotos(operation);
+    final scopedDispatch = photo || durable;
+    if (scopedDispatch && !_canStartPhoto(verifiedScope)) {
+      return _RetryOutcome.blocked;
+    }
     final operationScope = operation.payload['queue_scope']?.toString();
     if (requiresScope && verifiedScope != currentScope) {
       operation
@@ -1263,9 +1491,34 @@ class SyncQueueService {
       await _save(operation);
       return _RetryOutcome.blocked;
     }
+    if (receiptWithPhotos) {
+      if (!durable && operation.attemptCount > 0) {
+        return _markWarehousePhotoForReview(operation);
+      }
+      if (!hasWarehouseReceiptReplayKey(operation) ||
+          operation.attachments.any((file) => !file.encrypted)) {
+        operation
+          ..status = SyncOperationStatuses.needsEdit
+          ..nextAttemptAt = null
+          ..lastBusinessError = SyncQueueMessages.attachmentUnavailable;
+        await _save(operation);
+        return _RetryOutcome.blocked;
+      }
+      if (!durable) {
+        operation.payloadJson = jsonEncode({
+          ...operation.payload,
+          syncQueueDurableCommandField: true,
+        });
+      }
+    }
     final attachmentReplay = hasStandaloneAttachmentReplay(operation);
+    final warehouseTarget = warehousePhotoTarget(operation);
+    final warehousePhoto = warehouseTarget != null;
     if (!attachmentReplay &&
-        (operation.status == SyncOperationStatuses.attachmentRouteUnavailable ||
+        ((warehouseTarget == null &&
+                !receiptWithPhotos &&
+                operation.status ==
+                    SyncOperationStatuses.attachmentRouteUnavailable) ||
             operation.payload.containsKey(queuedAttachmentReplayField))) {
       operation
         ..status = SyncOperationStatuses.conflict
@@ -1274,10 +1527,10 @@ class SyncQueueService {
       await _save(operation);
       return _RetryOutcome.blocked;
     }
-    final movementPhoto = warehouseMovementPhotoMovementId(operation) != null;
-    if (movementPhoto) {
-      final outcome = await _prepareWarehouseMovementPhoto(
+    if (warehouseTarget != null) {
+      final outcome = await _prepareWarehousePhoto(
         operation,
+        warehouseTarget,
         verifiedScope,
         canRetry,
       );
@@ -1287,9 +1540,9 @@ class SyncQueueService {
       }
     }
     final warehousePhotoReplayRoute =
-        movementPhoto &&
-        operation.payload[queuedWarehouseMovementPhotoReplayField] ==
-            warehouseMovementPhotoCapability;
+        warehouseTarget != null &&
+        operation.payload[warehouseTarget.replayField] ==
+            warehousePhotoCapability;
     final previousAttempt = (
       status: operation.status,
       count: operation.attemptCount,
@@ -1325,13 +1578,14 @@ class SyncQueueService {
         operation,
         temporaryAttachments,
         onAttachmentHash:
-            movementPhoto ||
-                    operation.operationType == 'attach_incoming_control'
+            warehousePhoto ||
+                    receipt ||
+                    (photo && operation.moduleSlug == 'quality_control')
                 ? sentAttachmentHashes.add
                 : null,
       );
       final stagedFingerprint = operation.payload[attachmentFingerprintField];
-      if (movementPhoto && stagedFingerprint is String) {
+      if (warehousePhoto && stagedFingerprint is String) {
         final fingerprint = _fingerprintForHashes(
           operation.attachments,
           sentAttachmentHashes,
@@ -1357,26 +1611,27 @@ class SyncQueueService {
         await _save(operation);
         return _RetryOutcome.blocked;
       }
-      if (photo && !_canStartPhoto(verifiedScope)) {
+      if (scopedDispatch && !_canStartPhoto(verifiedScope)) {
         operation.status = SyncOperationStatuses.queued;
         await _save(operation);
         return _RetryOutcome.blocked;
       }
       final response = await _dio.request<dynamic>(
-        attachmentReplay || warehousePhotoReplayRoute
+        attachmentReplay || warehousePhotoReplayRoute || receiptWithPhotos
             ? '${operation.endpoint}/idempotent'
             : operation.endpoint,
         data: requestData,
         options: Options(
           method: operation.method,
-          followRedirects: photo || siteRequest ? false : null,
+          followRedirects: scopedDispatch || siteRequest ? false : null,
           extra:
               verifiedScope == null
                   ? null
                   : {
-                    if (photo) attachmentScopeExtra: verifiedScope,
+                    if (photo && !durable) attachmentScopeExtra: verifiedScope,
                     if (siteRequest)
                       siteRequestCreationScopeExtra: verifiedScope,
+                    if (durable) durableCommandScopeExtra: verifiedScope,
                   },
           headers: {
             if (idempotencyKey != null && idempotencyKey.isNotEmpty)
@@ -1385,9 +1640,9 @@ class SyncQueueService {
         ),
       );
       if ((requiresScope && verifiedScope != currentScope) ||
-          (movementPhoto && !_canStartPhoto(verifiedScope))) {
+          ((warehousePhoto || durable) && !_canStartPhoto(verifiedScope))) {
         final ambiguousUpload =
-            movementPhoto || isStandaloneAttachmentUpload(operation);
+            warehousePhoto || isStandaloneAttachmentUpload(operation);
         operation
           ..status =
               ambiguousUpload
@@ -1400,14 +1655,25 @@ class SyncQueueService {
         await _save(operation);
         return _RetryOutcome.blocked;
       }
-      if (photo &&
-          !confirmsFieldAttachment(
-            operation,
-            response.statusCode,
-            response.data,
-            sentAttachmentHash: sentAttachmentHashes.singleOrNull,
-            sentAttachmentHashes: sentAttachmentHashes,
-          )) {
+      final missingProof =
+          receipt && (photo || durable)
+              ? !confirmsWarehouseReceipt(
+                operation,
+                response.statusCode,
+                response.data,
+                sentAttachmentHashes,
+              )
+              : photo &&
+                  !confirmsFieldAttachment(
+                    operation,
+                    response.statusCode,
+                    response.data,
+                    sentAttachmentHash: sentAttachmentHashes.singleOrNull,
+                    sentAttachmentHashes: sentAttachmentHashes,
+                  );
+      final body = response.data;
+      if (missingProof ||
+          (durable && body is Map && body['success'] == false)) {
         operation
           ..status = SyncOperationStatuses.conflict
           ..lastBusinessError = SyncQueueMessages.unknownOutcome;
@@ -1452,27 +1718,29 @@ class SyncQueueService {
       onAccepted?.call(response);
       return _RetryOutcome.success;
     } on DioException catch (error) {
+      onDioFailure?.call(error);
       final statusCode = error.response?.statusCode;
       if (warehousePhotoReplayRoute &&
           (statusCode == 404 || statusCode == 405)) {
+        if (warehouseTarget.requiresCapability) {
+          return await _markAttachmentRouteUnavailable(operation);
+        }
         return await _markWarehousePhotoForReview(operation);
       }
-      if (movementPhoto &&
-          !hasWarehouseMovementPhotoReplay(operation) &&
+      if (warehousePhoto &&
+          !hasWarehousePhotoReplay(operation) &&
           (error.type == DioExceptionType.cancel ||
               _isNetworkError(error) ||
               _isServerError(statusCode))) {
         return await _markWarehousePhotoForReview(operation);
       }
       if (attachmentReplay && (statusCode == 404 || statusCode == 405)) {
-        operation
-          ..status = SyncOperationStatuses.attachmentRouteUnavailable
-          ..nextAttemptAt = null
-          ..lastBusinessError = SyncQueueMessages.attachmentRouteUnavailable;
-        await _save(operation);
-        return _RetryOutcome.blocked;
+        return await _markAttachmentRouteUnavailable(operation);
       }
-      if ((photo || siteRequest) &&
+      if (receiptWithPhotos && (statusCode == 404 || statusCode == 405)) {
+        return await _markAttachmentRouteUnavailable(operation);
+      }
+      if ((scopedDispatch || siteRequest) &&
           (error.type == DioExceptionType.cancel || statusCode == 401)) {
         operation
           ..status = SyncOperationStatuses.queued
@@ -1488,7 +1756,25 @@ class SyncQueueService {
         await _deleteOperation(operation.id);
         return _RetryOutcome.success;
       }
+      if (statusCode == 422 &&
+          durable &&
+          onDioFailure != null &&
+          previousAttempt.count == 0 &&
+          operation.attachments.isEmpty) {
+        await _remove(operation.id);
+        return _RetryOutcome.blocked;
+      }
       await _recordRetryFailure(operation, error);
+      if (receipt &&
+          durable &&
+          onDioFailure != null &&
+          previousAttempt.count == 0 &&
+          operation.attachments.isNotEmpty &&
+          verifiedScope != null &&
+          _canStartPhoto(verifiedScope) &&
+          _isReceiptValidationRejection(error)) {
+        _receiptValidationFailures.add(operation.id);
+      }
 
       if (operation.status == SyncOperationStatuses.queued) {
         return _RetryOutcome.retry;
@@ -1496,7 +1782,7 @@ class SyncQueueService {
 
       return _RetryOutcome.blocked;
     } on FormatException catch (error) {
-      if (movementPhoto && previousAttempt.count > 0) {
+      if (warehousePhoto && previousAttempt.count > 0) {
         return await _markWarehousePhotoForReview(operation);
       }
       operation
@@ -1505,7 +1791,7 @@ class SyncQueueService {
       await _save(operation);
       return _RetryOutcome.blocked;
     } on FileSystemException {
-      if (movementPhoto && previousAttempt.count > 0) {
+      if (warehousePhoto && previousAttempt.count > 0) {
         return await _markWarehousePhotoForReview(operation);
       }
       operation
@@ -1518,18 +1804,23 @@ class SyncQueueService {
     }
   }
 
-  Future<_RetryOutcome?> _prepareWarehouseMovementPhoto(
+  Future<_RetryOutcome?> _prepareWarehousePhoto(
     QueuedSyncOperation operation,
+    WarehousePhotoTarget target,
     String? scope,
     bool Function()? canRetry,
   ) async {
     final previouslySent =
         operation.attemptCount > 0 ||
         operation.status == SyncOperationStatuses.sending;
-    if (previouslySent && !hasWarehouseMovementPhotoReplay(operation)) {
+    if (previouslySent && !hasWarehousePhotoReplay(operation)) {
       return _markWarehousePhotoForReview(operation);
     }
-    if (!hasWarehouseMovementPhotoKey(operation)) return null;
+    if (!hasWarehousePhotoKey(operation)) {
+      return target.requiresCapability
+          ? await _markWarehousePhotoForReview(operation)
+          : null;
+    }
 
     try {
       final response = await _dio.get<dynamic>(
@@ -1554,15 +1845,17 @@ class SyncQueueService {
           SyncQueueMessages.serverFailure,
         );
       }
-      if (response
-              .headers[warehouseMovementPhotoCapabilityHeader]
-              ?.singleOrNull ==
-          warehouseMovementPhotoCapability) {
+      if (response.headers[target.capabilityHeader]?.singleOrNull ==
+          warehousePhotoCapability) {
         operation.payloadJson = jsonEncode({
           ...operation.payload,
-          queuedWarehouseMovementPhotoReplayField:
-              warehouseMovementPhotoCapability,
+          target.replayField: warehousePhotoCapability,
         });
+        if (target.requiresCapability && !hasWarehousePhotoReplay(operation)) {
+          return _markWarehousePhotoForReview(operation);
+        }
+      } else if (target.requiresCapability) {
+        return _markAttachmentRouteUnavailable(operation);
       } else if (previouslySent) {
         return _markWarehousePhotoForReview(operation);
       }
@@ -1572,6 +1865,10 @@ class SyncQueueService {
         return _RetryOutcome.blocked;
       }
       final statusCode = error.response?.statusCode;
+      if (target.requiresCapability &&
+          (statusCode == 404 || statusCode == 405)) {
+        return _markAttachmentRouteUnavailable(operation);
+      }
       if (_isNetworkError(error) ||
           _isServerError(statusCode) ||
           statusCode == 401 ||
@@ -1610,6 +1907,17 @@ class SyncQueueService {
       ..status = SyncOperationStatuses.conflict
       ..nextAttemptAt = null
       ..lastBusinessError = SyncQueueMessages.unknownOutcome;
+    await _save(operation);
+    return _RetryOutcome.blocked;
+  }
+
+  Future<_RetryOutcome> _markAttachmentRouteUnavailable(
+    QueuedSyncOperation operation,
+  ) async {
+    operation
+      ..status = SyncOperationStatuses.attachmentRouteUnavailable
+      ..nextAttemptAt = null
+      ..lastBusinessError = SyncQueueMessages.attachmentRouteUnavailable;
     await _save(operation);
     return _RetryOutcome.blocked;
   }
@@ -1757,6 +2065,31 @@ class SyncQueueService {
     await _save(operation);
   }
 
+  bool _isReceiptValidationRejection(DioException error) {
+    final response = error.response;
+    if (response?.statusCode != 422 ||
+        error.requestOptions.extra['auth_retry'] == true) {
+      return false;
+    }
+    final body = response?.data;
+    if (body case {
+      'success': false,
+      'data': null,
+      'code': 'http_422',
+      'errors': final Map errors,
+    }) {
+      return errors.isNotEmpty &&
+          errors.entries.every(
+            (entry) =>
+                entry.key is String &&
+                entry.value is List &&
+                (entry.value as List).isNotEmpty &&
+                (entry.value as List).every((message) => message is String),
+          );
+    }
+    return false;
+  }
+
   void _recordInitialFailure(
     QueuedSyncOperation operation,
     DioException error, {
@@ -1833,6 +2166,8 @@ class SyncQueueService {
                 operation.operationType == 'resolve_defect'
             ? Map<String, dynamic>.from(operation.payload)
             : operation.payload;
+    final multipart = payload.remove(syncQueueMultipartField) == true;
+    payload.remove(syncQueueDurableCommandField);
     payload.remove('queue_scope');
     payload.remove('queue_owner_identity');
     payload.remove('queue_session_id');
@@ -1843,6 +2178,7 @@ class SyncQueueService {
     payload.remove(attachmentFingerprintField);
     payload.remove(queuedAttachmentReplayField);
     payload.remove(queuedWarehouseMovementPhotoReplayField);
+    payload.remove(queuedWarehouseBalancePhotoReplayField);
     payload.remove(queuedAttachmentVersionField);
     payload.remove('queue_journal_id');
     payload.removeWhere((key, _) => syncQueueOrderMetadataFields.contains(key));
@@ -1885,7 +2221,7 @@ class SyncQueueService {
     if (isStandaloneAttachmentUpload(operation)) {
       payload.remove('idempotency_key');
     }
-    if (attachments.isEmpty) {
+    if (attachments.isEmpty && !multipart) {
       return payload;
     }
 

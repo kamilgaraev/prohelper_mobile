@@ -20,6 +20,7 @@ import '../../quality_control/data/incoming_control_draft_store.dart';
 import '../../quality_control/domain/incoming_control_provider.dart';
 import '../../quality_control/presentation/incoming_control_fields.dart';
 import '../data/procurement_model.dart';
+import '../data/procurement_repository.dart';
 import '../domain/procurement_provider.dart';
 import 'purchase_request_form_screen.dart';
 import 'procurement_purchase_request_detail_screen.dart';
@@ -1379,7 +1380,7 @@ class _ReceiveMaterialsSheetState
   final _controlKeys = <int, GlobalKey<IncomingControlFieldsState>>{};
   final _controlOperationKeys = <int, String>{};
   final _selectedControlItems = <int>{};
-  String _operationKey = newIncomingControlOperationKey();
+  String _operationKey = newProcurementReceiptIdempotencyKey();
   late final String? _ownerScope;
 
   int? _warehouseId;

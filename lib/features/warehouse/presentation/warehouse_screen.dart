@@ -406,6 +406,7 @@ class _WarehouseScreenState extends ConsumerState<WarehouseScreen> {
     BuildContext context,
     WarehouseCardModel warehouse,
   ) async {
+    final ownerScope = attachmentScopeForAuth(ref.read(authProvider));
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -413,6 +414,7 @@ class _WarehouseScreenState extends ConsumerState<WarehouseScreen> {
       builder:
           (_) => _WarehouseBalancesSheet(
             warehouse: warehouse,
+            photoOwnerScope: ownerScope,
             canReceiveMaterials: _canReceiveMaterials(),
             onReceiptRequested: () async {
               Navigator.of(context).pop();
@@ -484,7 +486,7 @@ class _WarehouseScreenState extends ConsumerState<WarehouseScreen> {
       useSafeArea: true,
       builder:
           (_) => _WarehousePhotoGallerySheet(
-            movementOwnerScope: ownerScope,
+            ownerScope: ownerScope,
             title: movement.materialName ?? 'Материал не указан',
             subtitle: movement.documentNumber ?? movement.movementTypeLabel,
             initialPhotos: movement.photoGallery,
@@ -1335,11 +1337,13 @@ class _WarehouseWriteOffResult {
 class _WarehouseBalancesSheet extends ConsumerStatefulWidget {
   const _WarehouseBalancesSheet({
     required this.warehouse,
+    required this.photoOwnerScope,
     required this.canReceiveMaterials,
     required this.onReceiptRequested,
   });
 
   final WarehouseCardModel warehouse;
+  final String? photoOwnerScope;
   final bool canReceiveMaterials;
   final Future<void> Function() onReceiptRequested;
 
@@ -1576,12 +1580,21 @@ class _WarehouseBalancesSheetState
                                 : null,
                         showWriteOff: canWriteOff,
                         onOpenGallery: () async {
+                          final ownerScope = widget.photoOwnerScope;
+                          if (ownerScope == null ||
+                              attachmentScopeForAuth(ref.read(authProvider)) !=
+                                  ownerScope ||
+                              ref.read(authOrganizationSwitchCountProvider) !=
+                                  0) {
+                            return;
+                          }
                           await showModalBottomSheet<void>(
                             context: context,
                             isScrollControlled: true,
                             useSafeArea: true,
                             builder:
                                 (_) => _WarehousePhotoGallerySheet(
+                                  ownerScope: ownerScope,
                                   title: balance.materialName,
                                   subtitle: balance.warehouseName,
                                   initialPhotos: balance.effectivePhotoGallery,
@@ -1606,7 +1619,11 @@ class _WarehouseBalancesSheetState
                                 ),
                           );
 
-                          await _refreshBalances();
+                          if (mounted &&
+                              attachmentScopeForAuth(ref.read(authProvider)) ==
+                                  ownerScope) {
+                            await _refreshBalances();
+                          }
                         },
                       );
                     },
@@ -1766,7 +1783,7 @@ class _BalanceCard extends StatelessWidget {
 
 class _WarehousePhotoGallerySheet extends ConsumerStatefulWidget {
   const _WarehousePhotoGallerySheet({
-    this.movementOwnerScope,
+    required this.ownerScope,
     required this.title,
     required this.subtitle,
     required this.initialPhotos,
@@ -1774,7 +1791,7 @@ class _WarehousePhotoGallerySheet extends ConsumerStatefulWidget {
     required this.onDelete,
   });
 
-  final String? movementOwnerScope;
+  final String ownerScope;
   final String title;
   final String subtitle;
   final List<WarehousePhotoModel> initialPhotos;
@@ -1800,28 +1817,25 @@ class _WarehousePhotoGallerySheetState
   @override
   void initState() {
     super.initState();
-    final ownerScope = widget.movementOwnerScope;
-    if (ownerScope != null) {
-      _ownerChanged =
-          attachmentScopeForAuth(ref.read(authProvider)) != ownerScope;
-      ref.listenManual(authProvider.select(attachmentScopeForAuth), (_, next) {
-        if (next != ownerScope) {
-          setState(() {
-            _ownerChanged = true;
-            _photos = [];
-          });
-        }
-      });
-    }
+    final ownerScope = widget.ownerScope;
+    _ownerChanged =
+        attachmentScopeForAuth(ref.read(authProvider)) != ownerScope;
     _photos = _ownerChanged ? [] : List.of(widget.initialPhotos);
+    ref.listenManual(authProvider.select(attachmentScopeForAuth), (_, next) {
+      if (next != ownerScope) {
+        setState(() {
+          _ownerChanged = true;
+          _photos = [];
+        });
+      }
+    });
   }
 
   bool get _hasGalleryContext {
     if (!mounted || _ownerChanged) return false;
-    final ownerScope = widget.movementOwnerScope;
-    return ownerScope == null ||
-        (attachmentScopeForAuth(ref.read(authProvider)) == ownerScope &&
-            ref.read(authOrganizationSwitchCountProvider) == 0);
+    return attachmentScopeForAuth(ref.read(authProvider)) ==
+            widget.ownerScope &&
+        ref.read(authOrganizationSwitchCountProvider) == 0;
   }
 
   @override
@@ -1992,13 +2006,11 @@ class _WarehousePhotoGallerySheetState
       if (_hasGalleryContext) {
         setState(() {
           _photos =
-              widget.movementOwnerScope == null
-                  ? uploaded
-                  : {
-                    for (final photo in _photos) photo.id: photo,
-                    for (final photo in uploaded)
-                      if (!_deletedPhotoIds.contains(photo.id)) photo.id: photo,
-                  }.values.toList();
+              {
+                for (final photo in _photos) photo.id: photo,
+                for (final photo in uploaded)
+                  if (!_deletedPhotoIds.contains(photo.id)) photo.id: photo,
+              }.values.toList();
         });
       }
     } on SyncQueuedException catch (error) {
@@ -2052,7 +2064,7 @@ class _WarehousePhotoGallerySheetState
 
   Future<void> _openViewer(int initialIndex) async {
     if (!_hasGalleryContext || _isDeleting) return;
-    final ownerScope = widget.movementOwnerScope;
+    final ownerScope = widget.ownerScope;
     final title = widget.title;
     final photos = _photos;
     await showDialog<void>(
@@ -2060,10 +2072,9 @@ class _WarehousePhotoGallerySheetState
       builder:
           (context) => Consumer(
             builder: (context, ref, _) {
-              if (ownerScope != null &&
-                  (ref.watch(authProvider.select(attachmentScopeForAuth)) !=
-                          ownerScope ||
-                      _ownerChanged)) {
+              if (ref.watch(authProvider.select(attachmentScopeForAuth)) !=
+                      ownerScope ||
+                  _ownerChanged) {
                 return const SizedBox.shrink();
               }
               return Dialog.fullscreen(

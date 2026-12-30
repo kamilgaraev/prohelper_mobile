@@ -3,9 +3,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:isar/isar.dart';
+import 'package:prohelpers_mobile/core/sync/field_attachment_contract.dart';
 import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_draft.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
@@ -176,37 +178,49 @@ void main() {
     },
   );
 
-  test(
-    'manual receipt sends the same idempotency key in body and header',
-    () async {
-      late RequestOptions request;
-      final dio = Dio(BaseOptions(baseUrl: 'https://api.example.test'));
-      dio.httpClientAdapter = _JsonAdapter((options) {
-        request = options;
-        return const <String, dynamic>{
-          'success': true,
-          'data': <String, dynamic>{'movement_id': 101},
-        };
-      });
+  for (final linked in [false, true]) {
+    test(
+      'manual receipt without files uses multipart with queue linked: $linked',
+      () async {
+        late RequestOptions request;
+        final store = _MemorySyncQueueStore();
+        final dio = Dio(BaseOptions(baseUrl: 'https://api.example.test'));
+        dio.httpClientAdapter = _JsonAdapter((options) {
+          request = options;
+          return const <String, dynamic>{
+            'success': true,
+            'data': <String, dynamic>{'movement_id': 101},
+          };
+        });
+        final queue = linked ? SyncQueueService(store: store, dio: dio) : null;
 
-      await WarehouseRepository(dio).createReceipt(
-        const WarehouseReceiptPayload(
-          warehouseId: 10,
-          materialId: 20,
-          quantity: 2.5,
-          price: 150,
-          photos: <String>[],
-        ),
-      );
+        await WarehouseRepository(
+          dio,
+          syncQueueServiceFuture: queue == null ? null : Future.value(queue),
+        ).createReceipt(
+          const WarehouseReceiptPayload(
+            warehouseId: 10,
+            materialId: 20,
+            quantity: 2.5,
+            price: 150,
+            idempotencyKey: '',
+            incomingControl: {'notes': 'Проверено'},
+            metadata: {'invoice': 25},
+            photos: <String>[],
+          ),
+        );
 
-      final formData = request.data as FormData;
-      final fields = <String, String>{
-        for (final field in formData.fields) field.key: field.value,
-      };
-      expect(fields['idempotency_key'], matches(RegExp(r'^[0-9a-f-]{36}$')));
-      expect(request.headers['Idempotency-Key'], fields['idempotency_key']);
-    },
-  );
+        final formData = request.data as FormData;
+        final fields = Map.fromEntries(formData.fields);
+        expect(fields['metadata'], '{"invoice":25}');
+        expect(fields['incoming_control'], '{"notes":"Проверено"}');
+        expect(fields['idempotency_key'], matches(RegExp(r'^[0-9a-f-]{36}$')));
+        expect(request.headers['Idempotency-Key'], fields['idempotency_key']);
+        expect(request.path, '/warehouse/operations/receipt');
+        expect(await store.all(), isEmpty);
+      },
+    );
+  }
 
   test('related warehouse POSTs wait and replay with staged files', () async {
     final directory = await Directory.systemTemp.createTemp('warehouse-queue-');
@@ -222,15 +236,46 @@ void main() {
     final document = await File(
       '${directory.path}/certificate.pdf',
     ).writeAsString('certificate');
+    const receiptKey = '1c2a442a675f43fea361b2e082acac10';
     final requests = <RequestOptions>[];
+    final photoHash = sha256.convert(utf8.encode('photo')).toString();
     final dio = Dio(BaseOptions(baseUrl: 'https://api.example.test'))
       ..httpClientAdapter = _JsonAdapter((request) {
         requests.add(request);
-        return const {
+        return {
           'success': true,
-          'data': {'movement_id': 101},
+          'data': switch (request.path) {
+            '/warehouse/operations/transfer' => {
+              'movement_out': {'id': 100},
+              'movement_in': {'id': 101},
+              'avg_price': 150,
+            },
+            '/warehouse/operations/receipt/idempotent' => {
+              'movement_id': 103,
+              'incoming_control_id': 44,
+              'photo_gallery': [
+                {
+                  'id': 201,
+                  'movement_id': 103,
+                  'url': 'https://api.example.test/photo/201',
+                  'sha256': photoHash,
+                },
+              ],
+            },
+            '/warehouse/balances/10/20/photos' => [],
+            '/warehouse/balances/10/20/photos/idempotent' => [
+              {
+                'id': 202,
+                'warehouse_id': 10,
+                'material_id': 20,
+                'url': 'https://api.example.test/photo/202',
+                'sha256': photoHash,
+              },
+            ],
+            _ => {'movement_id': 102},
+          },
         };
-      });
+      }, advertisesBalancePhotoReplay: true);
     final store = _MemorySyncQueueStore();
     var fileIndex = 0;
     final queue = SyncQueueService(
@@ -282,7 +327,7 @@ void main() {
           materialId: 20,
           quantity: 2,
           price: 150,
-          idempotencyKey: 'queued-receipt',
+          idempotencyKey: receiptKey,
           photos: [photo.path],
           incomingControl: const {'notes': 'Проверено'},
           incomingControlFiles: [
@@ -312,7 +357,7 @@ void main() {
     final upload = operations.singleWhere(
       (operation) => operation.operationType == 'upload_photos',
     );
-    expect(receipt.payload['idempotency_key'], 'queued-receipt');
+    expect(receipt.payload['idempotency_key'], receiptKey);
     expect(receipt.attachments, hasLength(2));
     expect(upload.attachments, hasLength(1));
     for (final operation in [receipt, upload]) {
@@ -325,18 +370,19 @@ void main() {
     await document.delete();
 
     expect((await queue.retryQueuedOperations()).successCount, 4);
-    expect(requests.map((request) => request.path), [
-      '/warehouse/operations/transfer',
-      '/warehouse/operations/write-off',
-      '/warehouse/operations/receipt',
-      '/warehouse/balances/10/20/photos',
+    expect(requests.map((request) => (request.method, request.path)), [
+      ('POST', '/warehouse/operations/transfer'),
+      ('POST', '/warehouse/operations/write-off'),
+      ('POST', '/warehouse/operations/receipt/idempotent'),
+      ('GET', '/warehouse/balances/10/20/photos'),
+      ('POST', '/warehouse/balances/10/20/photos/idempotent'),
     ]);
     expect(
       requests[1].headers['Idempotency-Key'],
       writeOff.payload['idempotency_key'],
     );
     expect(requests[1].data, containsPair('reason', 'Повреждение'));
-    expect(requests[2].headers['Idempotency-Key'], 'queued-receipt');
+    expect(requests[2].headers['Idempotency-Key'], receiptKey);
     final receiptForm = requests[2].data as FormData;
     expect(
       Map.fromEntries(receiptForm.fields),
@@ -346,7 +392,16 @@ void main() {
       ('photos[]', 'receipt.jpg'),
       ('incoming_control[files][0][file]', 'certificate.pdf'),
     ]);
-    final uploadForm = requests[3].data as FormData;
+    final uploadRequest = requests[4];
+    final uploadForm = uploadRequest.data as FormData;
+    expect(
+      uploadRequest.headers['Idempotency-Key'],
+      upload.payload['idempotency_key'],
+    );
+    expect(
+      Map.fromEntries(uploadForm.fields)['idempotency_key'],
+      upload.payload['idempotency_key'],
+    );
     expect(uploadForm.files.single.key, 'photos[]');
     expect(uploadForm.files.single.value.filename, 'receipt.jpg');
     expect(await store.all(), isEmpty);
@@ -423,9 +478,10 @@ void main() {
 }
 
 class _JsonAdapter implements HttpClientAdapter {
-  _JsonAdapter(this.handler);
+  _JsonAdapter(this.handler, {this.advertisesBalancePhotoReplay = false});
 
   final Map<String, dynamic> Function(RequestOptions options) handler;
+  final bool advertisesBalancePhotoReplay;
 
   @override
   void close({bool force = false}) {}
@@ -441,6 +497,8 @@ class _JsonAdapter implements HttpClientAdapter {
       200,
       headers: {
         Headers.contentTypeHeader: [Headers.jsonContentType],
+        if (advertisesBalancePhotoReplay && options.method == 'GET')
+          warehouseBalancePhotoCapabilityHeader: ['v1'],
       },
     );
   }

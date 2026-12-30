@@ -40,9 +40,7 @@ class MachinerySyncStatusPanel extends ConsumerWidget {
                     ),
                   ),
                 ),
-            if (operations.any(
-              (operation) => operation.status == SyncOperationStatuses.queued,
-            ))
+            if (operations.any(canRetryMachineryOperation))
               SizedBox(
                 width: double.infinity,
                 child: OutlinedButton.icon(
@@ -61,7 +59,7 @@ class MachinerySyncStatusPanel extends ConsumerWidget {
                   operation.status == SyncOperationStatuses.conflict,
             ))
               const Text(
-                'Отклонённые сервером операции не повторяются автоматически. Исправьте данные и отправьте заново.',
+                'Операции с отказом или конфликтом сохранены для проверки.',
               ),
           ],
         ),
@@ -88,6 +86,7 @@ class MachinerySyncStatusPanel extends ConsumerWidget {
   static String _operationLabel(QueuedSyncOperation operation) =>
       switch (operation.operationType) {
         'start_shift' => 'Начало смены',
+        'create_shift_report' => 'Создание сменного рапорта',
         'finish_shift' => 'Завершение смены',
         'submit_shift' => 'Отправка рапорта',
         'record_downtime' => 'Простой',

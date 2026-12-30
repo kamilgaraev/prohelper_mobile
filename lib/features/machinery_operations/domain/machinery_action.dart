@@ -2,17 +2,21 @@ import 'dart:math';
 
 sealed class MachineryAction {
   MachineryAction(this.assetId, {String? idempotencyKey})
-    : idempotencyKey = idempotencyKey ?? _newIdempotencyKey(assetId);
+    : idempotencyKey =
+          idempotencyKey == null || idempotencyKey.trim().isEmpty
+              ? newIdempotencyKey(assetId)
+              : idempotencyKey;
 
   final int assetId;
   final String idempotencyKey;
 
+  int? get projectId => null;
   String get operationType;
   String get method => 'POST';
   String get endpoint;
   Map<String, dynamic> get payload;
 
-  static String _newIdempotencyKey(int assetId) {
+  static String newIdempotencyKey(int assetId) {
     final now = DateTime.now().microsecondsSinceEpoch;
     final entropy = Random.secure().nextInt(0x7fffffff);
     return 'machinery-$assetId-$now-$entropy';
@@ -31,6 +35,7 @@ final class StartShiftAction extends MachineryAction {
   });
 
   final int assignmentId;
+  @override
   final int projectId;
   final double meterStart;
   final Map<String, dynamic> preShiftInspection;
@@ -70,6 +75,7 @@ final class FinishShiftAction extends MachineryAction {
   });
 
   final int shiftId;
+  @override
   final int? projectId;
   final double actualHours;
   final double fuelConsumed;
@@ -103,6 +109,7 @@ final class SubmitShiftAction extends MachineryAction {
   });
 
   final int shiftId;
+  @override
   final int? projectId;
 
   @override
@@ -127,6 +134,7 @@ final class RecordDowntimeAction extends MachineryAction {
     super.idempotencyKey,
   });
 
+  @override
   final int projectId;
   final int shiftId;
   final String reasonCode;
@@ -167,6 +175,7 @@ final class RecordFuelAction extends MachineryAction {
     super.idempotencyKey,
   });
 
+  @override
   final int projectId;
   final int shiftId;
   final int warehouseId;
@@ -208,6 +217,7 @@ final class CompleteMaintenanceAction extends MachineryAction {
   });
 
   final int orderId;
+  @override
   final int? projectId;
   final String? completionComment;
 

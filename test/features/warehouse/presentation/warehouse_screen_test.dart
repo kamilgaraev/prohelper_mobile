@@ -39,6 +39,17 @@ class _FakeWarehouseRepository extends WarehouseRepository {
   final List<String> balanceSearches = [];
   final List<(int, int)> deletedMovementPhotos = [];
   Completer<List<WarehousePhotoModel>>? movementPhotoUpload;
+  final balancePhotoUploads = <List<String>>[];
+
+  @override
+  Future<List<WarehousePhotoModel>> uploadBalancePhotos(
+    int warehouseId,
+    int materialId,
+    List<String> photoPaths,
+  ) async {
+    balancePhotoUploads.add(photoPaths);
+    return [];
+  }
 
   @override
   Future<WarehouseSummaryModel> fetchWarehouseSummary() async => summary;
@@ -208,17 +219,23 @@ class _FakeWarehouseNotifier extends WarehouseNotifier {
 }
 
 class _FakeMediaPicker extends WarehouseMediaPicker {
-  _FakeMediaPicker({this.cameraPath, this.galleryPaths = const <String>[]});
+  _FakeMediaPicker({
+    this.cameraPath,
+    this.galleryPaths = const <String>[],
+    this.gallerySelection,
+  });
 
   final String? cameraPath;
   final List<String> galleryPaths;
+  final Future<List<String>>? gallerySelection;
 
   @override
   Future<String?> pickFromCamera() async => cameraPath;
 
   @override
   Future<List<String>> pickFromGallery({int limit = 4}) async {
-    return galleryPaths.take(limit).toList();
+    final paths = await gallerySelection ?? galleryPaths;
+    return paths.take(limit).toList();
   }
 }
 
@@ -884,6 +901,36 @@ void main() {
     expect(find.text('Цемент М500'), findsWidgets);
     expect(find.text('Галерея (1)'), findsOneWidget);
   });
+
+  testWidgets(
+    'галерея остатка отменяет отправку после смены сеанса при выборе фото',
+    (tester) async {
+      final selection = Completer<List<String>>();
+      final repository = _FakeWarehouseRepository();
+      final auth = _PhotoAuthNotifier();
+      await _pumpWarehouseScreen(
+        tester,
+        repository: repository,
+        mediaPicker: _FakeMediaPicker(gallerySelection: selection.future),
+        auth: auth,
+      );
+      final balances = find.text('Остатки').last;
+      await _ensureVisible(tester, balances);
+      await tester.tap(balances);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Галерея (1)'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Галерея'));
+      await tester.pumpAndSettle();
+
+      auth.changeOwner();
+      selection.complete(const ['/tmp/gallery.jpg']);
+      await tester.pumpAndSettle();
+
+      expect(repository.balancePhotoUploads, isEmpty);
+      expect(find.byType(GridView), findsNothing);
+    },
+  );
 
   testWidgets('форма прихода показывает inline-ошибки обязательных полей', (
     tester,

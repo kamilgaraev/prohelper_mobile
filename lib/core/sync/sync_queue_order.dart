@@ -1,5 +1,6 @@
 import 'field_attachment_contract.dart';
 import 'queued_sync_operation.dart';
+import 'sync_queue_draft.dart';
 
 const queuedMachineryAssetIdField = 'queue_machinery_asset_id';
 const syncQueueOrderMetadataFields = {
@@ -178,7 +179,8 @@ List<_OrderReference> _orderReferences(
     return [_ref(_SyncResource.dailyAssignment, pathId(3))];
   }
   if (key == ('warehouse', 'upload_photos') && method == 'POST') {
-    if (warehouseMovementPhotoMovementId(operation) case final movementId?) {
+    if (warehousePhotoTarget(operation)?.identifiers['movement_id']
+        case final int movementId) {
       return [_ref(_SyncResource.warehouseMovementAttachment, movementId)];
     }
     if (_warehouseBalancePhotoEndpoint.hasMatch(path)) {
@@ -359,8 +361,12 @@ int? _orderId(Object? wireValue, Object? queuedValue) {
 }
 
 bool hasConfirmedSyncIdempotencyContract(QueuedSyncOperation operation) {
+  if (hasWarehouseReceiptPhotos(operation) &&
+      operation.payload[syncQueueDurableCommandField] != true) {
+    return false;
+  }
   if (hasStandaloneAttachmentReplay(operation) ||
-      hasWarehouseMovementPhotoReplay(operation)) {
+      hasWarehousePhotoReplay(operation)) {
     return true;
   }
   final key = operation.payload['idempotency_key']?.toString().trim();
@@ -375,7 +381,7 @@ bool _matchesKnownIdempotentEndpoint(QueuedSyncOperation operation) {
   final path = Uri.tryParse(operation.endpoint)?.path ?? operation.endpoint;
   return switch ((operation.moduleSlug, operation.operationType)) {
     ('site_requests', 'create_site_request') => path == '/site-requests',
-    ('machinery_operations', 'start_shift') =>
+    ('machinery_operations', 'start_shift' || 'create_shift_report') =>
       path == '/machinery-operations/shift-reports',
     ('machinery_operations', 'finish_shift') => RegExp(
       r'^/machinery-operations/shift-reports/\d+/finish$',

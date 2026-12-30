@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:isar/isar.dart';
@@ -181,6 +182,7 @@ void main() {
     () async {
       final photos = await _createTempPhotos('quality-resolve-replay', 1);
       final photo = photos.single;
+      const owner = '7:9:session-a';
       final store = _PersistedSyncQueueStore();
       var now = DateTime(2026, 9, 28, 10);
       final firstAdapter = _TypedErrorAdapter(DioExceptionType.receiveTimeout);
@@ -189,7 +191,12 @@ void main() {
       final repository = QualityControlRepository(
         firstDio,
         syncQueueServiceFuture: Future.value(
-          SyncQueueService(store: store, dio: firstDio, now: () => now),
+          SyncQueueService(
+            store: store,
+            dio: firstDio,
+            now: () => now,
+            currentScope: () => owner,
+          ),
         ),
       );
 
@@ -218,13 +225,16 @@ void main() {
       expect(firstAdapter.lastRequest?.data, isA<FormData>());
 
       now = now.add(const Duration(minutes: 2));
-      final replayAdapter = _CaptureSuccessAdapter();
+      final replayAdapter = _CaptureSuccessAdapter(
+        photoHash: sha256.convert(await photo.readAsBytes()).toString(),
+      );
       final result =
           await SyncQueueService(
             store: store,
             dio: Dio(BaseOptions(baseUrl: 'https://api.example.test'))
               ..httpClientAdapter = replayAdapter,
             now: () => now,
+            currentScope: () => owner,
             verifyOnline: () async => true,
           ).retryDueOperations();
 
@@ -352,6 +362,7 @@ void main() {
       addTearDown(() => directory.delete(recursive: true));
       final photo = File('${directory.path}/before.jpg');
       await photo.writeAsBytes(utf8.encode('persisted-photo-bytes'));
+      const owner = '7:9:session-a';
 
       final store = _PersistedSyncQueueStore();
       var now = DateTime(2026, 9, 27, 10);
@@ -363,6 +374,7 @@ void main() {
         store: store,
         dio: firstDio,
         now: () => now,
+        currentScope: () => owner,
       );
       final repository = QualityControlRepository(
         firstDio,
@@ -381,13 +393,16 @@ void main() {
       expect(persisted.localAttachments, [photo.path]);
       expect(persisted.attachments.single.path, photo.path);
 
-      final uploadAdapter = _MultipartCaptureAdapter();
+      final uploadAdapter = _MultipartCaptureAdapter(
+        photoHash: sha256.convert(await photo.readAsBytes()).toString(),
+      );
       now = now.add(const Duration(minutes: 2));
       final restartedWorker = SyncQueueService(
         store: store,
         dio: Dio(BaseOptions(baseUrl: 'https://api.example.test'))
           ..httpClientAdapter = uploadAdapter,
         now: () => now,
+        currentScope: () => owner,
       );
       final result = await restartedWorker.retryDueOperations();
 
@@ -468,6 +483,9 @@ class _TypedErrorAdapter implements HttpClientAdapter {
 }
 
 class _CaptureSuccessAdapter implements HttpClientAdapter {
+  _CaptureSuccessAdapter({this.photoHash});
+
+  final String? photoHash;
   RequestOptions? lastRequest;
   Uint8List? bodyBytes;
 
@@ -490,7 +508,24 @@ class _CaptureSuccessAdapter implements HttpClientAdapter {
     bodyBytes = bytes.takeBytes();
     return ResponseBody.fromString(
       options.path.endsWith('/resolve')
-          ? '{"success":true,"data":{"id":7}}'
+          ? jsonEncode({
+            'success': true,
+            'data': {
+              'id': 7,
+              if (photoHash != null) ...{
+                'uploaded_photo_ids': [11],
+                'photos': [
+                  {
+                    'id': 11,
+                    'type': 'after',
+                    'url': 'photo',
+                    'uploaded_by_id': 7,
+                    'sha256': photoHash,
+                  },
+                ],
+              },
+            },
+          })
           : '{"success":true,"data":{"id":8,"project_id":9}}',
       options.path.endsWith('/resolve') ? 200 : 201,
       headers: {
@@ -501,6 +536,9 @@ class _CaptureSuccessAdapter implements HttpClientAdapter {
 }
 
 class _MultipartCaptureAdapter implements HttpClientAdapter {
+  _MultipartCaptureAdapter({this.photoHash});
+
+  final String? photoHash;
   String? body;
 
   @override
@@ -523,7 +561,25 @@ class _MultipartCaptureAdapter implements HttpClientAdapter {
     return ResponseBody.fromString(
       options.path.endsWith('/resolve')
           ? '{"success":true,"data":{"id":7}}'
-          : '{"success":true,"data":{"id":8,"project_id":9}}',
+          : jsonEncode({
+            'success': true,
+            'data': {
+              'id': 8,
+              'project_id': 9,
+              if (photoHash != null) ...{
+                'uploaded_photo_ids': [11],
+                'photos': [
+                  {
+                    'id': 11,
+                    'type': 'before',
+                    'url': 'photo',
+                    'uploaded_by_id': 7,
+                    'sha256': photoHash,
+                  },
+                ],
+              },
+            },
+          }),
       options.path.endsWith('/resolve') ? 200 : 201,
       headers: {
         Headers.contentTypeHeader: [Headers.jsonContentType],

@@ -1,4 +1,8 @@
-﻿import 'dart:convert';
+import 'dart:convert';
+
+const syncQueueMultipartField = 'queue_multipart';
+const durableCommandScopeExtra = 'durable_command_scope';
+const syncQueueDurableCommandField = 'queue_durable_command';
 
 class SyncQueueDraft {
   const SyncQueueDraft({
@@ -8,6 +12,7 @@ class SyncQueueDraft {
     required this.endpoint,
     required this.payload,
     this.attachments = const <SyncAttachmentRef>[],
+    this.multipart = false,
   });
 
   final String moduleSlug;
@@ -16,6 +21,7 @@ class SyncQueueDraft {
   final String endpoint;
   final Map<String, dynamic> payload;
   final List<SyncAttachmentRef> attachments;
+  final bool multipart;
 
   List<String> get localAttachments {
     final paths = <String>{};
@@ -26,7 +32,8 @@ class SyncQueueDraft {
     return paths.toList();
   }
 
-  String encodePayload() => jsonEncode(payload);
+  String encodePayload() =>
+      jsonEncode({...payload, if (multipart) syncQueueMultipartField: true});
 
   String encodeAttachments() {
     return jsonEncode(

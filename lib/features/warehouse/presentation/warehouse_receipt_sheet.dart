@@ -38,7 +38,7 @@ class _WarehouseReceiptSheetState extends ConsumerState<WarehouseReceiptSheet> {
 
   final _formKey = GlobalKey<FormState>();
   final _controlKey = GlobalKey<IncomingControlFieldsState>();
-  String _operationKey = newIncomingControlOperationKey();
+  String _operationKey = newWarehouseIdempotencyKey();
   String _controlOperationKey = newIncomingControlOperationKey();
   late final int? _projectId;
   late final String? _ownerScope;
