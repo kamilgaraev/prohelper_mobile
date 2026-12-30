@@ -286,14 +286,18 @@ void main() {
     expect(await service.all(), isEmpty);
   });
 
-  for (final scenario in [
-    'correction',
-    'lost_response',
-    'business_error',
-    'closed_form',
-    'restart',
+  for (final (kind, scenario) in [
+    for (final kind in ['прихода', 'поставки', 'закупки'])
+      for (final scenario in [
+        'correction',
+        'lost_response',
+        'business_error',
+        'closed_form',
+        'restart',
+      ])
+        (kind, scenario),
   ]) {
-    test('первый 422 прихода с файлами: $scenario', () async {
+    test('первый 422 $kind с файлами: $scenario', () async {
       final directory = await Directory.systemTemp.createTemp(
         'most-receipt-correction-',
       );
@@ -304,9 +308,67 @@ void main() {
       final second = await File(
         '${directory.path}/second.jpg',
       ).writeAsString('second photo');
+      final (
+        module,
+        action,
+        endpoint,
+        subject,
+        fileFields,
+        editField,
+        errorField,
+      ) = switch (kind) {
+        'поставки' => (
+          'warehouse',
+          'receive_project_delivery',
+          '/warehouse/project-material-deliveries/63/receive',
+          {'project_warehouse_id': '3', 'project_id': '6', 'quantity': '2'},
+          [
+            'incoming_control[files][0][file]',
+            'incoming_control[files][1][file]',
+          ],
+          'incoming_control[files][0][document_date]',
+          'incoming_control.files.0.document_date',
+        ),
+        'закупки' => (
+          'procurement',
+          'receive_materials',
+          '/procurement/purchase-orders/63/receive-materials',
+          {
+            'warehouse_id': '3',
+            'project_id': '6',
+            'receipt_date': '2026-12-29',
+            'items[0][item_id]': '11',
+            'items[0][quantity_received]': '2',
+            'items[0][price]': '10',
+            'items[1][item_id]': '12',
+            'items[1][quantity_received]': '3',
+            'items[1][price]': '5',
+          },
+          [
+            'items[0][incoming_control][files][0][file]',
+            'items[0][incoming_control][files][1][file]',
+          ],
+          'notes',
+          'notes',
+        ),
+        _ => (
+          'warehouse',
+          'create_receipt',
+          '/warehouse/operations/receipt',
+          {
+            'warehouse_id': '3',
+            'material_id': '5',
+            'project_id': '6',
+            'quantity': '2',
+          },
+          ['photos[]', 'photos[]'],
+          'reason',
+          'reason',
+        ),
+      };
       final attachments = [
-        SyncAttachmentRef(field: 'photos[]', path: first.path),
-        SyncAttachmentRef(field: 'photos[]', path: second.path),
+        SyncAttachmentRef(field: fileFields[0], path: first.path),
+        SyncAttachmentRef(field: fileFields[1], path: second.path),
       ];
       final store = _MemorySyncQueueStore();
       final cache = EncryptedLocalFileCache(
@@ -315,10 +377,17 @@ void main() {
         temporaryDirectoryProvider: () async => directory,
       );
       final adapter = _QueueHttpAdapter();
-      const validation = _AdapterResponse(
+      final validation = _AdapterResponse(
         statusCode: 422,
-        body:
-            '{"success":false,"data":null,"code":"http_422","message":"Слишком длинное основание","errors":{"reason":["Не более 255 символов"]}}',
+        body: jsonEncode({
+          'success': false,
+          'data': null,
+          'code': 'http_422',
+          'message': 'Проверьте поле',
+          'errors': {
+            errorField: ['Поле заполнено неверно'],
+          },
+        }),
       );
       if (scenario == 'lost_response') {
         adapter.responses.add(
@@ -339,10 +408,11 @@ void main() {
             : validation,
       );
       const owner = '7:9:session-a';
+      var currentOwner = owner;
       SyncQueueService worker() => SyncQueueService(
         store: store,
         dio: _dio(adapter),
-        currentScope: () => owner,
+        currentScope: () => currentOwner,
         stageQueuedAttachment:
             (file, owner, context) => cache.stageQueuedAttachment(
               ownerIdentity: owner,
@@ -362,31 +432,32 @@ void main() {
       var service = worker();
       var repository = _QueueAwareHarness(Future.value(service));
       const key = '16536ea1-b22c-4c00-9793-91e78ebd7863';
-      final tooLong = 'а' * 256;
+      final invalidValue = 'а' * 2001;
+      final revisedInvalidValue = 'б' * 2001;
+      final validValue = kind == 'поставки' ? '2026-12-29' : 'Исправлено';
       Future<Response<dynamic>> issue(
-        String reason, {
+        String value, {
         List<SyncAttachmentRef>? files,
-        Map<String, String> resource = const {},
+        Map<String, String?> resource = const {},
+        String? otherEndpoint,
       }) => repository.executeDurableCommand(
         request: () => throw StateError('Отправку выполняет очередь'),
         draft: SyncQueueDraft(
-          moduleSlug: 'warehouse',
-          operationType: 'create_receipt',
+          moduleSlug: module,
+          operationType: action,
           method: 'POST',
-          endpoint: '/warehouse/operations/receipt',
+          endpoint: otherEndpoint ?? endpoint,
           payload: {
             'idempotency_key': key,
-            'quantity': '2',
-            'reason': reason,
-            'warehouse_id': '3',
-            'material_id': '5',
-            'project_id': '6',
+            ...subject,
+            editField: value,
             ...resource,
           },
           attachments: files ?? attachments,
           multipart: true,
         ),
         businessMessage: 'Приход',
+        expectedScope: owner,
       );
       Matcher apiStatus(int status) => isA<ApiException>().having(
         (error) => error.statusCode,
@@ -394,7 +465,7 @@ void main() {
         status,
       );
       await expectLater(
-        issue(tooLong),
+        issue(invalidValue),
         throwsA(
           scenario == 'lost_response'
               ? isA<SyncQueuedException>()
@@ -402,7 +473,16 @@ void main() {
         ),
       );
       if (scenario == 'lost_response') {
-        await expectLater(issue('Исправлено'), throwsA(apiStatus(409)));
+        await expectLater(issue(validValue), throwsA(apiStatus(409)));
+        if (kind != 'прихода') {
+          await expectLater(
+            issue(
+              validValue,
+              otherEndpoint: endpoint.replaceFirst('/63/', '/64/'),
+            ),
+            throwsA(apiStatus(409)),
+          );
+        }
         expect((await service.retryQueuedOperations()).blockedCount, 1);
       }
       final saved = (await service.all()).single;
@@ -413,7 +493,7 @@ void main() {
         await first.delete();
         await second.delete();
         await expectLater(
-          issue('Исправлено'),
+          issue(validValue),
           throwsA(
             isA<ApiException>().having(
               (error) => error.message,
@@ -429,71 +509,116 @@ void main() {
           service = worker();
           repository = _QueueAwareHarness(Future.value(service));
         }
-        await expectLater(issue('Исправлено'), throwsA(apiStatus(409)));
+        await expectLater(issue(validValue), throwsA(apiStatus(409)));
         expect(
           adapter.requests,
           hasLength(scenario == 'lost_response' ? 2 : 1),
         );
       } else {
         await expectLater(
-          issue('Исправлено', files: [attachments.first]),
+          issue(validValue, files: [attachments.first]),
           throwsA(apiStatus(409)),
         );
         await expectLater(
-          issue('Исправлено', files: attachments.reversed.toList()),
+          issue(validValue, files: attachments.reversed.toList()),
           throwsA(apiStatus(409)),
         );
-        for (final field in ['warehouse_id', 'project_id', 'material_id']) {
+        for (final field in subject.keys.where(
+          (field) => field.endsWith('_id') || field.endsWith('[item_id]'),
+        )) {
           await expectLater(
-            issue('Исправлено', resource: {field: '44'}),
+            issue(validValue, resource: {field: '44'}),
             throwsA(apiStatus(409)),
           );
         }
+        if (kind == 'закупки') {
+          for (final items in <Map<String, String?>>[
+            {'items[1][item_id]': null},
+            {'items[2][item_id]': '13'},
+            {'items[0][item_id]': '12', 'items[1][item_id]': '11'},
+          ]) {
+            await expectLater(
+              issue(validValue, resource: items),
+              throwsA(apiStatus(409)),
+            );
+          }
+        }
+        currentOwner = '7:9:session-b';
+        await expectLater(
+          issue(validValue),
+          throwsA(
+            isA<ApiException>().having(
+              (error) => error.message,
+              'сообщение',
+              SyncQueueMessages.permissionDenied,
+            ),
+          ),
+        );
+        currentOwner = owner;
         await second.writeAsString('different photo');
-        await expectLater(issue('Исправлено'), throwsA(apiStatus(409)));
+        await expectLater(issue(validValue), throwsA(apiStatus(409)));
         await second.writeAsString('second photo');
         expect(adapter.requests, hasLength(1));
-        expect((await service.all()).single.payload['reason'], tooLong);
+        expect((await service.all()).single.payload[editField], invalidValue);
 
         adapter.responses.add(validation);
-        await expectLater(issue('б' * 256), throwsA(apiStatus(422)));
+        await expectLater(issue(revisedInvalidValue), throwsA(apiStatus(422)));
         final stillSaved = (await service.all()).single;
         expect(stillSaved.id, saved.id);
         expect(
           stillSaved.localAttachments,
           copies.map((file) => file.path).toList(),
         );
-        expect(stillSaved.payload['reason'], 'б' * 256);
+        expect(stillSaved.payload[editField], revisedInvalidValue);
+        if (kind != 'прихода') {
+          await expectLater(
+            issue(
+              validValue,
+              otherEndpoint: endpoint.replaceFirst('/63/', '/64/'),
+            ),
+            throwsA(apiStatus(409)),
+          );
+        }
 
         adapter.responses.add(
           _AdapterResponse(
             statusCode: 200,
             body: jsonEncode({
               'success': true,
-              'data': {
-                'movement_id': 63,
-                'photo_gallery': [
-                  {
-                    'id': 42,
-                    'movement_id': 63,
-                    'url': 'first',
-                    'sha256':
-                        sha256.convert(utf8.encode('first photo')).toString(),
-                  },
-                  {
-                    'id': 43,
-                    'movement_id': 63,
-                    'url': 'second',
-                    'sha256':
-                        sha256.convert(utf8.encode('second photo')).toString(),
-                  },
-                ],
-              },
+              'data':
+                  kind != 'прихода'
+                      ? {'id': 63}
+                      : {
+                        'movement_id': 63,
+                        'photo_gallery': [
+                          {
+                            'id': 42,
+                            'movement_id': 63,
+                            'url': 'first',
+                            'sha256':
+                                sha256
+                                    .convert(utf8.encode('first photo'))
+                                    .toString(),
+                          },
+                          {
+                            'id': 43,
+                            'movement_id': 63,
+                            'url': 'second',
+                            'sha256':
+                                sha256
+                                    .convert(utf8.encode('second photo'))
+                                    .toString(),
+                          },
+                        ],
+                      },
             }),
           ),
         );
-        final reply = await issue('Исправлено');
-        expect(reply.data['data']['movement_id'], 63);
+        final reply = await issue(validValue);
+        expect(
+          reply.data['data'][kind == 'прихода' ? 'movement_id' : 'id'],
+          63,
+        );
         expect(
           adapter.requests.map((request) => request.headers['Idempotency-Key']),
           [key, key, key],
@@ -501,7 +626,7 @@ void main() {
         final fields = Map.fromEntries(
           (adapter.requests.last.data as FormData).fields,
         );
-        expect(fields['reason'], 'Исправлено');
+        expect(fields[editField], validValue);
         expect(await service.all(), isEmpty);
       }
       for (final copy in copies) {

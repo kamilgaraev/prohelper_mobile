@@ -330,13 +330,24 @@ class SyncQueueService {
     final group = syncQueueGroup(pending);
     var waiting = false;
     for (final earlier in operations) {
-      if (key != null &&
+      final sameOperationKey =
+          key != null &&
           key.trim().isNotEmpty &&
           earlier.moduleSlug == draft.moduleSlug &&
           earlier.operationType == draft.operationType &&
-          earlier.endpoint == draft.endpoint &&
           earlier.method == draft.method &&
-          earlier.payload['idempotency_key'] == key) {
+          earlier.payload['idempotency_key'] == key;
+      if (sameOperationKey &&
+          earlier.endpoint != draft.endpoint &&
+          draft.payload[syncQueueDurableCommandField] == true &&
+          _supportsReceiptCorrection(pending) &&
+          _supportsReceiptCorrection(earlier)) {
+        throw const ApiException(
+          SyncQueueMessages.differentCommandForKey,
+          statusCode: 409,
+        );
+      }
+      if (sameOperationKey && earlier.endpoint == draft.endpoint) {
         if (draft.payload[syncQueueDurableCommandField] == true) {
           await _ensureSameCommand(earlier, pending);
           if (!_canStartPhoto(scope)) {
@@ -814,7 +825,7 @@ class SyncQueueService {
     final files = pending.attachments;
     if (_receiptValidationFailures.isEmpty ||
         scope == null ||
-        !isWarehouseReceipt(pending) ||
+        !_supportsReceiptCorrection(pending) ||
         files.isEmpty ||
         files.any((file) => file.encrypted)) {
       return null;
@@ -827,7 +838,10 @@ class SyncQueueService {
           return _receiptValidationFailures.contains(operation.id) &&
               operation.status == SyncOperationStatuses.needsEdit &&
               operation.attemptCount == 1 &&
-              isWarehouseReceipt(operation) &&
+              operation.moduleSlug == pending.moduleSlug &&
+              operation.operationType == pending.operationType &&
+              operation.method == pending.method &&
+              operation.endpoint == pending.endpoint &&
               operation.payload['idempotency_key'] == inputs['idempotency_key'];
         }).firstOrNull;
     if (saved == null) return null;
@@ -836,9 +850,8 @@ class SyncQueueService {
     }
 
     final previous = saved.payload;
-    const identityFields = ['warehouse_id', 'project_id', 'material_id'];
     if (previous['queue_scope'] != scope ||
-        identityFields.any((field) => previous[field] != inputs[field]) ||
+        !_sameReceiptSubject(pending, previous, inputs) ||
         saved.attachments.length != files.length ||
         saved.attachments.any((file) => !file.encrypted) ||
         !await _sameAttachmentContents(saved, pending)) {
@@ -867,6 +880,46 @@ class SyncQueueService {
       ..nextAttemptAt = null
       ..lastBusinessError = null;
     return _save(current);
+  }
+
+  bool _supportsReceiptCorrection(QueuedSyncOperation operation) =>
+      isWarehouseReceipt(operation) ||
+      (const {
+            ('warehouse', 'receive_project_delivery'),
+            ('procurement', 'receive_materials'),
+          }.contains((operation.moduleSlug, operation.operationType)) &&
+          hasConfirmedSyncIdempotencyContract(operation));
+
+  bool _sameReceiptSubject(
+    QueuedSyncOperation operation,
+    Map<String, dynamic> previous,
+    Map<String, dynamic> current,
+  ) {
+    const identityFields = {
+      'warehouse_id',
+      'project_warehouse_id',
+      'project_id',
+      'material_id',
+      'site_request_id',
+      ...syncQueueOrderMetadataFields,
+    };
+    if (identityFields.any((field) => previous[field] != current[field])) {
+      return false;
+    }
+    if (operation.operationType != 'receive_materials') return true;
+    if (previous.containsKey('items') || current.containsKey('items')) {
+      return false;
+    }
+    final itemField = RegExp(r'^items\[\d+\]\[item_id\]$');
+    final itemFields = {
+      ...previous.keys,
+      ...current.keys,
+    }.where(itemField.hasMatch);
+    return itemFields.isNotEmpty &&
+        itemFields.every(
+          (field) =>
+              previous[field] != null && previous[field] == current[field],
+        );
   }
 
   Future<Response<dynamic>> sendAttachmentDraft(
@@ -1765,7 +1818,7 @@ class SyncQueueService {
         return _RetryOutcome.blocked;
       }
       await _recordRetryFailure(operation, error);
-      if (receipt &&
+      if (_supportsReceiptCorrection(operation) &&
           durable &&
           onDioFailure != null &&
           previousAttempt.count == 0 &&
