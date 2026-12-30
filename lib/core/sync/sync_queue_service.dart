@@ -1546,7 +1546,7 @@ class SyncQueueService {
     }
     if (receiptWithPhotos) {
       if (!durable && operation.attemptCount > 0) {
-        return _markWarehousePhotoForReview(operation);
+        return _markAttachmentForReview(operation);
       }
       if (!hasWarehouseReceiptReplayKey(operation) ||
           operation.attachments.any((file) => !file.encrypted)) {
@@ -1645,7 +1645,7 @@ class SyncQueueService {
           includeFilenames: true,
         );
         if (stagedFingerprint != 'staged:$fingerprint') {
-          return await _markWarehousePhotoForReview(operation);
+          return await _markAttachmentForReview(operation);
         }
       }
       if (canRetry?.call() == false) {
@@ -1773,19 +1773,24 @@ class SyncQueueService {
     } on DioException catch (error) {
       onDioFailure?.call(error);
       final statusCode = error.response?.statusCode;
+      if (photo &&
+          !durable &&
+          (statusCode == 401 || error.type == DioExceptionType.cancel)) {
+        return await _markAttachmentForReview(operation);
+      }
       if (warehousePhotoReplayRoute &&
           (statusCode == 404 || statusCode == 405)) {
         if (warehouseTarget.requiresCapability) {
           return await _markAttachmentRouteUnavailable(operation);
         }
-        return await _markWarehousePhotoForReview(operation);
+        return await _markAttachmentForReview(operation);
       }
       if (warehousePhoto &&
           !hasWarehousePhotoReplay(operation) &&
           (error.type == DioExceptionType.cancel ||
               _isNetworkError(error) ||
               _isServerError(statusCode))) {
-        return await _markWarehousePhotoForReview(operation);
+        return await _markAttachmentForReview(operation);
       }
       if (attachmentReplay && (statusCode == 404 || statusCode == 405)) {
         return await _markAttachmentRouteUnavailable(operation);
@@ -1836,7 +1841,7 @@ class SyncQueueService {
       return _RetryOutcome.blocked;
     } on FormatException catch (error) {
       if (warehousePhoto && previousAttempt.count > 0) {
-        return await _markWarehousePhotoForReview(operation);
+        return await _markAttachmentForReview(operation);
       }
       operation
         ..status = SyncOperationStatuses.needsEdit
@@ -1845,7 +1850,7 @@ class SyncQueueService {
       return _RetryOutcome.blocked;
     } on FileSystemException {
       if (warehousePhoto && previousAttempt.count > 0) {
-        return await _markWarehousePhotoForReview(operation);
+        return await _markAttachmentForReview(operation);
       }
       operation
         ..status = SyncOperationStatuses.needsEdit
@@ -1867,11 +1872,11 @@ class SyncQueueService {
         operation.attemptCount > 0 ||
         operation.status == SyncOperationStatuses.sending;
     if (previouslySent && !hasWarehousePhotoReplay(operation)) {
-      return _markWarehousePhotoForReview(operation);
+      return _markAttachmentForReview(operation);
     }
     if (!hasWarehousePhotoKey(operation)) {
       return target.requiresCapability
-          ? await _markWarehousePhotoForReview(operation)
+          ? await _markAttachmentForReview(operation)
           : null;
     }
 
@@ -1892,7 +1897,7 @@ class SyncQueueService {
           data is! Map ||
           data['success'] != true ||
           data['data'] is! List) {
-        if (previouslySent) return _markWarehousePhotoForReview(operation);
+        if (previouslySent) return _markAttachmentForReview(operation);
         return _deferWarehousePhotoProbe(
           operation,
           SyncQueueMessages.serverFailure,
@@ -1905,12 +1910,12 @@ class SyncQueueService {
           target.replayField: warehousePhotoCapability,
         });
         if (target.requiresCapability && !hasWarehousePhotoReplay(operation)) {
-          return _markWarehousePhotoForReview(operation);
+          return _markAttachmentForReview(operation);
         }
       } else if (target.requiresCapability) {
         return _markAttachmentRouteUnavailable(operation);
       } else if (previouslySent) {
-        return _markWarehousePhotoForReview(operation);
+        return _markAttachmentForReview(operation);
       }
       return null;
     } on DioException catch (error) {
@@ -1934,7 +1939,7 @@ class SyncQueueService {
         );
       }
       if (previouslySent && statusCode != 403) {
-        return _markWarehousePhotoForReview(operation);
+        return _markAttachmentForReview(operation);
       }
       await _recordRetryFailure(operation, error);
       return _RetryOutcome.blocked;
@@ -1953,7 +1958,7 @@ class SyncQueueService {
     return _RetryOutcome.retry;
   }
 
-  Future<_RetryOutcome> _markWarehousePhotoForReview(
+  Future<_RetryOutcome> _markAttachmentForReview(
     QueuedSyncOperation operation,
   ) async {
     operation
