@@ -625,8 +625,16 @@ class WarehouseRepository extends SyncQueueAwareRepository {
     return WarehouseTransferResultModel.fromJson(_extractData(response.data));
   }
 
-  Future<List<WarehousePhotoModel>> getMovementPhotos(int movementId) async {
-    return _loadPhotos('/warehouse/movements/$movementId/photos');
+  Future<List<WarehousePhotoModel>> getMovementPhotos(
+    int movementId, {
+    String? expectedScope,
+    CancelToken? cancelToken,
+  }) {
+    return _loadPhotos(
+      '/warehouse/movements/$movementId/photos',
+      expectedScope: expectedScope,
+      cancelToken: cancelToken,
+    );
   }
 
   Future<List<WarehousePhotoModel>> uploadMovementPhotos(
@@ -639,9 +647,15 @@ class WarehouseRepository extends SyncQueueAwareRepository {
 
   Future<List<WarehousePhotoModel>> getBalancePhotos(
     int warehouseId,
-    int materialId,
-  ) async {
-    return _loadPhotos('/warehouse/balances/$warehouseId/$materialId/photos');
+    int materialId, {
+    String? expectedScope,
+    CancelToken? cancelToken,
+  }) {
+    return _loadPhotos(
+      '/warehouse/balances/$warehouseId/$materialId/photos',
+      expectedScope: expectedScope,
+      cancelToken: cancelToken,
+    );
   }
 
   Future<List<WarehousePhotoModel>> uploadBalancePhotos(
@@ -663,9 +677,22 @@ class WarehouseRepository extends SyncQueueAwareRepository {
     );
   }
 
-  Future<List<WarehousePhotoModel>> _loadPhotos(String path) async {
+  Future<List<WarehousePhotoModel>> _loadPhotos(
+    String path, {
+    required String? expectedScope,
+    required CancelToken? cancelToken,
+  }) async {
     try {
-      final response = await _dio.get(path);
+      final response = await _dio.get(
+        path,
+        cancelToken: cancelToken,
+        options: Options(
+          extra: {
+            if (expectedScope != null) attachmentScopeExtra: expectedScope,
+          },
+          followRedirects: false,
+        ),
+      );
       final payload = _extractList(response.data);
 
       return payload.map(WarehousePhotoModel.fromJson).toList();

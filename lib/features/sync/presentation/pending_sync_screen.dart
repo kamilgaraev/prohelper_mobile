@@ -17,6 +17,8 @@ import '../../../core/sync/sync_queue_order.dart';
 import '../../../core/theme/app_typography.dart';
 import '../../../core/widgets/app_error_state.dart';
 import '../../../core/widgets/pro_page_scaffold.dart';
+import '../../auth/domain/auth_provider.dart';
+import '../../warehouse/presentation/warehouse_photo_review_screen.dart';
 import '../domain/pending_sync_provider.dart';
 
 void showPendingFieldAttachment(
@@ -73,13 +75,22 @@ class PendingSyncScreen extends ConsumerWidget {
         state.operations.any(isSiteRequestCreation)
             ? ref.watch(currentSiteRequestOutboxScopeProvider)
             : null;
+    final warehouseOwner =
+        state.operations.any(
+              (operation) => warehousePhotoTarget(operation) != null,
+            )
+            ? ref.watch(authProvider.select(attachmentScopeForAuth))
+            : null;
     final visible = state.copyWith(
       operations: [
         for (final operation in state.operations)
-          if (!isSiteRequestCreation(operation) ||
-              (siteScope != null &&
-                  PendingSiteRequest.fromOperation(operation, siteScope) !=
-                      null))
+          if ((!isSiteRequestCreation(operation) ||
+                  (siteScope != null &&
+                      PendingSiteRequest.fromOperation(operation, siteScope) !=
+                          null)) &&
+              (warehousePhotoTarget(operation) == null ||
+                  (warehouseOwner != null &&
+                      operation.payload['queue_scope'] == warehouseOwner)))
             operation,
       ],
     );
@@ -228,22 +239,9 @@ class _PendingSyncBody extends StatelessWidget {
           else
             _PendingSyncTile(
               operation: operation,
+              canAct: canAct,
               onRetry: _retryAction(operation),
-              onReplacePhoto:
-                  operation.status == SyncOperationStatuses.needsEdit &&
-                          isStandaloneAttachmentUpload(operation)
-                      ? () async {
-                        if (!_actionsAvailable) return;
-                        final photo = await ImagePicker().pickImage(
-                          source: ImageSource.gallery,
-                        );
-                        if (context.mounted &&
-                            _actionsAvailable &&
-                            photo != null) {
-                          await notifier.replacePhoto(operation, photo.path);
-                        }
-                      }
-                      : null,
+              onReplacePhoto: (path) => notifier.replacePhoto(operation, path),
               onDiscard:
                   operation.status == SyncOperationStatuses.conflict ||
                           operation.status == SyncOperationStatuses.needsEdit ||
@@ -314,22 +312,41 @@ class _LoadErrorNotice extends StatelessWidget {
   }
 }
 
-class _PendingSyncTile extends StatelessWidget {
+class _PendingSyncTile extends ConsumerWidget {
   const _PendingSyncTile({
     required this.operation,
+    required this.onReplacePhoto,
+    this.canAct,
     this.onRetry,
     this.onDiscard,
-    this.onReplacePhoto,
   });
 
   final QueuedSyncOperation operation;
+  final bool Function()? canAct;
   final VoidCallback? onRetry;
   final VoidCallback? onDiscard;
-  final VoidCallback? onReplacePhoto;
+  final Future<void> Function(String) onReplacePhoto;
+
+  bool _isWarehouseReviewAvailable(WarehousePhotoReviewContext? current) {
+    if (current == null) return false;
+    final payload = operation.payload;
+    final project = payload['queue_project_id'] ?? payload['project_id'];
+    return current.owner == payload['queue_scope'] &&
+        (project == null || current.project?.toString() == project.toString());
+  }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
+    final warehouse = warehousePhotoTarget(operation);
+    final warehouseContext =
+        warehouse == null
+            ? null
+            : ref.watch(warehousePhotoReviewContextProvider);
+    final canReviewWarehouse = _isWarehouseReviewAvailable(warehouseContext);
+    final isWarehouseMovement =
+        warehouse?.identifiers.containsKey('movement_id') ?? false;
+    final needsEdit = operation.status == SyncOperationStatuses.needsEdit;
     final isConflict =
         operation.status == SyncOperationStatuses.conflict ||
         operation.status == SyncOperationStatuses.needsEdit;
@@ -371,7 +388,9 @@ class _PendingSyncTile extends StatelessWidget {
               ),
             ),
             if (isFieldAttachment(operation)) ...[
-              if (_fieldAttachmentTarget(operation) case final target?)
+              if (warehouse != null)
+                Text(warehousePhotoSourceLabel(warehouse))
+              else if (_fieldAttachmentTarget(operation) case final target?)
                 Text(target),
               for (final attachment in operation.attachments)
                 Text(
@@ -404,10 +423,53 @@ class _PendingSyncTile extends StatelessWidget {
                       ),
                   child: const Text('Открыть запись журнала'),
                 ),
+              if (warehouse != null)
+                if (canReviewWarehouse)
+                  TextButton(
+                    onPressed: () {
+                      if (canAct?.call() == false ||
+                          ref.read(warehousePhotoReviewContextProvider) !=
+                              warehouseContext) {
+                        return;
+                      }
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder:
+                              (_) => WarehousePhotoReviewScreen(
+                                target: warehouse,
+                                reviewContext: warehouseContext!,
+                              ),
+                        ),
+                      );
+                    },
+                    child: Text(
+                      isWarehouseMovement
+                          ? 'Открыть галерею движения'
+                          : 'Открыть галерею остатка',
+                    ),
+                  )
+                else
+                  const Text(
+                    'Для сверки проверьте доступ к складу и выбранный объект.',
+                  ),
             ],
-            if (onReplacePhoto != null)
+            if (needsEdit && warehouse != null)
+              Text(
+                'Сверьте фотографии в указанной галерее. Если нужного фото там нет, удалите эту отправку с устройства и добавьте исправленное фото ${isWarehouseMovement ? 'к этому движению' : 'к этому остатку'} на складе.',
+              )
+            else if (needsEdit && isStandaloneAttachmentUpload(operation))
               TextButton(
-                onPressed: onReplacePhoto,
+                onPressed: () async {
+                  if (canAct?.call() == false) return;
+                  final photo = await ImagePicker().pickImage(
+                    source: ImageSource.gallery,
+                  );
+                  if (context.mounted &&
+                      photo != null &&
+                      canAct?.call() != false) {
+                    await onReplacePhoto(photo.path);
+                  }
+                },
                 child: const Text('Выбрать другое фото'),
               ),
             if (operation.lastBusinessError != null)
@@ -424,7 +486,7 @@ class _PendingSyncTile extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.only(top: 8),
                 child: Text(
-                  isStandaloneAttachmentUpload(operation)
+                  warehouse != null || isStandaloneAttachmentUpload(operation)
                       ? 'Найдите файл во вложениях исходной карточки. После сверки удалите эту операцию с устройства.'
                       : operation.lastBusinessError == null
                       ? 'Проверьте состояние операции на объекте, затем решите, нужно ли повторить действие.'
