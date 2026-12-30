@@ -1,5 +1,9 @@
 ﻿import 'package:dio/dio.dart';
 
+class AttachmentMutationNeedsReview implements Exception {
+  const AttachmentMutationNeedsReview();
+}
+
 class ApiException implements Exception {
   const ApiException(this.message, {this.statusCode});
 
@@ -11,6 +15,12 @@ class ApiException implements Exception {
     String fallbackMessage = 'Не удалось выполнить запрос.',
   }) {
     final statusCode = error.response?.statusCode;
+    if (error.error is AttachmentMutationNeedsReview) {
+      return ApiException(
+        'Не удалось подтвердить результат. Проверьте вложения перед повтором.',
+        statusCode: statusCode,
+      );
+    }
     final responseData = error.response?.data;
 
     if (responseData is Map<String, dynamic>) {

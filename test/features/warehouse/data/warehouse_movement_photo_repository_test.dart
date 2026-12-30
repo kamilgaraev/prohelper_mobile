@@ -94,6 +94,28 @@ void main() {
     },
   );
 
+  test('holds the saved photo for review after an upload 401', () async {
+    final paths = await fixture.createPhotos(1);
+    fixture.adapter.unauthorizedPost = true;
+    await expectLater(
+      fixture.repository.uploadMovementPhotos(15, paths),
+      throwsA(_requiresReview),
+    );
+
+    final saved = (await fixture.store.all()).single;
+    expect(saved.status, SyncOperationStatuses.conflict);
+    expect(saved.lastBusinessError, SyncQueueMessages.unknownOutcome);
+    expect(saved.nextAttemptAt, isNull);
+    expect(saved.payload['queue_scope'], _originalScope);
+    expect(await File(saved.attachments.single.path).exists(), isTrue);
+
+    await fixture.newQueue().retryQueuedOperations();
+    fixture.scope = '1:8:session';
+    await fixture.newQueue().retryQueuedOperations();
+    expect(fixture.adapter.methods, ['GET', 'POST']);
+    expect((await fixture.store.all()).single.id, saved.id);
+  });
+
   test(
     'accepts a legacy first success and holds a lost legacy outcome',
     () async {
@@ -385,6 +407,7 @@ class _PhotoAdapter implements HttpClientAdapter {
   final _responses = <String, List<Map<String, Object?>>>{};
   var applied = 0;
   var loseNextPost = false;
+  var unauthorizedPost = false;
   var loseNextGet = false;
   var supportsReplay = true;
   var replayRouteMissing = false;
@@ -443,6 +466,7 @@ class _PhotoAdapter implements HttpClientAdapter {
     if (replayRouteMissing && path.endsWith('/idempotent')) {
       return _response([], status: 404);
     }
+    if (unauthorizedPost) return _response([], status: 401);
     if (conflict) return _response([], status: 409);
 
     final photoParts =

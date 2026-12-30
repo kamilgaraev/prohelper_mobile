@@ -1,5 +1,6 @@
 import 'package:dio/dio.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'api_exception.dart';
 import '../storage/secure_storage_service.dart';
 import '../sync/field_attachment_contract.dart';
 import '../sync/site_request_creation.dart';
@@ -8,6 +9,7 @@ import '../../features/auth/domain/auth_provider.dart';
 import '../../features/auth/domain/auth_session_provider.dart';
 
 const scopedReadSessionExtra = 'scoped_read_session';
+const _attachmentSessionVersionExtra = 'attachment_session_version';
 
 typedef ScopedReadSession = ({String owner, int sessionVersion});
 
@@ -20,7 +22,7 @@ final authRetryClientFactoryProvider = Provider<Dio Function()>(
 );
 
 class AuthInterceptor extends Interceptor {
-  ({String? scope, Future<String?> token})? _activeRefresh;
+  ({String? scope, int version, Future<String?> token})? _activeRefresh;
   final Ref _ref;
 
   AuthInterceptor(this._ref);
@@ -33,6 +35,12 @@ class AuthInterceptor extends Interceptor {
     if (options.extra['skip_auth'] == true) {
       handler.next(options);
       return;
+    }
+    if (options.extra.containsKey(attachmentScopeExtra)) {
+      options.extra.putIfAbsent(
+        _attachmentSessionVersionExtra,
+        () => _ref.read(authSessionVersionProvider),
+      );
     }
 
     if (!_requestContextCurrent(options)) {
@@ -74,6 +82,11 @@ class AuthInterceptor extends Interceptor {
 
   bool _requestContextCurrent(RequestOptions options) {
     final expected = _expectedScope(options);
+    final attachmentVersion = options.extra[_attachmentSessionVersionExtra];
+    if (attachmentVersion != null &&
+        attachmentVersion != _ref.read(authSessionVersionProvider)) {
+      return false;
+    }
     final readSession = options.extra[scopedReadSessionExtra];
     if (readSession != null &&
         (readSession is! ScopedReadSession ||
@@ -106,7 +119,8 @@ class AuthInterceptor extends Interceptor {
     ResponseInterceptorHandler handler,
   ) {
     final options = response.requestOptions;
-    if ((options.extra.containsKey(siteRequestCreationScopeExtra) ||
+    if ((options.extra.containsKey(attachmentScopeExtra) ||
+            options.extra.containsKey(siteRequestCreationScopeExtra) ||
             options.extra.containsKey(durableCommandScopeExtra) ||
             options.extra.containsKey(scopedReadSessionExtra)) &&
         !_requestContextCurrent(options)) {
@@ -143,11 +157,11 @@ class AuthInterceptor extends Interceptor {
       return;
     }
 
-    if (requestOptions.extra.containsKey(attachmentScopeExtra)) {
-      await _invalidateSession(requestOptions);
-      handler.next(err);
-      return;
-    }
+    final scopedAttachment = requestOptions.extra.containsKey(
+      attachmentScopeExtra,
+    );
+    final attachmentMutation =
+        scopedAttachment && requestOptions.method.toUpperCase() != 'GET';
 
     if (requestOptions.extra.containsKey(siteRequestCreationScopeExtra) &&
         (requestOptions.data is! Map ||
@@ -192,21 +206,30 @@ class AuthInterceptor extends Interceptor {
         handler.next(_contextChanged(requestOptions));
         return;
       }
-      if (_isSessionRejected(refreshError)) {
+      final rejected = _isSessionRejected(refreshError);
+      if (rejected) {
         await _invalidateSession(
           requestOptions,
           failedRequest: refreshError.requestOptions,
         );
       }
-      handler.next(refreshError.copyWith(requestOptions: requestOptions));
+      handler.next(
+        attachmentMutation
+            ? (rejected
+                ? err
+                : err.copyWith(error: const AttachmentMutationNeedsReview()))
+            : refreshError.copyWith(requestOptions: requestOptions),
+      );
       return;
     } catch (error, stackTrace) {
       handler.next(
-        DioException(
-          requestOptions: requestOptions,
-          error: error,
-          stackTrace: stackTrace,
-        ),
+        attachmentMutation
+            ? err.copyWith(error: const AttachmentMutationNeedsReview())
+            : DioException(
+              requestOptions: requestOptions,
+              error: error,
+              stackTrace: stackTrace,
+            ),
       );
       return;
     }
@@ -218,6 +241,10 @@ class AuthInterceptor extends Interceptor {
       handler.next(err);
       return;
     }
+    if (attachmentMutation) {
+      handler.next(err.copyWith(error: const AttachmentMutationNeedsReview()));
+      return;
+    }
 
     requestOptions.headers['Authorization'] = 'Bearer $refreshedToken';
     requestOptions.extra = {...requestOptions.extra, 'auth_retry': true};
@@ -225,7 +252,8 @@ class AuthInterceptor extends Interceptor {
     try {
       final retryClient = _ref.read(authRetryClientFactoryProvider)();
       if (!_requestContextCurrent(requestOptions) ||
-          (requestOptions.extra.containsKey(scopedReadSessionExtra) &&
+          ((scopedAttachment ||
+                  requestOptions.extra.containsKey(scopedReadSessionExtra)) &&
               requestOptions.cancelToken?.isCancelled == true)) {
         handler.next(_contextChanged(requestOptions));
         return;
@@ -254,13 +282,16 @@ class AuthInterceptor extends Interceptor {
 
   Future<String?> _refreshToken(RequestOptions requestOptions) async {
     final scope = attachmentScopeForAuth(_ref.read(authProvider));
+    final version = _ref.read(authSessionVersionProvider);
     final activeRefresh = _activeRefresh;
-    if (activeRefresh != null && activeRefresh.scope == scope) {
+    if (activeRefresh != null &&
+        activeRefresh.scope == scope &&
+        activeRefresh.version == version) {
       return activeRefresh.token;
     }
 
     final refresh = _performRefresh(requestOptions);
-    _activeRefresh = (scope: scope, token: refresh);
+    _activeRefresh = (scope: scope, version: version, token: refresh);
     try {
       return await refresh;
     } finally {

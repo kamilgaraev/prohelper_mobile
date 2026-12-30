@@ -518,35 +518,149 @@ void main() {
     },
   );
 
-  test(
-    'scoped photo 401 ends the session without refreshing or replaying the upload',
-    () async {
+  for (final (method, path) in [
+    ('GET', '/warehouse/movements/15/photos'),
+    ('POST', '/site-requests/21/files'),
+    ('DELETE', '/warehouse/movements/15/photos/42'),
+  ]) {
+    test('scoped photo $method refreshes without replaying writes', () async {
       final storage = _MemorySecureStorage()..token = 'expired-token';
       final auth = _ScopedAuthNotifier(storage);
       final adapter =
           _AuthHttpAdapter()
-            ..responses.add(
+            ..responses.addAll([
               const _AdapterResponse(statusCode: 401, body: '{}'),
-            );
+              const _AdapterResponse(
+                statusCode: 200,
+                body: '{"data":{"token":"fresh-token"}}',
+              ),
+              if (method == 'GET')
+                const _AdapterResponse(statusCode: 200, body: '{}'),
+            ]);
       final container = _container(adapter, storage, auth: auth);
       addTearDown(container.dispose);
       final dio =
           container.read(dioProvider)
             ..options.baseUrl = 'https://mobile-api.test'
             ..httpClientAdapter = adapter;
+      final request = dio.request<dynamic>(
+        path,
+        data: method == 'POST' ? FormData.fromMap({'label': 'photo'}) : null,
+        options: Options(
+          method: method,
+          extra: {attachmentScopeExtra: auth.scope},
+        ),
+      );
+      if (method == 'GET') {
+        expect((await request).statusCode, 200);
+      } else {
+        await expectLater(
+          request,
+          throwsA(
+            isA<DioException>().having(
+              (error) => ApiException.fromDio(error).message,
+              'message',
+              'Не удалось подтвердить результат. Проверьте вложения перед повтором.',
+            ),
+          ),
+        );
+      }
+      expect(
+        adapter.requests.map((options) => (options.method, options.path)),
+        [
+          (method, path),
+          ('POST', '/auth/refresh'),
+          if (method == 'GET') ('GET', path),
+        ],
+      );
+      expect(storage.token, 'fresh-token');
+      expect(container.read(authSessionVersionProvider), 0);
+    });
+  }
+
+  for (final (label, response) in [
+    ('refresh rejected', const _AdapterResponse(statusCode: 401, body: '{}')),
+    (
+      'membership inactive',
+      const _AdapterResponse(
+        statusCode: 403,
+        body: '{"code":"organization_membership_inactive"}',
+      ),
+    ),
+  ]) {
+    test('scoped photo $label still invalidates without replay', () async {
+      final storage = _MemorySecureStorage()..token = 'expired-token';
+      final auth = _ScopedAuthNotifier(storage);
+      final adapter =
+          _AuthHttpAdapter()
+            ..responses.addAll([
+              const _AdapterResponse(statusCode: 401, body: '{}'),
+              response,
+            ]);
+      final container = _container(adapter, storage, auth: auth);
+      addTearDown(container.dispose);
+      final dio =
+          container.read(dioProvider)
+            ..options.baseUrl = 'https://mobile-api.test'
+            ..httpClientAdapter = adapter;
+      const path = '/site-requests/21/files';
       await expectLater(
-        dio.post(
-          '/site-requests/21/files',
+        dio.post<dynamic>(
+          path,
           data: FormData.fromMap({'label': 'photo'}),
           options: Options(extra: {attachmentScopeExtra: auth.scope}),
         ),
         throwsA(isA<DioException>()),
       );
-      expect(adapter.requests.single.path, '/site-requests/21/files');
+      expect(adapter.requests.map((options) => options.path), [
+        path,
+        '/auth/refresh',
+      ]);
       expect(storage.token, isNull);
       expect(container.read(authSessionVersionProvider), 1);
-    },
-  );
+    });
+  }
+
+  test('scoped attachment GET cannot retry across a session change', () async {
+    final storage = _MemorySecureStorage()..token = 'expired-token';
+    final auth = _ScopedAuthNotifier(storage);
+    final adapter = _AuthHttpAdapter();
+    final container = _container(adapter, storage, auth: auth);
+    addTearDown(container.dispose);
+    adapter.respond = (options) async {
+      if (options.path == '/auth/refresh') {
+        container.read(authSessionVersionProvider.notifier).state++;
+        return const _AdapterResponse(
+          statusCode: 200,
+          body: '{"data":{"token":"stale-token"}}',
+        );
+      }
+      return const _AdapterResponse(statusCode: 401, body: '{}');
+    };
+    final dio =
+        container.read(dioProvider)
+          ..options.baseUrl = 'https://mobile-api.test'
+          ..httpClientAdapter = adapter;
+    const path = '/warehouse/movements/15/photos';
+    await expectLater(
+      dio.get<dynamic>(
+        path,
+        options: Options(extra: {attachmentScopeExtra: auth.scope}),
+      ),
+      throwsA(
+        isA<DioException>().having(
+          (error) => error.type,
+          'type',
+          DioExceptionType.cancel,
+        ),
+      ),
+    );
+    expect(adapter.requests.map((options) => options.path), [
+      path,
+      '/auth/refresh',
+    ]);
+    expect(storage.token, 'expired-token');
+  });
 
   test(
     'refresh waits for a pending offline save and keeps its new token',
