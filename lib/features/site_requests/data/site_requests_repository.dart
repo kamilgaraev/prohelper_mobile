@@ -172,21 +172,54 @@ class SiteRequestsRepository extends SyncQueueAwareRepository {
     }
   }
 
-  Future<SiteRequestModel> assignSiteRequest(int requestId, int? userId) async {
+  Future<SiteRequestModel> assignSiteRequest(
+    int requestId,
+    int? userId,
+  ) async => SiteRequestModel.fromJson(
+    await assignSiteRequestPayload(requestId, userId),
+  );
+
+  Future<Map<String, dynamic>> assignSiteRequestPayload(
+    int requestId,
+    int? userId,
+  ) async {
+    final Map<String, dynamic> acknowledged;
     try {
       final response = await _dio.put(
         '/site-requests/$requestId/assignee',
         data: {'assigned_user_id': userId},
       );
-      return SiteRequestModel.fromJson(
-        MobileApiResponse.dataMap(response.data),
-      );
+      acknowledged = MobileApiResponse.dataMap(response.data);
     } on DioException catch (error) {
       throw ApiException.fromDio(
         error,
         fallbackMessage: 'Не удалось назначить исполнителя.',
       );
     }
+    if (_confirmsAssignment(acknowledged, requestId)) return acknowledged;
+    try {
+      final verified = await fetchSiteRequestDetailsPayload(requestId);
+      if (_confirmsAssignment(verified, requestId)) return verified;
+    } catch (_) {}
+    throw const ApiException(
+      'Сервер не подтвердил исполнителя в ответе. Обновите заявку, чтобы проверить результат.',
+    );
+  }
+
+  bool _confirmsAssignment(Map<String, dynamic> payload, int requestId) {
+    if (int.tryParse('${payload['id']}') != requestId ||
+        !payload.containsKey('assigned_to') ||
+        !payload.containsKey('assigned_user')) {
+      return false;
+    }
+    final assignee = payload['assigned_to'];
+    final user = payload['assigned_user'];
+    if (assignee == null) return user == null;
+    final assignedId = int.tryParse(assignee.toString());
+    return assignedId != null &&
+        assignedId > 0 &&
+        (user == null ||
+            (user is Map && int.tryParse('${user['id']}') == assignedId));
   }
 
   Future<List<Map<String, dynamic>>> fetchFiles(int requestId) async {
@@ -201,7 +234,7 @@ class SiteRequestsRepository extends SyncQueueAwareRepository {
     }
   }
 
-  Future<void> uploadFile(int requestId, String path) async {
+  Future<void> uploadFile(int requestId, String path, {int? projectId}) async {
     final endpoint = '/site-requests/$requestId/files';
     final key = _newIdempotencyKey();
     await executeWithDurableAttachments(
@@ -218,7 +251,10 @@ class SiteRequestsRepository extends SyncQueueAwareRepository {
         operationType: 'upload_site_request_file',
         method: 'POST',
         endpoint: endpoint,
-        payload: {'idempotency_key': key},
+        payload: {
+          'idempotency_key': key,
+          if (projectId != null) 'queue_project_id': projectId,
+        },
         attachments: [
           SyncAttachmentRef(
             field: 'file',

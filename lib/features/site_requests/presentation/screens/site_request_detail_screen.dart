@@ -1,9 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
+import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
+import 'package:prohelpers_mobile/core/sync/sync_operation_presentation.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_provider.dart';
 import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
+import 'package:prohelpers_mobile/features/sync/domain/pending_sync_provider.dart';
 import 'package:prohelpers_mobile/features/sync/presentation/pending_sync_screen.dart';
 import 'package:prohelpers_mobile/core/theme/app_colors.dart';
 import 'package:prohelpers_mobile/core/design/pro_status.dart';
@@ -16,8 +22,10 @@ import 'package:prohelpers_mobile/core/widgets/pro_button.dart';
 import 'package:prohelpers_mobile/core/widgets/pro_card.dart';
 import 'package:prohelpers_mobile/core/widgets/pro_status_banner.dart';
 import 'package:prohelpers_mobile/features/auth/domain/auth_provider.dart';
+import 'package:prohelpers_mobile/features/auth/domain/auth_session_provider.dart';
 import 'package:prohelpers_mobile/features/projects/domain/projects_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/data/site_request_model.dart';
+import 'package:prohelpers_mobile/features/site_requests/domain/site_request_attachment_delivery_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/domain/site_request_detail_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/domain/site_requests_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repository.dart';
@@ -317,7 +325,11 @@ class _SiteRequestDetailContent extends ConsumerWidget {
                     )
                     : null,
           ),
-          _RequestFilesCard(requestId: request.serverId),
+          _RequestFilesCard(
+            key: ValueKey((request.serverId, request.projectId)),
+            requestId: request.serverId,
+            projectId: request.projectId,
+          ),
           if (onEdit != null) ...[
             const SizedBox(height: 16),
             Align(
@@ -521,10 +533,15 @@ Future<void> _assignRequest(
   int requestId, {
   required bool hasAssignedUser,
 }) async {
+  final initialContext = ref.read(_requestFilesContextProvider);
+  bool sameContext() =>
+      context.mounted &&
+      initialContext == ref.read(_requestFilesContextProvider) &&
+      ref.read(authOrganizationSwitchCountProvider) == 0;
   try {
     final repository = ref.read(siteRequestsRepositoryProvider);
     final assignees = await repository.fetchAssignees(requestId);
-    if (!context.mounted) return;
+    if (!context.mounted || !sameContext()) return;
     final selectedId = await showModalBottomSheet<int?>(
       context: context,
       builder:
@@ -563,74 +580,240 @@ Future<void> _assignRequest(
             ),
           ),
     );
-    if (selectedId == null) return;
-    await repository.assignSiteRequest(
-      requestId,
-      selectedId == -1 ? null : selectedId,
-    );
-    await ref.read(siteRequestDetailProvider(requestId).notifier).loadDetails();
+    if (!context.mounted || selectedId == null || !sameContext()) return;
+    await ref
+        .read(siteRequestDetailProvider(requestId).notifier)
+        .assignUser(selectedId == -1 ? null : selectedId);
   } catch (error) {
-    if (context.mounted) AppErrorNotice.show(context, error);
+    if (context.mounted && sameContext()) AppErrorNotice.show(context, error);
   }
 }
 
+typedef _RequestFilesContext = ({String ownerScope, int? selectedProjectId});
+
+final _requestFilesContextProvider = Provider<_RequestFilesContext?>((ref) {
+  final ownerScope = ref.watch(authProvider.select(attachmentScopeForAuth));
+  if (ownerScope == null) return null;
+  final selectedProjectId = ref.watch(
+    projectsProvider.select((state) => state.selectedProject?.serverId),
+  );
+  return (ownerScope: ownerScope, selectedProjectId: selectedProjectId);
+});
+
+const _requestFilesContextChanged =
+    'Чтобы увидеть файлы, откройте заявку снова.';
+
 class _RequestFilesCard extends ConsumerStatefulWidget {
-  const _RequestFilesCard({required this.requestId});
+  const _RequestFilesCard({
+    required super.key,
+    required this.requestId,
+    required this.projectId,
+  });
   final int requestId;
+  final int? projectId;
 
   @override
   ConsumerState<_RequestFilesCard> createState() => _RequestFilesCardState();
 }
 
 class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
-  late Future<List<Map<String, dynamic>>> _files;
+  late final _RequestFilesContext? _initialContext;
+  Future<({List<Map<String, dynamic>> files, Object? error})>? _files;
+  bool _contextChanged = false;
   bool _uploading = false;
 
   @override
   void initState() {
     super.initState();
-    _load();
+    _initialContext = ref.read(_requestFilesContextProvider);
+    if (_initialContext != null) _load();
+    ref.listenManual(_requestFilesContextProvider, (_, next) {
+      if (next != _initialContext) _contextChanged = true;
+    });
   }
+
+  bool _isCurrent(_RequestFilesContext? current) =>
+      mounted &&
+      !_contextChanged &&
+      current != null &&
+      current == _initialContext;
+
+  bool get _isCurrentContext =>
+      mounted &&
+      _isCurrent(ref.read(_requestFilesContextProvider)) &&
+      ref.read(authOrganizationSwitchCountProvider) == 0;
+
+  SiteRequestAttachmentDeliveryKey _deliveryKey(String scope) => (
+    scope: scope,
+    requestId: widget.requestId,
+    projectId: widget.projectId,
+  );
 
   void _load() {
-    _files = ref
-        .read(siteRequestsRepositoryProvider)
-        .fetchFiles(widget.requestId);
+    _files = _readFiles();
   }
 
-  Future<void> _takePhoto() async {
-    final requestId = widget.requestId;
-    final owner = retainedSessionIdentity(ref.read(authProvider));
-    final projectId = ref.read(projectsProvider).selectedProject?.serverId;
-    if (owner == null) return;
-    bool sameContext() =>
-        mounted &&
-        widget.requestId == requestId &&
-        retainedSessionIdentity(ref.read(authProvider)) == owner &&
-        ref.read(projectsProvider).selectedProject?.serverId == projectId;
+  Future<({List<Map<String, dynamic>> files, Object? error})>
+  _readFiles() async {
+    try {
+      final files = await ref
+          .read(siteRequestsRepositoryProvider)
+          .fetchFiles(widget.requestId);
+      return (files: files, error: null);
+    } catch (error) {
+      return (files: const <Map<String, dynamic>>[], error: error);
+    }
+  }
 
+  Iterable<QueuedSyncOperation> _requestOperations(PendingSyncState state) =>
+      state.operations.where(
+        (operation) =>
+            operation.moduleSlug == 'site_requests' &&
+            operation.operationType == 'upload_site_request_file' &&
+            operation.method.toUpperCase() == 'POST' &&
+            operation.endpoint == '/site-requests/${widget.requestId}/files' &&
+            (operation.payload['queue_project_id'] == null ||
+                int.tryParse('${operation.payload['queue_project_id']}') ==
+                    widget.projectId) &&
+            operation.payload['queue_scope'] == _initialContext?.ownerScope,
+      );
+
+  Future<void> _takePhoto() async {
+    if (_uploading || !_isCurrentContext) return;
     setState(() => _uploading = true);
     try {
       final photo = await ImagePicker().pickImage(
         source: ImageSource.camera,
         imageQuality: 85,
       );
-      if (photo == null || !sameContext()) return;
+      if (photo == null || !_isCurrentContext) return;
       await ref
           .read(siteRequestsRepositoryProvider)
-          .uploadFile(requestId, photo.path);
-      if (sameContext()) setState(_load);
-    } on SyncQueuedException catch (error) {
-      if (mounted && sameContext()) showPendingFieldAttachment(context, error);
+          .uploadFile(
+            widget.requestId,
+            photo.path,
+            projectId: widget.projectId,
+          );
+      if (_isCurrentContext) setState(_load);
+    } on SyncQueuedException {
+      if (_isCurrentContext) {
+        unawaited(ref.read(pendingSyncProvider.notifier).load());
+      }
     } catch (error) {
-      if (mounted && sameContext()) AppErrorNotice.show(context, error);
+      if (mounted && _isCurrentContext) AppErrorNotice.show(context, error);
     } finally {
       if (mounted) setState(() => _uploading = false);
     }
   }
 
+  Future<void> _deleteFile(int fileId) async {
+    if (!_isCurrentContext) return;
+    final service = ref.read(syncQueueServiceProvider).valueOrNull;
+    final target = _deliveryKey(_initialContext!.ownerScope);
+    try {
+      await ref
+          .read(siteRequestsRepositoryProvider)
+          .deleteFile(widget.requestId, fileId);
+      service?.forgetSiteRequestAttachment(
+        scope: target.scope,
+        requestId: target.requestId,
+        fileId: fileId,
+      );
+      if (_isCurrentContext) setState(_load);
+    } catch (error) {
+      if (mounted && _isCurrentContext) AppErrorNotice.show(context, error);
+    }
+  }
+
+  void _openDelivery(QueuedSyncOperation operation) {
+    if (!_isCurrentContext) return;
+    final target = _deliveryKey(_initialContext!.ownerScope);
+    final fileName = operation.attachments.singleOrNull?.filename;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder:
+            (_) => Consumer(
+              builder: (context, ref, _) {
+                final current = ref.watch(_requestFilesContextProvider);
+                final switching =
+                    ref.watch(authOrganizationSwitchCountProvider) > 0;
+                if (!_isCurrent(current) || switching) {
+                  return Scaffold(
+                    appBar: AppBar(title: const Text('Проверка отправки')),
+                    body: const Center(
+                      child: Text(_requestFilesContextChanged),
+                    ),
+                  );
+                }
+                final history =
+                    ref
+                        .watch(siteRequestAttachmentDeliveryProvider(target))
+                        .valueOrNull;
+                final delivery =
+                    history
+                        ?.where((entry) => entry.operationId == operation.id)
+                        .firstOrNull;
+                return PendingSyncScreen(
+                  operationId: operation.id,
+                  canAct: () => _isCurrentContext,
+                  emptyState: _AttachmentDeliveryResult(
+                    name: delivery?.name ?? fileName,
+                    status:
+                        delivery?.fileId != null
+                            ? 'Отправка подтверждена сервером'
+                            : delivery != null
+                            ? 'Вложение удалено с устройства'
+                            : 'Результат отправки неизвестен',
+                    showCheck: true,
+                  ),
+                );
+              },
+            ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final current = ref.watch(_requestFilesContextProvider);
+    final switching = ref.watch(authOrganizationSwitchCountProvider) > 0;
+    final available = _isCurrent(current) && !switching;
+    final pending = available ? ref.watch(pendingSyncProvider) : null;
+    final history =
+        available
+            ? ref
+                    .watch(
+                      siteRequestAttachmentDeliveryProvider(
+                        _deliveryKey(current!.ownerScope),
+                      ),
+                    )
+                    .valueOrNull ??
+                const <SiteRequestAttachmentDelivery>[]
+            : const <SiteRequestAttachmentDelivery>[];
+    final confirmed = history.where((entry) => entry.fileId != null).toList();
+    final confirmedOperations =
+        confirmed.map((entry) => entry.operationId).toSet();
+    final operations =
+        pending == null
+            ? const <QueuedSyncOperation>[]
+            : _requestOperations(pending)
+                .where(
+                  (operation) => !confirmedOperations.contains(operation.id),
+                )
+                .toList();
+    if (available) {
+      ref.listen(pendingSyncProvider, (previous, next) {
+        if (previous == null || next.isLoading || next.error != null) return;
+        final ids =
+            _requestOperations(next).map((operation) => operation.id).toSet();
+        if (_isCurrentContext &&
+            _requestOperations(
+              previous,
+            ).any((operation) => !ids.contains(operation.id))) {
+          setState(_load);
+        }
+      });
+    }
     return ProCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -641,31 +824,72 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
                 child: Text('Файлы и фото', style: AppTypography.h2(context)),
               ),
               IconButton(
-                onPressed: _uploading ? null : _takePhoto,
+                onPressed: available && !_uploading ? _takePhoto : null,
                 icon: const Icon(Icons.add_a_photo_outlined),
                 tooltip: 'Добавить фото',
               ),
             ],
           ),
-          if (_uploading) const LinearProgressIndicator(),
-          FutureBuilder<List<Map<String, dynamic>>>(
-            future: _files,
-            builder: (context, snapshot) {
-              if (snapshot.hasError) {
-                return const Text('Не удалось загрузить файлы заявки.');
-              }
-              if (!snapshot.hasData) {
-                return const Padding(
-                  padding: EdgeInsets.all(8),
-                  child: CircularProgressIndicator(),
-                );
-              }
-              if (snapshot.data!.isEmpty) {
-                return const Text('К заявке пока не приложены файлы.');
-              }
-              return Column(
-                children:
-                    snapshot.data!.map((file) {
+          if (!available) const Text(_requestFilesContextChanged),
+          if (available && _uploading)
+            const LinearProgressIndicator(semanticsLabel: 'Отправка фото'),
+          if (available)
+            FutureBuilder<({List<Map<String, dynamic>> files, Object? error})>(
+              future: _files,
+              builder: (context, snapshot) {
+                final result = snapshot.data;
+                final error = result?.error;
+                if (error != null) {
+                  final preventHistory =
+                      error is ApiException &&
+                      const [401, 403, 404].contains(error.statusCode);
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (!preventHistory)
+                        for (final entry in confirmed)
+                          _AttachmentDeliveryResult(
+                            name: entry.name,
+                            status: 'Отправка подтверждена сервером',
+                          ),
+                      const Text('Не удалось загрузить файлы заявки.'),
+                      TextButton(
+                        onPressed: () {
+                          if (_isCurrentContext) setState(_load);
+                        },
+                        child: const Text('Обновить список файлов'),
+                      ),
+                    ],
+                  );
+                }
+                if (result == null) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (final entry in confirmed)
+                        _AttachmentDeliveryResult(
+                          name: entry.name,
+                          status: 'Отправка подтверждена сервером',
+                        ),
+                      const Padding(
+                        padding: EdgeInsets.all(8),
+                        child: CircularProgressIndicator(),
+                      ),
+                    ],
+                  );
+                }
+                if (result.files.isEmpty && confirmed.isEmpty) {
+                  return operations.isEmpty
+                      ? const Text('К заявке пока не приложены файлы.')
+                      : const Text('На сервере пока нет файлов этой заявки.');
+                }
+                final listedFileIds =
+                    result.files
+                        .map((file) => int.tryParse('${file['id']}'))
+                        .toSet();
+                return Column(
+                  children: [
+                    ...result.files.map((file) {
                       final url =
                           file['download_url']?.toString() ??
                           file['url']?.toString();
@@ -688,6 +912,7 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
+                        subtitle: const Text('На сервере'),
                         trailing: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
@@ -698,6 +923,7 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
                                   url == null
                                       ? null
                                       : () async {
+                                        if (!_isCurrentContext) return;
                                         final uri = Uri.tryParse(url);
                                         if (uri != null) {
                                           await launchUrl(
@@ -712,24 +938,99 @@ class _RequestFilesCardState extends ConsumerState<_RequestFilesCard> {
                               IconButton(
                                 icon: const Icon(Icons.delete_outline),
                                 tooltip: 'Удалить файл',
-                                onPressed: () async {
-                                  await ref
-                                      .read(siteRequestsRepositoryProvider)
-                                      .deleteFile(widget.requestId, fileId);
-                                  if (mounted) setState(_load);
-                                },
+                                onPressed: () => _deleteFile(fileId),
                               ),
                           ],
                         ),
                       );
-                    }).toList(),
-              );
-            },
-          ),
+                    }),
+                    for (final entry in confirmed)
+                      if (!listedFileIds.contains(entry.fileId))
+                        _AttachmentDeliveryResult(
+                          name: entry.name,
+                          status: 'Отправка подтверждена сервером',
+                        ),
+                  ],
+                );
+              },
+            ),
+          if (pending?.isLoading == true && operations.isEmpty)
+            const Text('Проверяем статус отправки файлов…'),
+          if (operations.isNotEmpty || pending?.error != null) ...[
+            const Divider(),
+            Text('Передача файлов', style: AppTypography.h2(context)),
+            if (pending?.error != null) ...[
+              const Text('Не удалось обновить статусы отправки.'),
+              TextButton(
+                onPressed: () {
+                  if (_isCurrentContext) {
+                    unawaited(ref.read(pendingSyncProvider.notifier).load());
+                  }
+                },
+                child: const Text('Обновить статусы'),
+              ),
+            ],
+            for (final operation in operations)
+              for (final file in operation.attachments)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(file.filename ?? 'Фото или файл'),
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        SyncOperationPresentation.statusLabel(operation.status),
+                      ),
+                      if (operation.status != SyncOperationStatuses.sending)
+                        TextButton(
+                          onPressed: () => _openDelivery(operation),
+                          child: const Text('Проверить отправку'),
+                        ),
+                    ],
+                  ),
+                ),
+            if (operations.any(
+              (operation) => operation.status == SyncOperationStatuses.conflict,
+            ))
+              TextButton(
+                onPressed: () {
+                  if (_isCurrentContext) setState(_load);
+                },
+                child: const Text('Сверить список файлов'),
+              ),
+          ],
         ],
       ),
     );
   }
+}
+
+class _AttachmentDeliveryResult extends StatelessWidget {
+  const _AttachmentDeliveryResult({
+    required this.name,
+    required this.status,
+    this.showCheck = false,
+  });
+
+  final String? name;
+  final String status;
+  final bool showCheck;
+
+  @override
+  Widget build(BuildContext context) => ListTile(
+    contentPadding: EdgeInsets.zero,
+    title: Text(name?.isNotEmpty == true ? name! : 'Фото или файл'),
+    subtitle: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(status),
+        if (showCheck)
+          const Text(
+            'Проверьте список файлов в заявке после восстановления связи.',
+          ),
+      ],
+    ),
+  );
 }
 
 class _RequestActorsCard extends StatelessWidget {

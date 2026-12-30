@@ -21,6 +21,7 @@ class SiteRequestsState {
   final bool hasMore;
   final bool permissionDenied;
   final bool fromCache;
+  final DateTime? pulledAt;
   final bool hasDirtyLocal;
   final String? error;
   final String? statusFilter;
@@ -40,6 +41,7 @@ class SiteRequestsState {
     this.hasMore = true,
     this.permissionDenied = false,
     this.fromCache = false,
+    this.pulledAt,
     this.hasDirtyLocal = false,
     this.error,
     this.statusFilter,
@@ -60,6 +62,7 @@ class SiteRequestsState {
     bool? hasMore,
     bool? permissionDenied,
     bool? fromCache,
+    Object? pulledAt = _siteRequestsSentinel,
     bool? hasDirtyLocal,
     Object? error = _siteRequestsSentinel,
     String? statusFilter,
@@ -82,6 +85,10 @@ class SiteRequestsState {
       hasMore: hasMore ?? this.hasMore,
       permissionDenied: permissionDenied ?? this.permissionDenied,
       fromCache: fromCache ?? this.fromCache,
+      pulledAt:
+          identical(pulledAt, _siteRequestsSentinel)
+              ? this.pulledAt
+              : pulledAt as DateTime?,
       hasDirtyLocal: hasDirtyLocal ?? this.hasDirtyLocal,
       error:
           identical(error, _siteRequestsSentinel)
@@ -174,6 +181,22 @@ class SiteRequestsNotifier extends StateNotifier<SiteRequestsState> {
       if (adapter != null) {
         final read = await adapter.load(
           online: true,
+          onCached:
+              refresh
+                  ? (cached) {
+                    if (!mounted || requestEpoch != _requestEpoch) return;
+                    final denied =
+                        cached.presence == SnapshotPresence.permissionDenied;
+                    state = state.copyWith(
+                      requests: denied ? const [] : cached.data,
+                      fromCache: !denied,
+                      pulledAt: cached.pulledAt,
+                      permissionDenied: denied,
+                      hasDirtyLocal: cached.hasDirtyLocal,
+                      error: cached.error,
+                    );
+                  }
+                  : null,
           page: state.currentPage,
           projectId: state.projectFilter,
           status: state.statusFilter,
@@ -209,7 +232,8 @@ class SiteRequestsNotifier extends StateNotifier<SiteRequestsState> {
           currentPage: state.currentPage + 1,
           hasMore: read.hasMore,
           permissionDenied: read.presence == SnapshotPresence.permissionDenied,
-          fromCache: keepExistingAfterReadError ? true : read.fromCache,
+          fromCache: keepExistingAfterReadError || read.fromCache,
+          pulledAt: keepExistingAfterReadError ? state.pulledAt : read.pulledAt,
           hasDirtyLocal:
               keepExistingAfterReadError
                   ? state.hasDirtyLocal
@@ -279,6 +303,9 @@ class SiteRequestsNotifier extends StateNotifier<SiteRequestsState> {
       isLoading: false,
       projectFilter: projectId,
       clearProjectFilter: projectId == null,
+      clearSearchFilter: true,
+      urgentOnly: false,
+      pulledAt: null,
       requests: [],
       currentPage: 1,
       hasMore: true,
@@ -298,6 +325,9 @@ class SiteRequestsNotifier extends StateNotifier<SiteRequestsState> {
     state = state.copyWith(
       isLoading: false,
       scope: scope,
+      clearSearchFilter: true,
+      urgentOnly: false,
+      pulledAt: null,
       requests: [],
       currentPage: 1,
       hasMore: true,
@@ -346,10 +376,7 @@ class SiteRequestsNotifier extends StateNotifier<SiteRequestsState> {
   }
 
   void setProjectFilter(int? projectId) {
-    state = state.copyWith(
-      projectFilter: projectId,
-      clearProjectFilter: projectId == null,
-    );
+    syncProject(projectId);
     loadRequests(refresh: true);
   }
 

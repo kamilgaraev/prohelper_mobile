@@ -136,6 +136,27 @@ void main() {
     },
   );
 
+  test('неполный ответ назначения требует сверки с деталями заявки', () async {
+    final incomplete = {..._request(status: 'pending'), 'assigned_to': 23};
+    final verified = _Server(
+      incomplete,
+      detailData: {
+        ...incomplete,
+        'assigned_user': {'id': 23, 'name': 'Иван'},
+      },
+    );
+    final payload = await verified.repository.assignSiteRequestPayload(575, 23);
+    expect(payload['assigned_user'], {'id': 23, 'name': 'Иван'});
+    expect(verified.requests.map((request) => request.method), ['PUT', 'GET']);
+
+    final offline = _Server(incomplete, detailDisconnected: true);
+    await expectLater(
+      offline.repository.assignSiteRequestPayload(575, 23),
+      throwsA(isA<ApiException>()),
+    );
+    expect(offline.requests.map((request) => request.method), ['PUT', 'GET']);
+  });
+
   test(
     'status validation and permission failures do not produce a success',
     () async {
@@ -197,6 +218,8 @@ class _Server {
     int status = 200,
     String? message,
     bool disconnected = false,
+    Map<String, dynamic>? detailData,
+    bool detailDisconnected = false,
   }) {
     final dio = Dio(
       BaseOptions(baseUrl: 'https://mobile-api.test/api/v1/mobile'),
@@ -205,18 +228,24 @@ class _Server {
       InterceptorsWrapper(
         onRequest: (options, handler) {
           requests.add(options);
+          final isDetail = options.method == 'GET';
+          final offline = disconnected || isDetail && detailDisconnected;
           final response = Response<dynamic>(
             requestOptions: options,
             statusCode: status,
-            data: {'success': status < 400, 'message': message, 'data': data},
+            data: {
+              'success': status < 400,
+              'message': message,
+              'data': isDetail ? detailData ?? data : data,
+            },
           );
-          if (disconnected || status >= 400) {
+          if (offline || status >= 400) {
             handler.reject(
               DioException(
                 requestOptions: options,
-                response: disconnected ? null : response,
+                response: offline ? null : response,
                 type:
-                    disconnected
+                    offline
                         ? DioExceptionType.connectionError
                         : DioExceptionType.badResponse,
               ),

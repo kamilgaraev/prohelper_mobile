@@ -18,6 +18,7 @@ class SnapshotRead<T> {
     this.fromCache = false,
     this.hasDirtyLocal = false,
     this.hasMore = false,
+    this.pulledAt,
   });
 
   final SnapshotPresence presence;
@@ -26,6 +27,7 @@ class SnapshotRead<T> {
   final bool fromCache;
   final bool hasDirtyLocal;
   final bool hasMore;
+  final DateTime? pulledAt;
 
   bool get hasData => data != null;
 }

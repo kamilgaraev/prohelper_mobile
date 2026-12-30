@@ -12,6 +12,7 @@ import '../../../core/storage/snapshot_load.dart';
 import '../../../core/storage/snapshot_read.dart';
 import '../domain/site_requests_scope.dart';
 import 'site_request_model.dart';
+import 'site_request_search.dart';
 import 'site_requests_repository.dart';
 
 class SiteRequestsSnapshotAdapter {
@@ -165,6 +166,7 @@ class SiteRequestsSnapshotAdapter {
         final queryScope = markerPayload['query_scope'];
         if (!markerPayload.containsKey('query_status') ||
             queryStatus != null ||
+            markerPayload['query_assignee'] != null ||
             queryScope == SiteRequestsScope.approvals.value) {
           await _markListStale(
             service: service,
@@ -263,6 +265,7 @@ class SiteRequestsSnapshotAdapter {
     SiteRequestsScope scope = SiteRequestsScope.all,
     int page = 1,
     int perPage = 20,
+    void Function(SnapshotRead<List<SiteRequestModel>>)? onCached,
   }) async {
     if (projectId == null) {
       if (!online) {
@@ -304,10 +307,17 @@ class SiteRequestsSnapshotAdapter {
       }
     }
 
-    final queryHash = _queryHash(
+    final currentService = await _snapshots;
+    final expectedOwner = currentService.currentOwner;
+    const ownerChanged = SnapshotRead<List<SiteRequestModel>>(
+      presence: SnapshotPresence.permissionDenied,
+      error: SnapshotUserMessages.permissionRevoked,
+    );
+    if (expectedOwner == null) return ownerChanged;
+    String hashFor(String? text) => _queryHash(
       projectId: projectId,
       status: status,
-      search: search,
+      search: text,
       urgentOnly: urgentOnly,
       assignedUserId: assignedUserId,
       requestType: requestType,
@@ -316,26 +326,28 @@ class SiteRequestsSnapshotAdapter {
       scope: scope,
       perPage: perPage,
     );
+    final queryHash = hashFor(search);
     final cached = await readCached(
       projectId: projectId,
       queryHash: queryHash,
       scope: scope,
+      search: search,
+      baseQueryHash: search?.trim().isNotEmpty == true ? hashFor(null) : null,
     );
+    if (currentService.currentOwner != expectedOwner) return ownerChanged;
     if (!online) {
       return cached;
     }
 
-    EntitySnapshotService? service;
-    EntitySnapshotOwner? owner;
+    if (cached.hasData ||
+        cached.presence == SnapshotPresence.permissionDenied) {
+      onCached?.call(cached);
+    }
     var permissionDeniedByFetch = false;
     final type = typeFor(scope);
     try {
       await _flushQueue?.call();
-      final currentService = await _snapshots;
-      final expectedOwner = currentService.currentOwner;
-      if (expectedOwner == null) return cached;
-      service = currentService;
-      owner = expectedOwner;
+      if (currentService.currentOwner != expectedOwner) return ownerChanged;
       final pulledAt = DateTime.now().toUtc();
       late final List<Map<String, dynamic>> payloads;
       await currentService.pullAndMerge(type, () async {
@@ -371,12 +383,13 @@ class SiteRequestsSnapshotAdapter {
         ];
       }, expectedOwner: expectedOwner);
 
-      final previousMarker = await _findQueryMarker(
-        service: currentService,
-        type: type,
-        projectId: projectId,
-        queryHash: queryHash,
-      );
+      final previousMarker =
+          page > 1
+              ? _findQueryMarker(
+                await currentService.getList(type, projectId),
+                queryHash,
+              )
+              : null;
       final previousExtra =
           previousMarker == null
               ? const <String, dynamic>{}
@@ -399,6 +412,7 @@ class SiteRequestsSnapshotAdapter {
             'item_ids': previousIds.toList()..sort(),
             'has_more': payloads.length >= perPage,
             'query_status': status,
+            'query_assignee': assignedUserId,
             'query_scope': scope.value,
           },
         ),
@@ -429,8 +443,10 @@ class SiteRequestsSnapshotAdapter {
         scope: scope,
         fromNetwork: true,
       );
+      if (currentService.currentOwner != expectedOwner) return ownerChanged;
       return SnapshotRead(
         presence: next.presence,
+        pulledAt: next.pulledAt,
         data: next.data,
         error: next.error,
         fromCache: false,
@@ -438,13 +454,17 @@ class SiteRequestsSnapshotAdapter {
         hasMore: payloads.length >= perPage,
       );
     } catch (error) {
+      if (currentService.currentOwner != expectedOwner ||
+          error is SnapshotOwnerChangedException) {
+        return ownerChanged;
+      }
       if (isSnapshotPermissionDenied(error)) {
-        if (permissionDeniedByFetch && service != null && owner != null) {
+        if (permissionDeniedByFetch) {
           try {
-            await service.invalidateScope(
+            await currentService.invalidateScope(
               type,
               projectId,
-              expectedOwner: owner,
+              expectedOwner: expectedOwner,
             );
           } catch (_) {}
         }
@@ -463,6 +483,7 @@ class SiteRequestsSnapshotAdapter {
           error: SnapshotUserMessages.conflict,
           fromCache: cached.hasData,
           hasDirtyLocal: true,
+          pulledAt: cached.pulledAt,
         );
       }
       if (error is ApiException &&
@@ -485,6 +506,7 @@ class SiteRequestsSnapshotAdapter {
           ),
           fromCache: cached.hasData,
           hasDirtyLocal: cached.hasDirtyLocal,
+          pulledAt: cached.pulledAt,
         );
       }
       return SnapshotRead(
@@ -500,6 +522,8 @@ class SiteRequestsSnapshotAdapter {
   Future<SnapshotRead<List<SiteRequestModel>>> readCached({
     required int projectId,
     required String queryHash,
+    String? search,
+    String? baseQueryHash,
     SiteRequestsScope scope = SiteRequestsScope.all,
     bool fromNetwork = false,
   }) async {
@@ -519,19 +543,22 @@ class SiteRequestsSnapshotAdapter {
         error: SnapshotUserMessages.permissionRevoked,
       );
     }
-    final markerId = _queryMarkerId(queryHash);
-    CachedEntity? marker;
-    for (final entity in entities) {
-      if (entity.remoteId == markerId) {
-        marker = entity;
-        break;
-      }
-    }
-    if (marker == null && permissionMarker != null) {
-      final legacy = decodeSnapshotPayload(permissionMarker);
-      if (legacy['permission_denied'] != true &&
-          legacy['query_hash'] == queryHash) {
-        marker = permissionMarker;
+    var marker = _findQueryMarker(entities, queryHash);
+    final base =
+        baseQueryHash == null
+            ? null
+            : _findQueryMarker(entities, baseQueryHash);
+    Map<String, dynamic>? newerPage;
+    if (base != null &&
+        (marker == null || !base.pulledAt.isBefore(marker.pulledAt))) {
+      final baseData = decodeSnapshotPayload(base);
+      if (marker != null &&
+          baseData['has_more'] == true &&
+          baseData['query_hash'] == baseQueryHash &&
+          baseData['stale_after_mutation'] != true) {
+        newerPage = baseData;
+      } else {
+        marker = base;
       }
     }
     if (marker == null) {
@@ -541,16 +568,17 @@ class SiteRequestsSnapshotAdapter {
       );
     }
     final extra = decodeSnapshotPayload(marker);
-    if (extra['query_hash'] != queryHash) {
+    if (extra['query_hash'] != (marker == base ? baseQueryHash : queryHash)) {
       return const SnapshotRead(
         presence: SnapshotPresence.missing,
         error: SnapshotUserMessages.openSiteRequestsOnce,
       );
     }
-    final ids =
-        (extra['item_ids'] as List? ?? const [])
-            .map((value) => value.toString())
-            .toSet();
+    final ids = {
+      for (final id in (extra['item_ids'] as List? ?? const [])) id.toString(),
+      for (final id in (newerPage?['item_ids'] as List? ?? const []))
+        id.toString(),
+    };
     final rows = <SiteRequestModel>[];
     var dirty = false;
     for (final entity in entities) {
@@ -559,7 +587,9 @@ class SiteRequestsSnapshotAdapter {
         continue;
       }
       try {
-        rows.add(SiteRequestModel.fromJson(decodeSnapshotPayload(entity)));
+        final row = SiteRequestModel.fromJson(decodeSnapshotPayload(entity));
+        if (!matchesSiteRequestSearch(row, search)) continue;
+        rows.add(row);
         dirty |= entity.dirty;
       } on FormatException {
         continue;
@@ -570,6 +600,7 @@ class SiteRequestsSnapshotAdapter {
       return SnapshotRead(
         presence: SnapshotPresence.conflict,
         data: rows,
+        pulledAt: marker.pulledAt,
         error: SnapshotUserMessages.conflict,
         fromCache: !fromNetwork,
         hasDirtyLocal: true,
@@ -584,6 +615,7 @@ class SiteRequestsSnapshotAdapter {
     return SnapshotRead(
       presence: rows.isEmpty ? SnapshotPresence.empty : SnapshotPresence.ready,
       data: rows,
+      pulledAt: marker.pulledAt,
       fromCache: !fromNetwork,
     );
   }
@@ -671,15 +703,13 @@ class SiteRequestsSnapshotAdapter {
     }
   }
 
-  Future<CachedEntity?> _findQueryMarker({
-    required EntitySnapshotService service,
-    required String type,
-    required int projectId,
-    required String queryHash,
-  }) async {
-    final entities = await service.getList(type, projectId);
+  CachedEntity? _findQueryMarker(
+    Iterable<CachedEntity> entities,
+    String queryHash,
+  ) {
+    final markerId = _queryMarkerId(queryHash);
     for (final entity in entities) {
-      if (entity.remoteId == _queryMarkerId(queryHash)) return entity;
+      if (entity.remoteId == markerId) return entity;
     }
     for (final entity in entities) {
       if (entity.remoteId != snapshotCollectionRemoteId) continue;

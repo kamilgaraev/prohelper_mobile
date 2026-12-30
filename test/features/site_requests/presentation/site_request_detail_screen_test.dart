@@ -1,12 +1,27 @@
+import 'dart:async';
+
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:prohelpers_mobile/core/sync/queued_sync_operation.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_draft.dart';
+import 'package:prohelpers_mobile/core/sync/sync_queue_service.dart';
+import 'package:prohelpers_mobile/features/auth/data/auth_session_identity.dart';
+import 'package:prohelpers_mobile/features/auth/domain/auth_provider.dart';
+import 'package:prohelpers_mobile/features/projects/data/project_model.dart';
+import 'package:prohelpers_mobile/features/projects/domain/projects_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/data/site_request_model.dart';
 import 'package:prohelpers_mobile/features/site_requests/data/site_requests_repository.dart';
 import 'package:prohelpers_mobile/features/site_requests/domain/site_request_detail_provider.dart';
+import 'package:prohelpers_mobile/features/site_requests/domain/site_request_attachment_delivery_provider.dart';
+import 'package:prohelpers_mobile/features/site_requests/domain/site_requests_provider.dart';
 import 'package:prohelpers_mobile/features/site_requests/presentation/screens/site_request_detail_screen.dart';
 import 'package:prohelpers_mobile/core/network/api_exception.dart';
+import 'package:prohelpers_mobile/features/sync/domain/pending_sync_provider.dart';
+import 'package:prohelpers_mobile/features/sync/presentation/pending_sync_screen.dart';
+
+import '../../../helpers/mobile_integration_test_helpers.dart';
 
 class _FakeSiteRequestsRepository extends SiteRequestsRepository {
   _FakeSiteRequestsRepository(
@@ -14,6 +29,7 @@ class _FakeSiteRequestsRepository extends SiteRequestsRepository {
     List<Map<String, dynamic>>? files,
     this.assignees = const [],
     this.assignmentError,
+    this.filesError,
   }) : files = files ?? [],
        super(Dio());
 
@@ -21,16 +37,20 @@ class _FakeSiteRequestsRepository extends SiteRequestsRepository {
   final List<Map<String, dynamic>> files;
   final List<Map<String, dynamic>> assignees;
   final Object? assignmentError;
+  final Object? filesError;
   final List<int> deletedFileIds = [];
   final List<int?> assignedUserIds = [];
+  int detailLoads = 0;
 
   @override
   Future<SiteRequestModel> fetchSiteRequestDetails(int id) async {
+    detailLoads++;
     return request;
   }
 
   @override
   Future<List<Map<String, dynamic>>> fetchFiles(int requestId) async {
+    if (filesError case final error?) throw error;
     return List<Map<String, dynamic>>.from(files);
   }
 
@@ -45,12 +65,100 @@ class _FakeSiteRequestsRepository extends SiteRequestsRepository {
       List<Map<String, dynamic>>.from(assignees);
 
   @override
-  Future<SiteRequestModel> assignSiteRequest(int requestId, int? userId) async {
+  Future<Map<String, dynamic>> assignSiteRequestPayload(
+    int requestId,
+    int? userId,
+  ) async {
     assignedUserIds.add(userId);
     if (assignmentError case final error?) throw error;
-    return request;
+    return {
+      'id': requestId,
+      'title': request.title,
+      'status': request.status,
+      'priority': request.priority,
+      'request_type': request.requestType,
+      'project_id': request.projectId,
+      'assigned_to': userId,
+      'assigned_user':
+          userId == null
+              ? null
+              : assignees.firstWhere((user) => user['id'] == userId),
+    };
   }
 }
+
+class _AssignmentListNotifier extends SiteRequestsNotifier {
+  _AssignmentListNotifier(super.repository) : super(initialProjectId: 15);
+
+  @override
+  Future<void> loadRequests({bool refresh = false}) async {}
+}
+
+const _fileOwner = AuthSessionIdentity(
+  userId: 7,
+  organizationId: 10,
+  sessionId: 'session-a',
+);
+
+class _FileAuthNotifier extends TestAuthNotifier {
+  _FileAuthNotifier()
+    : super(
+        user: MostTestData.user(),
+        storage: MemorySecureStorageService(),
+        authenticated: true,
+      ) {
+    setIdentity(_fileOwner);
+  }
+
+  void setIdentity(AuthSessionIdentity identity) {
+    state = AuthAuthenticated(state.user!, sessionIdentity: identity);
+  }
+}
+
+class _FileQueueNotifier extends PendingSyncNotifier {
+  _FileQueueNotifier(super.ref, List<QueuedSyncOperation> operations) {
+    showOperations(operations);
+  }
+
+  final retriedIds = <int>[];
+  final discardedIds = <int>[];
+
+  @override
+  Future<void> load() async {}
+
+  @override
+  Future<void> retryOneQueued(int id) async => retriedIds.add(id);
+
+  @override
+  Future<void> discardReviewed(int id) async => discardedIds.add(id);
+
+  void showOperations(List<QueuedSyncOperation> operations) {
+    state = PendingSyncState(operations: operations);
+  }
+}
+
+QueuedSyncOperation _queuedFile({
+  required int id,
+  required String name,
+  int requestId = 1001,
+  String scope = '7:10:session-a',
+  String status = SyncOperationStatuses.queued,
+}) =>
+    QueuedSyncOperation.fromDraft(
+        SyncQueueDraft(
+          moduleSlug: 'site_requests',
+          operationType: 'upload_site_request_file',
+          method: 'POST',
+          endpoint: '/site-requests/$requestId/files',
+          payload: {'queue_scope': scope},
+          attachments: [
+            SyncAttachmentRef(field: 'file', path: 'local', filename: name),
+          ],
+        ),
+        createdAt: DateTime(2026, 3, 14),
+      )
+      ..id = id
+      ..status = status;
 
 class _CachedSiteRequestDetailNotifier extends SiteRequestDetailNotifier {
   _CachedSiteRequestDetailNotifier(super.repository, super.ref, super.id) {
@@ -162,12 +270,32 @@ void main() {
     double textScaleFactor = 1,
     bool fromCache = false,
     bool enableTickers = false,
+    List<QueuedSyncOperation> queuedFiles = const [],
+    _FileAuthNotifier? auth,
+    ProjectsNotifier? projects,
+    Stream<List<SiteRequestAttachmentDelivery>>? deliveryHistory,
+    void Function(_FileQueueNotifier)? onQueueCreated,
   }) {
     final fakeRepository =
         repository ?? _FakeSiteRequestsRepository(request ?? _request);
     return ProviderScope(
       overrides: [
+        authProvider.overrideWith((ref) => auth ?? _FileAuthNotifier()),
+        projectsProvider.overrideWith(
+          (ref) => projects ?? TestProjectsNotifier(projects: const []),
+        ),
+        pendingSyncProvider.overrideWith((ref) {
+          final notifier = _FileQueueNotifier(ref, queuedFiles);
+          onQueueCreated?.call(notifier);
+          return notifier;
+        }),
+        siteRequestAttachmentDeliveryProvider.overrideWith(
+          (ref, key) => deliveryHistory ?? const Stream.empty(),
+        ),
         siteRequestsRepositoryProvider.overrideWithValue(fakeRepository),
+        siteRequestsProvider.overrideWith(
+          (ref) => _AssignmentListNotifier(fakeRepository),
+        ),
         siteRequestDetailProvider.overrideWith(
           (ref, id) =>
               fromCache
@@ -401,6 +529,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(repository.assignedUserIds, [null]);
+    expect(repository.detailLoads, 1);
   });
 
   testWidgets('оставляет доступным выбор активного исполнителя', (
@@ -450,6 +579,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(repository.assignedUserIds, [24]);
+    expect(repository.detailLoads, 1);
   });
 
   testWidgets('ошибка назначения при потере сети не дублируется в AX', (
@@ -694,6 +824,236 @@ void main() {
       greaterThan(tester.getTopLeft(find.text('Объект')).dy),
     );
     expect(tester.getSize(find.text('Тестовый')).width, greaterThan(100));
+  });
+
+  testWidgets('очередь видна без сети и открывает исправление одного файла', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(300, 850);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final repository = _FakeSiteRequestsRepository(
+      _request,
+      filesError: const ApiException('Нет связи'),
+    );
+    final auth = _FileAuthNotifier();
+    late _FileQueueNotifier queue;
+    await tester.pumpWidget(
+      createWidget(
+        repository: repository,
+        auth: auth,
+        fromCache: true,
+        enableTickers: true,
+        textScaleFactor: 1.5,
+        queuedFiles: [
+          _queuedFile(id: 1, name: 'Эскиз.png'),
+          _queuedFile(
+            id: 2,
+            name: 'Сверка.pdf',
+            status: SyncOperationStatuses.conflict,
+          ),
+          _queuedFile(id: 3, name: 'Другая заявка.png', requestId: 1002),
+          _queuedFile(id: 4, name: 'Чужой.png', scope: '8:10:session-b'),
+        ],
+        onQueueCreated: (notifier) => queue = notifier,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('Эскиз.png'),
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('Ждёт отправки'), findsOneWidget);
+    expect(find.text('Нужно проверить результат'), findsOneWidget);
+    expect(find.text('Не удалось загрузить файлы заявки.'), findsOneWidget);
+    expect(find.text('На сервере'), findsNothing);
+    expect(find.text('Другая заявка.png'), findsNothing);
+    expect(find.text('Чужой.png'), findsNothing);
+
+    unawaited(
+      tester
+          .state<NavigatorState>(find.byType(Navigator).first)
+          .pushReplacement(
+            MaterialPageRoute<void>(
+              builder: (_) => const SiteRequestDetailScreen(id: 1001),
+            ),
+          ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Эскиз.png'), findsOneWidget);
+    expect(find.text('Ждёт отправки'), findsOneWidget);
+
+    final check = find.text('Проверить отправку').first;
+    await tester.ensureVisible(check);
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    final focused = find.byType(PendingSyncScreen);
+    expect(
+      find.descendant(of: focused, matching: find.text('Эскиз.png')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: focused, matching: find.text('Сверка.pdf')),
+      findsNothing,
+    );
+    await tester.tap(find.byTooltip('Повторить отправку'));
+    await tester.pumpAndSettle();
+    expect(queue.retriedIds, [1]);
+
+    queue.showOperations([]);
+    await tester.pumpAndSettle();
+    expect(find.text('Результат отправки неизвестен'), findsOneWidget);
+    expect(find.text('Нет неотправленных действий'), findsNothing);
+
+    auth.setIdentity(
+      const AuthSessionIdentity(
+        userId: 8,
+        organizationId: 10,
+        sessionId: 'session-b',
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(focused, findsNothing);
+    expect(find.text('Эскиз.png'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('сохраняет подтверждение POST без списка файлов', (tester) async {
+    final repository = _FakeSiteRequestsRepository(
+      _request,
+      filesError: const ApiException('Нет связи'),
+    );
+    final history =
+        StreamController<List<SiteRequestAttachmentDelivery>>.broadcast();
+    addTearDown(history.close);
+    late _FileQueueNotifier queue;
+    await tester.pumpWidget(
+      createWidget(
+        repository: repository,
+        enableTickers: true,
+        deliveryHistory: history.stream,
+        queuedFiles: [_queuedFile(id: 1, name: 'Эскиз.png')],
+        onQueueCreated: (notifier) => queue = notifier,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final check = find.text('Проверить отправку');
+    await tester.ensureVisible(check);
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Повторить отправку'));
+    await tester.pumpAndSettle();
+    expect(queue.retriedIds, [1]);
+
+    history.add([
+      (
+        operationId: 1,
+        requestId: 1001,
+        projectId: 15,
+        fileId: 84,
+        name: 'Эскиз.png',
+      ),
+    ]);
+    queue.showOperations([]);
+    await tester.pumpAndSettle();
+    expect(find.text('Отправка подтверждена сервером'), findsOneWidget);
+    expect(find.text('Нет неотправленных действий'), findsNothing);
+
+    tester.state<NavigatorState>(find.byType(Navigator).first).pop();
+    await tester.pumpAndSettle();
+    expect(find.text('Отправка подтверждена сервером'), findsOneWidget);
+    expect(find.text('Эскиз.png'), findsOneWidget);
+    expect(find.text('Не удалось загрузить файлы заявки.'), findsOneWidget);
+    expect(find.text('Ждёт отправки'), findsNothing);
+  });
+
+  testWidgets('показывает файл на сервере после подтверждения списком', (
+    tester,
+  ) async {
+    final repository = _FakeSiteRequestsRepository(_request);
+    final file = _queuedFile(id: 1, name: 'Эскиз.png');
+    final discarded = _queuedFile(id: 2, name: 'Удалённый.pdf');
+    late _FileQueueNotifier queue;
+    await tester.pumpWidget(
+      createWidget(
+        repository: repository,
+        queuedFiles: [file, discarded],
+        onQueueCreated: (notifier) => queue = notifier,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('На сервере'), findsNothing);
+
+    queue.showOperations([file]);
+    await tester.pumpAndSettle();
+    expect(find.text('Удалённый.pdf'), findsNothing);
+    expect(find.text('На сервере'), findsNothing);
+
+    repository.files.add({'id': 42, 'name': 'Эскиз.png'});
+    queue.showOperations([]);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Эскиз.png'), findsOneWidget);
+    expect(find.text('На сервере'), findsOneWidget);
+    expect(find.text('Ждёт отправки'), findsNothing);
+  });
+
+  testWidgets('смена объекта блокирует удаление из открытой очереди', (
+    tester,
+  ) async {
+    final repository = _FakeSiteRequestsRepository(
+      _request,
+      files: [
+        {'id': 42, 'name': 'Сервера.pdf'},
+      ],
+    );
+    final project = Project()..serverId = 15;
+    final projects = TestProjectsNotifier(
+      projects: [project],
+      selectedProject: project,
+    );
+    final auth = _FileAuthNotifier();
+    late _FileQueueNotifier queue;
+    await tester.pumpWidget(
+      createWidget(
+        repository: repository,
+        auth: auth,
+        projects: projects,
+        enableTickers: true,
+        queuedFiles: [
+          _queuedFile(
+            id: 1,
+            name: 'Очереди.pdf',
+            status: SyncOperationStatuses.conflict,
+          ),
+        ],
+        onQueueCreated: (notifier) => queue = notifier,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Очереди.pdf'), findsOneWidget);
+    expect(find.text('Сервера.pdf'), findsOneWidget);
+
+    final check = find.text('Проверить отправку');
+    await tester.ensureVisible(check);
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    final discard = find.text('Удалить с устройства');
+    await tester.ensureVisible(discard);
+    await tester.tap(discard);
+    await tester.pumpAndSettle();
+
+    projects.selectProject(Project()..serverId = 16);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(TextButton, 'Удалить'));
+    await tester.pumpAndSettle();
+    expect(queue.discardedIds, isEmpty);
+    tester.state<NavigatorState>(find.byType(Navigator).first).pop();
+    await tester.pumpAndSettle();
+    expect(find.text('Очереди.pdf'), findsNothing);
+    expect(find.text('Сервера.pdf'), findsNothing);
   });
 
   testWidgets('после удаления файла список перечитывается', (tester) async {
